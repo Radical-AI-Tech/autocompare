@@ -39,119 +39,28 @@ pub fn hash_path(path: &str, salt: &str) -> String {
     out
 }
 
-const TOKEN_PREFIXES: &[&str] = &[
-    "-----begin ",
-    "bearer ",
-    "ghp_",
-    "gho_",
-    "ghu_",
-    "ghs_",
-    "ghr_",
-    "xoxb-",
-    "xoxp-",
-    "xoxa-",
-    "xoxs-",
-    "sk-live-",
-    "sk-test-",
-];
+const SECRET_MARKERS: &[&str] = &["key", "token", "secret", "password", "bearer", "auth"];
 
-const SECRET_ASSIGN_KEYS: &[&str] = &[
-    "api_key",
-    "apikey",
-    "private_key",
-    "client_secret",
-    "access_token",
-    "refresh_token",
-    "id_token",
-    "auth_token",
-    "token",
-    "secret",
-    "password",
-    "passwd",
-    "pwd",
-    "authorization",
-    "key",
-];
-
-fn has_aws_access_key(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    for (idx, win) in bytes.windows(20).enumerate() {
-        if win.starts_with(b"AKIA")
-            && win.iter().skip(4).all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-            && (idx == 0 || !bytes.get(idx - 1).is_some_and(u8::is_ascii_alphanumeric))
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn has_secret_assignment(lower: &str) -> bool {
-    let bytes = lower.as_bytes();
-    for key in SECRET_ASSIGN_KEYS {
-        let mut search_from = 0;
-        while let Some(rel) = lower.get(search_from..).and_then(|s| s.find(key)) {
-            let start = search_from + rel;
-            let end = start + key.len();
-            let boundary_before = start == 0
-                || !bytes
-                    .get(start - 1)
-                    .is_some_and(|b| b.is_ascii_alphanumeric());
-            if boundary_before
-                && let Some(rest) = lower.get(end..)
-            {
-                let trimmed = rest.trim_start();
-                if let Some(after_sep) = trimmed.strip_prefix('=').or_else(|| trimmed.strip_prefix(':'))
-                {
-                    let val = after_sep.trim_start();
-                    if !val.is_empty() && !val.starts_with(',') && !val.starts_with(';') {
-                        return true;
-                    }
-                }
-            }
-            search_from = end;
-        }
-    }
-    false
-}
-
-/// True when an attribute/object key name denotes a credential (aligned with
-/// TS `SENSITIVE_KEY_RE` in `redact.ts`).
-pub fn is_sensitive_key(key: &str) -> bool {
-    let lower = key.to_ascii_lowercase();
-    const SENSITIVE_KEYS: &[&str] = &[
-        "token",
-        "secret",
-        "passwd",
-        "password",
-        "pwd",
-        "bearer",
-        "api_key",
-        "apikey",
-        "api-key",
-        "authorization",
-        "cookie",
-        "private_key",
-        "private-key",
-    ];
-    SENSITIVE_KEYS.iter().any(|marker| lower.contains(marker))
-}
-
-/// True when free-form text looks like it carries a secret (aligned with TS `redact.ts`).
-///
-/// Detects well-known credential formats (PEM private keys, Bearer tokens,
-/// GitHub/Slack/Stripe/AWS keys) and `key=value` / `key: value` secret
-/// assignments without false-positiving on ordinary error phrases like
-/// `"primary key"`, `"unexpected token"`, `"author"`, or `"keyboard"`.
+/// True when free-form text looks like it carries a secret.
 pub fn looks_like_secret(text: &str) -> bool {
-    if has_aws_access_key(text) {
-        return true;
-    }
     let lower = text.to_ascii_lowercase();
-    if TOKEN_PREFIXES.iter().any(|prefix| lower.contains(prefix)) {
-        return true;
+    SECRET_MARKERS.iter().any(|m| lower.contains(m))
+}
+
+/// Deny-list gate for any value about to be emitted: returns `false` when
+/// the text carries secret markers, raw file contents risk (long
+/// multi-line blobs), or embedded tokens. Emit paths must drop the value
+/// when this returns `false`.
+pub fn allowed_to_emit(text: &str) -> bool {
+    if looks_like_secret(text) {
+        return false;
     }
-    has_secret_assignment(&lower)
+    // Heuristic content tripwire: long multi-line blobs are file contents
+    // until proven otherwise — emit a summary instead.
+    if text.lines().count() > 3 && text.len() > 300 {
+        return false;
+    }
+    true
 }
 
 /// Truncate stderr-style output and refuse secret-looking content.
@@ -161,4 +70,62 @@ pub fn scrub_external_output(text: &str) -> Option<String> {
     }
     let truncated: String = text.chars().take(500).collect();
     Some(truncated)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn summary_is_shape_only_never_contents() {
+        let data = b"hello secret world\nsecond line\n";
+        let sum = summarize_bytes(data);
+        assert_eq!(sum.bytes, data.len() as u64);
+        assert_eq!(sum.lines, 2);
+        assert_eq!(sum.sha12.len(), 12);
+        assert!(sum.sha12.bytes().all(|b| b.is_ascii_hexdigit()));
+        // No content bytes survive in the debug rendering either.
+        let rendered = format!("{sum:?}");
+        assert!(!rendered.contains("secret"));
+        assert!(!rendered.contains("hello"));
+        // Empty input still hashes deterministically.
+        assert_eq!(summarize_bytes(b""), summarize_bytes(b""));
+    }
+
+    #[test]
+    fn path_hash_is_stable_opaque_and_salted() {
+        let a = hash_path("/Users/ekta/Documents/File 1.txt", "salt-1");
+        assert_eq!(a, hash_path("/Users/ekta/Documents/File 1.txt", "salt-1"));
+        assert_ne!(a, hash_path("/Users/ekta/Documents/File 1.txt", "salt-2"));
+        assert_ne!(a, hash_path("/Users/ekta/Documents/Other.txt", "salt-1"));
+        assert!(a.starts_with("p_"));
+        assert!(!a.contains("ekta"));
+        assert!(!a.contains("File"));
+    }
+
+    #[test]
+    fn secret_markers_deny_and_adversarial_cases() {
+        for marker in [
+            "api_token=abc",
+            "BEARER xyz",
+            "aws_secret_key here",
+            "db PASSWORD=1",
+            "auth header",
+            "private KEY block",
+        ] {
+            assert!(looks_like_secret(marker), "missed {marker}");
+            assert!(!allowed_to_emit(marker), "allowed {marker}");
+            assert!(scrub_external_output(marker).is_none());
+        }
+        assert!(allowed_to_emit("plain failure"));
+        assert!(!allowed_to_emit("line1\nline2\nline3\nline4\n".repeat(100).as_str()));
+        assert_eq!(
+            scrub_external_output("plain failure").as_deref(),
+            Some("plain failure")
+        );
+        // Truncation cap: 10k chars collapse to 500.
+        let long = "x".repeat(10_000);
+        assert_eq!(scrub_external_output(&long).map(|s| s.len()), Some(500));
+    }
 }

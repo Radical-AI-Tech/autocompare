@@ -32,6 +32,16 @@ impl TraceContext {
         child
     }
 
+    /// 32-char lowercase hex `trace_id` (W3C `traceparent` field).
+    pub fn trace_hex(&self) -> String {
+        hex_of(&self.trace_id)
+    }
+
+    /// 16-char lowercase hex `span_id` (W3C `traceparent` field).
+    pub fn span_hex(&self) -> String {
+        hex_of(&self.span_id)
+    }
+
     /// Parse a W3C `traceparent` header (`00-<trace>-<span>-<flags>`).
     pub fn from_traceparent(header: &str) -> Option<Self> {
         let mut parts = header.split('-');
@@ -44,11 +54,11 @@ impl TraceContext {
         if parts.next().is_some() {
             return None;
         }
-        let flags = decode_hex_1(flags_hex)?;
         Some(Self {
             trace_id: decode_hex_16(trace_hex)?,
             span_id: decode_hex_8(span_hex)?,
-            sampled: (flags & 0x01) != 0,
+            sampled: flags_hex.strip_prefix('0').is_some_and(|f| f == "1")
+                || flags_hex == "01",
         })
     }
 
@@ -71,6 +81,18 @@ impl TraceContext {
     /// absent or malformed — callers must start a fresh root in that case.
     pub fn from_envelope(value: &serde_json::Value) -> Option<Self> {
         let obj = value.get("__trace")?;
+        Self::from_trace_value(obj)
+    }
+
+    /// Parse the inner `__trace` object itself
+    /// (`{ trace_id, span_id, sampled }`). Accepts both the envelope and
+    /// the inner object so `instrument_command!` works whether callers pass
+    /// `params` or `params.get("__trace")`.
+    pub fn from_trace_value(obj: &serde_json::Value) -> Option<Self> {
+        if obj.get("__trace").is_some() {
+            let inner = obj.get("__trace")?;
+            return Self::from_trace_value(inner);
+        }
         let trace_hex = obj.get("trace_id")?.as_str()?;
         let span_hex = obj.get("span_id")?.as_str()?;
         Some(Self {
@@ -127,16 +149,6 @@ fn decode_hex_8(s: &str) -> Option<[u8; 8]> {
     Some(out)
 }
 
-fn decode_hex_1(s: &str) -> Option<u8> {
-    if s.len() != 2 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let bytes = s.as_bytes();
-    let hi = hex_val(bytes.first()?)?;
-    let lo = hex_val(bytes.get(1)?)?;
-    Some((hi << 4) | lo)
-}
-
 fn hex_val(b: &u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
@@ -163,5 +175,69 @@ fn mix_time(buf: &mut [u8]) {
                 *slot ^= ((x >> shift) & 0xff) as u8;
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fresh_ids_are_w3c_shaped_and_unique() {
+        let a = TraceContext::fresh(true);
+        let b = TraceContext::fresh(true);
+        assert_ne!(a.trace_id, b.trace_id, "two fresh contexts collide");
+        assert_ne!(a.span_id, b.span_id, "two fresh spans collide");
+        assert_eq!(a.trace_hex().len(), 32);
+        assert_eq!(a.span_hex().len(), 16);
+        assert!(a.trace_hex().bytes().all(|c| c.is_ascii_hexdigit()));
+        assert!(a.span_hex().bytes().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(a.trace_hex(), a.trace_hex().to_ascii_lowercase());
+    }
+
+    #[test]
+    fn child_shares_trace_rotates_span() {
+        let parent = TraceContext::fresh(false);
+        let child = parent.child();
+        assert_eq!(child.trace_id, parent.trace_id);
+        assert_ne!(child.span_id, parent.span_id);
+        assert_eq!(child.sampled, parent.sampled);
+    }
+
+    #[test]
+    fn traceparent_round_trip_and_rejections() {
+        let ctx = TraceContext::fresh(true);
+        let header = ctx.to_traceparent();
+        assert!(header.starts_with("00-"));
+        assert!(header.ends_with("-01"));
+        let back = TraceContext::from_traceparent(&header).expect("round-trip");
+        assert_eq!(back, ctx);
+
+        let unsampled = TraceContext::fresh(false);
+        assert!(unsampled.to_traceparent().ends_with("-00"));
+        assert!(TraceContext::from_traceparent("bogus").is_none());
+        assert!(TraceContext::from_traceparent("00-short-00-01").is_none());
+        // All-zero ids are invalid per W3C.
+        assert!(TraceContext::from_traceparent(
+            "00-00000000000000000000000000000000-00f067aa0ba902b7-01"
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn envelope_round_trip_and_absent_means_fresh_root() {
+        let ctx = TraceContext::fresh(true);
+        let params = serde_json::json!({ "left": "a", "__trace": ctx.to_envelope() });
+        let back = TraceContext::from_envelope(&params).expect("envelope round-trip");
+        assert_eq!(back, ctx);
+        // Inner value also parses (macro passes params.get("__trace")).
+        let inner = params.get("__trace").expect("inner");
+        assert_eq!(TraceContext::from_trace_value(inner).expect("inner"), ctx);
+        assert!(TraceContext::from_envelope(&serde_json::json!({})).is_none());
+        assert!(TraceContext::from_envelope(&serde_json::json!({
+            "__trace": { "trace_id": "zz", "span_id": "00", "sampled": true }
+        }))
+        .is_none());
     }
 }

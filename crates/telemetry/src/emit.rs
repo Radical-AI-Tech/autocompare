@@ -113,3 +113,88 @@ pub fn error_event(
     m.insert("attributes".to_string(), Value::Object(attrs));
     Value::Object(m)
 }
+
+/// Close a command span: build the complete `span` record for `op` and
+/// log it via `tracing` (the JSONL sink persists it; the log keeps a
+/// human-readable tail). Returns the record so callers can also route it
+/// to a [`crate::sink::Sink`].
+///
+/// `elapsed` is caller-measured so `instrument_command!` owns the clock;
+/// `ok` selects `status: ok|error` (errors are always kept by sampling).
+pub fn command_close(
+    ctx: &TraceContext,
+    parent: Option<&TraceContext>,
+    op: &str,
+    component: &str,
+    elapsed: std::time::Duration,
+    ok: bool,
+    started_at_rfc3339: &str,
+) -> Value {
+    let mut m = Map::new();
+    m.insert("schema_version".to_string(), Value::from(1));
+    m.insert("kind".to_string(), Value::from("span"));
+    m.insert("trace_id".to_string(), Value::from(hex_of(&ctx.trace_id)));
+    m.insert("span_id".to_string(), Value::from(hex_of(&ctx.span_id)));
+    if let Some(p) = parent {
+        m.insert("parent_span_id".to_string(), Value::from(hex_of(&p.span_id)));
+    }
+    m.insert("op".to_string(), Value::from(op));
+    m.insert("component".to_string(), Value::from(component));
+    m.insert("started_at".to_string(), Value::from(started_at_rfc3339));
+    let duration_ns = elapsed.as_nanos().min(u128::from(u64::MAX)) as u64;
+    m.insert("duration_ns".to_string(), Value::from(duration_ns));
+    m.insert("status".to_string(), Value::from(if ok { "ok" } else { "error" }));
+    m.insert("attributes".to_string(), Value::Object(Map::new()));
+    m.insert("redaction".to_string(), Value::from("v1-default"));
+    let record = Value::Object(m);
+    if ok {
+        tracing::info!(op = op, component = component, status = "ok", "command close");
+    } else {
+        tracing::warn!(op = op, component = component, status = "error", "command close");
+    }
+    record
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+
+    fn ctx() -> TraceContext {
+        TraceContext::fresh(true)
+    }
+
+    #[test]
+    fn span_finish_shape_is_schema_valid() {
+        let c = ctx();
+        let mut span = Span::begin(&c, None, "text.compare", "rs.cmd/text", Some("s1"), Some("text"), "2026-11-28T00:00:00Z");
+        span.set_attr("hunks", Value::from(6));
+        let rec = span.finish(true);
+        assert_eq!(rec.get("schema_version").and_then(Value::as_u64), Some(1));
+        assert_eq!(rec.get("kind").and_then(Value::as_str), Some("span"));
+        assert_eq!(rec.get("status").and_then(Value::as_str), Some("ok"));
+        assert_eq!(rec.get("redaction").and_then(Value::as_str), Some("v1-default"));
+        assert!(rec.get("duration_ns").and_then(Value::as_u64).is_some());
+        assert_eq!(rec.get("attributes").and_then(|a| a.get("hunks")).and_then(Value::as_u64), Some(6));
+    }
+
+    #[test]
+    fn error_event_shape_is_schema_valid() {
+        let c = ctx();
+        let ev = error_event(&c, "ipc.serde_error", "rs.compare/text", "bad field", "2026-11-28T00:00:00Z");
+        assert_eq!(ev.get("kind").and_then(Value::as_str), Some("event"));
+        assert_eq!(ev.get("severity").and_then(Value::as_str), Some("error"));
+        assert_eq!(ev.get("name").and_then(Value::as_str), Some("ipc.serde_error"));
+    }
+
+    #[test]
+    fn command_close_marks_status_and_duration() {
+        let c = ctx();
+        let ok = command_close(&c, None, "text.compare", "rs.cmd/text", std::time::Duration::from_millis(5), true, "2026-11-28T00:00:00Z");
+        assert_eq!(ok.get("status").and_then(Value::as_str), Some("ok"));
+        assert!(ok.get("duration_ns").and_then(Value::as_u64).unwrap() >= 5_000_000);
+        let err = command_close(&c, None, "text.compare", "rs.cmd/text", std::time::Duration::from_nanos(7), false, "2026-11-28T00:00:00Z");
+        assert_eq!(err.get("status").and_then(Value::as_str), Some("error"));
+        assert_eq!(err.get("duration_ns").and_then(Value::as_u64), Some(7));
+    }
+}

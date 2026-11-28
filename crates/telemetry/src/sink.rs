@@ -39,13 +39,9 @@ impl InMemorySink {
 impl Sink for InMemorySink {
     fn emit(&self, record: Value) {
         if let Ok(mut inner) = self.inner.lock() {
-            if self.capacity == 0 {
-                inner.dropped = inner.dropped.saturating_add(1);
-                return;
-            }
             if inner.records.len() >= self.capacity {
                 inner.records.pop_front();
-                inner.dropped = inner.dropped.saturating_add(1);
+                inner.dropped += 1;
             }
             inner.records.push_back(record);
         }
@@ -56,24 +52,15 @@ impl Sink for InMemorySink {
     }
 }
 
-/// Append-only JSONL file sink with a serialized cached file handle.
-///
-/// Keeps one open handle under a `Mutex` so multi-threaded emits never
-/// interleave partial lines and avoid reopening the file on every record.
-/// Write errors are counted, never raised.
+/// Append-only JSONL file sink. Write errors are counted, never raised.
 pub struct JsonlFileSink {
     path: std::path::PathBuf,
-    file: Mutex<Option<std::fs::File>>,
     dropped: std::sync::atomic::AtomicU64,
 }
 
 impl JsonlFileSink {
     pub fn new(path: std::path::PathBuf) -> Self {
-        Self {
-            path,
-            file: Mutex::new(None),
-            dropped: std::sync::atomic::AtomicU64::new(0),
-        }
+        Self { path, dropped: std::sync::atomic::AtomicU64::new(0) }
     }
 
     pub fn path(&self) -> &std::path::Path {
@@ -90,22 +77,13 @@ impl Sink for JsonlFileSink {
                 return;
             }
         };
-        let Ok(mut guard) = self.file.lock() else {
-            self.dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return;
-        };
-        if guard.is_none() {
-            match std::fs::OpenOptions::new().create(true).append(true).open(&self.path) {
-                Ok(f) => *guard = Some(f),
-                Err(_) => {
+        match std::fs::OpenOptions::new().create(true).append(true).open(&self.path) {
+            Ok(mut f) => {
+                if writeln!(f, "{line}").is_err() {
                     self.dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    return;
                 }
             }
-        }
-        if let Some(f) = guard.as_mut() {
-            if writeln!(f, "{line}").is_err() {
-                *guard = None;
+            Err(_) => {
                 self.dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
@@ -116,80 +94,71 @@ impl Sink for JsonlFileSink {
     }
 }
 
-/// Bounded-channel background writer wrapper so hot paths never block on I/O.
-pub struct AsyncSink {
-    tx: Mutex<Option<std::sync::mpsc::SyncSender<AsyncMsg>>>,
-    handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+// ---------------------------------------------------------------------------
+// ODD Phase 2: non-blocking batched JSONL sink.
+//
+// `emit` never blocks the calling operation: records are handed to a bounded
+// channel via `try_send` (full channel degrades to a counted drop) and a
+// background thread persists them in batches (512 records or 1s window,
+// whichever comes first). Telemetry-off must equal current behaviour
+// bit-for-bit: when the sink is full or the disk fails, the operation is
+// unaffected — only the drop counter moves.
+// ---------------------------------------------------------------------------
+
+/// Maximum records per file append (one open-append-close per batch).
+pub const BATCH_MAX_RECORDS: usize = 512;
+
+/// Background flush interval: partial batches wait at most this long.
+pub const BATCH_FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Non-blocking batched JSONL file sink.
+///
+/// Clone-free sharing: `&self` emission works across threads (`Send+Sync`)
+/// because only the channel sender + atomic counter are touched on emit.
+pub struct BatchedJsonlSink {
+    tx: std::sync::mpsc::SyncSender<Value>,
     dropped: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pending: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    capacity: usize,
 }
 
-enum AsyncMsg {
-    Record(Value),
-    Flush(std::sync::mpsc::SyncSender<()>),
-}
-
-impl AsyncSink {
-    /// Wrap any [`Sink`] behind a bounded channel (default capacity 1024 if 0).
-    pub fn new<S: Sink + 'static>(inner: S, capacity: usize) -> Self {
-        let cap = capacity.max(1);
-        let (tx, rx) = std::sync::mpsc::sync_channel::<AsyncMsg>(cap);
+impl BatchedJsonlSink {
+    /// Spawn the background writer for `path` with a bounded `capacity`.
+    /// A zero capacity saturates to 1. Spawn failure degrades to
+    /// drop-and-count (no panic, no block).
+    pub fn new(path: std::path::PathBuf, capacity: usize) -> Self {
+        let capacity = capacity.max(1);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Value>(capacity);
         let dropped = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let dropped_bg = std::sync::Arc::clone(&dropped);
-        let handle = std::thread::Builder::new()
-            .name("autocompare-telemetry-sink".to_string())
-            .spawn(move || {
-                let mut last_inner_dropped = inner.dropped();
-                while let Ok(msg) = rx.recv() {
-                    match msg {
-                        AsyncMsg::Record(rec) => {
-                            inner.emit(rec);
-                            let now = inner.dropped();
-                            if now > last_inner_dropped {
-                                dropped_bg.fetch_add(
-                                    now - last_inner_dropped,
-                                    std::sync::atomic::Ordering::Relaxed,
-                                );
-                                last_inner_dropped = now;
-                            }
-                        }
-                        AsyncMsg::Flush(ack) => {
-                            let _ = ack.send(());
-                        }
-                    }
-                }
-            })
-            .ok();
-        Self {
-            tx: Mutex::new(Some(tx)),
-            handle: Mutex::new(handle),
-            dropped,
-        }
+        let pending = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let worker_dropped = std::sync::Arc::clone(&dropped);
+        let worker_pending = std::sync::Arc::clone(&pending);
+        let _ = std::thread::Builder::new()
+            .name("telemetry-jsonl".to_string())
+            .spawn(move || batch_worker(rx, path, worker_dropped, worker_pending));
+        Self { tx, dropped, pending, capacity }
     }
 
-    /// Wait until all previously enqueued records have been written.
-    pub fn flush(&self) {
-        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
-        if let Ok(guard) = self.tx.lock() {
-            if let Some(tx) = guard.as_ref() {
-                if tx.send(AsyncMsg::Flush(ack_tx)).is_ok() {
-                    let _ = ack_rx.recv();
-                }
-            }
-        }
+    /// Channel bound.
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Best-effort count of records still queued for the writer.
+    pub fn pending_approx(&self) -> u64 {
+        self.pending.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
-impl Sink for AsyncSink {
+impl Sink for BatchedJsonlSink {
     fn emit(&self, record: Value) {
-        if let Ok(guard) = self.tx.lock() {
-            if let Some(tx) = guard.as_ref() {
-                if tx.try_send(AsyncMsg::Record(record)).is_err() {
-                    self.dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
-                return;
-            }
+        if self.tx.try_send(record).is_ok() {
+            self.pending
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            self.dropped
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        self.dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn dropped(&self) -> u64 {
@@ -197,16 +166,188 @@ impl Sink for AsyncSink {
     }
 }
 
-impl Drop for AsyncSink {
-    fn drop(&mut self) {
-        if let Ok(mut guard) = self.tx.lock() {
-            let _ = guard.take();
-        }
-        if let Ok(mut guard) = self.handle.lock() {
-            if let Some(h) = guard.take() {
-                let _ = h.join();
+fn batch_worker(
+    rx: std::sync::mpsc::Receiver<Value>,
+    path: std::path::PathBuf,
+    dropped: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pending: std::sync::Arc<std::sync::atomic::AtomicU64>,
+) {
+    let mut batch: Vec<String> = Vec::new();
+    loop {
+        match rx.recv_timeout(BATCH_FLUSH_INTERVAL) {
+            Ok(record) => {
+                take_one(&pending);
+                push_record(&record, &mut batch, &dropped);
+                while batch.len() < BATCH_MAX_RECORDS {
+                    match rx.try_recv() {
+                        Ok(next) => {
+                            take_one(&pending);
+                            push_record(&next, &mut batch, &dropped);
+                        }
+                        Err(_) => break,
+                    }
+                }
+                if batch.len() >= BATCH_MAX_RECORDS {
+                    flush_batch(&path, &mut batch, &dropped);
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if !batch.is_empty() {
+                    flush_batch(&path, &mut batch, &dropped);
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                while let Ok(record) = rx.try_recv() {
+                    if batch.len() >= BATCH_MAX_RECORDS {
+                        flush_batch(&path, &mut batch, &dropped);
+                    }
+                    take_one(&pending);
+                    push_record(&record, &mut batch, &dropped);
+                }
+                if !batch.is_empty() {
+                    flush_batch(&path, &mut batch, &dropped);
+                }
+                break;
             }
         }
+    }
+}
+
+fn take_one(pending: &std::sync::Arc<std::sync::atomic::AtomicU64>) {
+    let prev = pending.load(std::sync::atomic::Ordering::Relaxed);
+    if prev > 0 {
+        pending.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn push_record(
+    record: &Value,
+    batch: &mut Vec<String>,
+    dropped: &std::sync::Arc<std::sync::atomic::AtomicU64>,
+) {
+    match serde_json::to_string(record) {
+        Ok(line) => batch.push(line),
+        Err(_) => {
+            dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+fn flush_batch(
+    path: &std::path::Path,
+    batch: &mut Vec<String>,
+    dropped: &std::sync::Arc<std::sync::atomic::AtomicU64>,
+) {
+    if batch.is_empty() {
+        return;
+    }
+    let mut text = String::new();
+    for line in batch.iter() {
+        text.push_str(line);
+        text.push('\n');
+    }
+    let failed = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut f| {
+            use std::io::Write as _;
+            f.write_all(text.as_bytes())
+        })
+        .is_err();
+    if failed {
+        dropped.fetch_add(
+            u64::try_from(batch.len()).unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+    batch.clear();
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod batched_tests {
+    use super::*;
+
+    fn fresh_tempfile(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "ac-tel-batched-{}-{}-{}",
+            std::process::id(),
+            tag,
+            nanos
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        dir.join("events.jsonl")
+    }
+
+    fn wait_for_lines(path: &std::path::Path, want: usize) -> Vec<String> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let lines = std::fs::read_to_string(path)
+                .map(|c| c.lines().map(str::to_string).collect::<Vec<_>>())
+                .unwrap_or_default();
+            if lines.len() >= want || std::time::Instant::now() >= deadline {
+                return lines;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
+
+    #[test]
+    fn emit_never_blocks_and_batch_persists() {
+        let path = fresh_tempfile("persist");
+        let sink = BatchedJsonlSink::new(path.clone(), 1024);
+        assert_eq!(sink.capacity(), 1024);
+        let started = std::time::Instant::now();
+        for i in 0..50u64 {
+            sink.emit(serde_json::json!({"schema_version": 1, "i": i}));
+        }
+        // Fire-and-forget: 50 enqueues must not wait for the 1s flush window.
+        assert!(
+            started.elapsed() < BATCH_FLUSH_INTERVAL,
+            "emit blocked the caller"
+        );
+        let lines = wait_for_lines(&path, 50);
+        assert_eq!(lines.len(), 50);
+        assert_eq!(sink.dropped(), 0);
+        for line in &lines {
+            assert!(serde_json::from_str::<Value>(line).is_ok());
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn every_record_is_persisted_or_counted() {
+        let path = fresh_tempfile("accounting");
+        let sink = BatchedJsonlSink::new(path.clone(), 8);
+        let total: u64 = 500;
+        for i in 0..total {
+            sink.emit(serde_json::json!({"schema_version": 1, "i": i}));
+        }
+        let lines = wait_for_lines(&path, total as usize);
+        // The worker may still be flushing; give it one window past quiesce.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while sink.pending_approx() > 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        std::thread::sleep(BATCH_FLUSH_INTERVAL + std::time::Duration::from_millis(100));
+        let persisted = std::fs::read_to_string(&path)
+            .map(|c| c.lines().count() as u64)
+            .unwrap_or(0);
+        assert!(
+            lines.len() as u64 <= persisted,
+            "file shrank while flushing"
+        );
+        assert_eq!(
+            persisted + sink.dropped(),
+            total,
+            "records must be persisted or counted, never lost silently"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }
 
@@ -236,7 +377,6 @@ pub struct DatedJsonlSink {
     root: std::path::PathBuf,
     file_name: String,
     retention_days: u64,
-    active: Mutex<Option<(String, std::fs::File)>>,
     dropped: std::sync::atomic::AtomicU64,
 }
 
@@ -248,7 +388,6 @@ impl DatedJsonlSink {
             root,
             file_name: DAILY_FILE_NAME.to_string(),
             retention_days: DEFAULT_RETENTION_DAYS,
-            active: Mutex::new(None),
             dropped: std::sync::atomic::AtomicU64::new(0),
         }
     }
@@ -350,36 +489,21 @@ impl Sink for DatedJsonlSink {
             }
         };
         let ymd = ymd_of_record(&record).unwrap_or_else(today_ymd);
-        let Ok(mut guard) = self.active.lock() else {
+        let path = self.path_for_ymd(ymd.as_str());
+        let dir_ready = path
+            .parent()
+            .is_none_or(|parent| std::fs::create_dir_all(parent).is_ok());
+        if !dir_ready {
             self.note_dropped();
             return;
-        };
-        let need_open = match guard.as_ref() {
-            Some((cur_ymd, _)) => cur_ymd != &ymd,
-            None => true,
-        };
-        if need_open {
-            let path = self.path_for_ymd(ymd.as_str());
-            let dir_ready = path
-                .parent()
-                .is_none_or(|parent| std::fs::create_dir_all(parent).is_ok());
-            if !dir_ready {
-                self.note_dropped();
-                return;
-            }
-            match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-                Ok(file) => *guard = Some((ymd, file)),
-                Err(_) => {
+        }
+        match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            Ok(mut file) => {
+                if writeln!(file, "{line}").is_err() {
                     self.note_dropped();
-                    return;
                 }
             }
-        }
-        if let Some((_, file)) = guard.as_mut() {
-            if writeln!(file, "{line}").is_err() {
-                *guard = None;
-                self.note_dropped();
-            }
+            Err(_) => self.note_dropped(),
         }
     }
 

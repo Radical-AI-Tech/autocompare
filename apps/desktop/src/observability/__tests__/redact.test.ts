@@ -2,9 +2,12 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
   STDERR_BUDGET,
+  getPathSalt,
+  hashPathSalted,
   redactAttributes,
   redactPath,
   redactStderr,
+  setPathSalt,
   toSnakeCase,
 } from "../redact.ts";
 
@@ -106,5 +109,23 @@ describe("observability redact (ODD §11 default-deny)", () => {
       3,
     );
     assert.equal(out["self"], "[circular]");
+  });
+
+  it("salts path hashes per session", () => {
+    const raw = "/Users/ekta/secrets/notes.txt";
+    const before = setPathSalt("session-a");
+    void before;
+    const a = redactPath(raw);
+    setPathSalt("session-b");
+    const b = redactPath(raw);
+    assert.match(a, /^path_hash:[0-9a-f]{8}$/);
+    assert.match(b, /^path_hash:[0-9a-f]{8}$/);
+    assert.notEqual(a, b, "same path + different salt → different token");
+    assert.equal(redactPath(raw, { salt: "session-a" }), a);
+    assert.equal(hashPathSalted(raw, "session-a"), a);
+    // Per-call salt overrides the module salt; explicit allowPaths still wins.
+    assert.equal(redactPath(raw, { allowPaths: true }), raw);
+    setPathSalt("");
+    assert.equal(getPathSalt(), "");
   });
 });
