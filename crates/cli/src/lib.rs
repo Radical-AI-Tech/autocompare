@@ -5,8 +5,10 @@
 
 #![forbid(unsafe_code)]
 
+pub mod agents;
 pub mod args;
 pub mod bcomp;
+pub mod diagnose;
 pub mod error;
 pub mod outcome;
 pub mod render_audio;
@@ -24,6 +26,7 @@ pub mod report_adapter_media;
 pub mod runner;
 pub mod session_cmd;
 pub mod term;
+pub mod trace;
 
 pub use args::{Cli, ColorWhen, Command, SyncDir};
 pub use error::CliError;
