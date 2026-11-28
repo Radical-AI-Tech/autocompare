@@ -413,7 +413,7 @@ export function textRestoreRows(
 export function statPaths(
   paths: readonly string[],
 ): Promise<readonly (TextFileMeta | null)[]> {
-  return invoke<readonly (TextFileMeta | null)[]>("stat_paths", { paths });
+  return invoke<readonly (TextFileMeta | null)[]>("stat_paths", { paths }, null);
 }
 
 /**

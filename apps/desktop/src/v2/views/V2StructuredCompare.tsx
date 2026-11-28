@@ -125,7 +125,7 @@ export default function V2StructuredCompare({
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       if (obs !== null) {
-        clearActiveTrace();
+        clearActiveTrace(obs.context());
         endSpan(obs);
       }
     }

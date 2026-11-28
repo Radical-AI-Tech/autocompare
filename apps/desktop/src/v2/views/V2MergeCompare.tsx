@@ -132,7 +132,7 @@ export default function V2MergeCompare({
       }
     } finally {
       if (obs !== null) {
-        clearActiveTrace();
+        clearActiveTrace(obs.context());
         endSpan(obs);
       }
       setLoading(false);

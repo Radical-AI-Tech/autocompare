@@ -341,7 +341,7 @@ export default function V2TextCompare({
         setError(e instanceof Error ? e.message : String(e));
       } finally {
         if (obs !== null) {
-          clearActiveTrace();
+          clearActiveTrace(obs.context());
           endSpan(obs);
         }
         setLoading(false);

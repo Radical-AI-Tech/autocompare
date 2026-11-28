@@ -150,7 +150,7 @@ export default function V2TableCompare({
         }
       } finally {
         if (obs !== null) {
-          clearActiveTrace();
+          clearActiveTrace(obs.context());
           endSpan(obs);
         }
         setLoading(false);
