@@ -77,8 +77,30 @@ pub struct SessionEvent {
     pub timestamp_epoch_ms: u64,
     /// Identifier of the session owning this event.
     pub session_id: String,
+    /// ODD Phase 7 trace linkage: telemetry/v1 `trace_id` (32 lowercase
+    /// hex chars) joining this domain event to its execution trace.
+    ///
+    /// `None` when telemetry is off. `skip_serializing_if` keeps the JSON
+    /// shape byte-identical to pre-trace logs whenever no trace is linked;
+    /// `default` keeps old `.jsonl` lines (without the key) loadable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
     /// Event payload.
     pub kind: SessionEventKind,
+}
+
+/// Returns the canonical form of a candidate `trace_id`: `Some` when `id`
+/// is exactly 32 lowercase-or-uppercase hex chars, `None` otherwise.
+///
+/// Malformed input normalizes to `None` so callers store no linkage rather
+/// than a corrupt join key.
+#[must_use]
+pub fn normalize_trace_id(id: &str) -> Option<String> {
+    if id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(id.to_string())
+    } else {
+        None
+    }
 }
 
 /// Deterministic projection produced by replaying active events in a [`SessionEventLog`].
@@ -129,7 +151,25 @@ impl SessionEventLog {
     ///
     /// If the user previously undid one or more events, the undone redo tail is
     /// truncated before appending (standard linear undo/redo semantics).
+    ///
+    /// Records no trace linkage (telemetry-off shape). Use
+    /// [`append_with_trace`](Self::append_with_trace) to join the event to an
+    /// execution trace.
     pub fn append(&mut self, kind: SessionEventKind) -> &SessionEvent {
+        self.append_with_trace(kind, None)
+    }
+
+    /// Appends a new event at the current cursor, linked to `trace_id` when
+    /// `Some` holds a valid 32-hex-char telemetry/v1 trace id.
+    ///
+    /// Malformed ids normalize to no linkage ([`normalize_trace_id`]), so
+    /// the stored JSON shape stays byte-identical to [`append`](Self::append)
+    /// output whenever telemetry is off or the id is unusable.
+    pub fn append_with_trace(
+        &mut self,
+        kind: SessionEventKind,
+        trace_id: Option<&str>,
+    ) -> &SessionEvent {
         if self.cursor < self.events.len() {
             self.events.truncate(self.cursor);
         }
@@ -141,11 +181,13 @@ impl SessionEventLog {
             .duration_since(UNIX_EPOCH)
             .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
             .unwrap_or(0);
+        let linked = trace_id.and_then(normalize_trace_id);
 
         self.events.push(SessionEvent {
             seq: next_seq,
             timestamp_epoch_ms: now_ms,
             session_id: self.session_id.clone(),
+            trace_id: linked,
             kind,
         });
         self.cursor = self.events.len();
@@ -198,6 +240,25 @@ impl SessionEventLog {
     #[must_use]
     pub fn all_events(&self) -> &[SessionEvent] {
         &self.events
+    }
+
+    /// ODD Phase 7-remainder: joins the undo history to an execution trace.
+    ///
+    /// Returns every recorded event (active **and** undone redo tail) whose
+    /// `trace_id` equals `trace_id`, so agents can replay what an undone
+    /// operation did from its trace alone. Malformed ids match nothing;
+    /// telemetry-off logs (all `trace_id: None`) never match. Query-only:
+    /// cursor, replay, and serialized shapes are untouched, so behavior is
+    /// identical when telemetry is disabled.
+    #[must_use]
+    pub fn events_for_trace(&self, trace_id: &str) -> Vec<&SessionEvent> {
+        let Some(want) = normalize_trace_id(trace_id) else {
+            return Vec::new();
+        };
+        self.events
+            .iter()
+            .filter(|event| event.trace_id.as_deref() == Some(want.as_str()))
+            .collect()
     }
 
     /// Deterministically replays all active events into a [`SessionReplayState`].
@@ -303,6 +364,7 @@ fn unreachable_fallback(events: &[SessionEvent]) -> &SessionEvent {
         seq: 0,
         timestamp_epoch_ms: 0,
         session_id: String::new(),
+        trace_id: None,
         kind: SessionEventKind::CustomAction {
             action: "noop".to_string(),
             payload: Value::Null,
@@ -385,5 +447,127 @@ mod tests {
         let parsed = SessionEventLog::from_jsonl("sess-jsonl", &jsonl).expect("from_jsonl");
         let state = parsed.replay();
         assert_eq!(state.sync_applied, vec!["copy_to_right:src/main.rs"]);
+    }
+
+    #[test]
+    fn trace_absent_when_telemetry_off_keeps_byte_identical_shape() {
+        let mut log = SessionEventLog::new("sess-trace-off");
+        log.append(SessionEventKind::PathsChanged {
+            left: "/a/left.txt".to_string(),
+            right: "/b/right.txt".to_string(),
+            base: None,
+        });
+
+        let jsonl = log.to_jsonl().expect("to_jsonl");
+        // No linkage key anywhere: byte-identical JSON shape to pre-trace logs.
+        assert!(!jsonl.contains("trace_id"));
+        let value: Value = serde_json::from_str(jsonl.trim()).expect("line json");
+        assert!(value.get("trace_id").is_none());
+
+        // Old lines (no trace_id key) still load with None linkage.
+        let parsed = SessionEventLog::from_jsonl("sess-trace-off", &jsonl).expect("from_jsonl");
+        assert_eq!(parsed.active_events().len(), 1);
+        assert_eq!(parsed.active_events()[0].trace_id, None);
+    }
+
+    #[test]
+    fn trace_id_round_trips_and_leaves_replay_untouched() {
+        let trace = "0123456789abcdef0123456789abcdef";
+        let mut log = SessionEventLog::new("sess-traced");
+        log.append_with_trace(
+            SessionEventKind::OptionChanged {
+                key: "ignore_whitespace".to_string(),
+                previous: json!(false),
+                next: json!(true),
+            },
+            Some(trace),
+        );
+
+        let jsonl = log.to_jsonl().expect("to_jsonl");
+        assert!(jsonl.contains(trace));
+
+        let parsed = SessionEventLog::from_jsonl("sess-traced", &jsonl).expect("from_jsonl");
+        assert_eq!(parsed.active_events().len(), 1);
+        assert_eq!(
+            parsed.active_events()[0].trace_id.as_deref(),
+            Some(trace)
+        );
+        // Linkage never affects the deterministic replay projection.
+        let state = parsed.replay();
+        assert_eq!(state.applied_count, 1);
+        assert_eq!(state.options.get("ignore_whitespace"), Some(&json!(true)));
+
+        // Malformed ids normalize to no linkage (absent key, not null).
+        assert_eq!(normalize_trace_id("zz"), None);
+        assert_eq!(normalize_trace_id(""), None);
+        let mut bad = SessionEventLog::new("sess-bad-trace");
+        bad.append_with_trace(
+            SessionEventKind::PathsChanged {
+                left: "l".to_string(),
+                right: "r".to_string(),
+                base: None,
+            },
+            Some("not-a-trace-id"),
+        );
+        let bad_jsonl = bad.to_jsonl().expect("to_jsonl");
+        assert!(!bad_jsonl.contains("trace_id"));
+    }
+
+    #[test]
+    fn events_for_trace_joins_undo_history_to_execution_trace() {
+        let first = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let second = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let mut log = SessionEventLog::new("sess-join");
+
+        log.append_with_trace(
+            SessionEventKind::PathsChanged {
+                left: "l".to_string(),
+                right: "r".to_string(),
+                base: None,
+            },
+            Some(first),
+        );
+        log.append(SessionEventKind::OptionChanged {
+            key: "k".to_string(),
+            previous: json!(false),
+            next: json!(true),
+        });
+        log.append_with_trace(
+            SessionEventKind::MergeConflictResolved {
+                conflict_index: 0,
+                previous: None,
+                choice: "left".to_string(),
+            },
+            Some(second),
+        );
+
+        // Exact join: only linked events come back, in seq order.
+        let joined = log.events_for_trace(first);
+        assert_eq!(joined.len(), 1);
+        assert_eq!(joined[0].seq, 1);
+
+        // Undo does not hide history from the join (redo tail included).
+        log.undo();
+        log.undo();
+        assert_eq!(log.active_events().len(), 1);
+        assert_eq!(log.events_for_trace(second).len(), 1);
+        assert_eq!(log.events_for_trace(second)[0].seq, 3);
+
+        // Telemetry-off logs and malformed ids never match.
+        assert!(log.events_for_trace("not-a-trace-id").is_empty());
+        assert!(log.events_for_trace("").is_empty());
+        let mut plain = SessionEventLog::new("sess-plain");
+        plain.append(SessionEventKind::OptionChanged {
+            key: "k".to_string(),
+            previous: json!(1),
+            next: json!(2),
+        });
+        assert!(plain.events_for_trace(first).is_empty());
+
+        // Join is query-only: cursor, replay, and JSONL shapes untouched.
+        assert_eq!(log.active_events().len(), 1);
+        assert_eq!(log.replay().applied_count, 1);
+        let jsonl = log.to_jsonl().expect("to_jsonl");
+        assert_eq!(jsonl.lines().count(), 1);
     }
 }

@@ -11,12 +11,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
+use crate::folder::odd_enabled;
 use crate::folder_merge::{FolderMerge, apply_tree_merge_cancellable, plan_tree_merge_cancellable};
 use crate::sync::{SyncPlanner, apply_sync_cancellable, plan_sync_with_compare_cancellable};
 use crate::{
     Error, FolderComparison, FolderOptions, Result, SyncOptions, SyncPlan, SyncReport,
     TreeMergePlan, TreeMergeReport, compare_folders_cancellable,
 };
+use autocompare_telemetry::TraceContext;
 
 pub use crate::folder::{FolderStatusCounts, FolderTreeNode};
 
@@ -126,6 +128,14 @@ pub struct JobHandle<T> {
     latest_progress: Arc<Mutex<Option<JobProgress>>>,
     progress_history: Arc<Mutex<VecDeque<JobProgress>>>,
     status: Arc<Mutex<JobStatus>>,
+    /// ODD Phase 4 Leaf B: fork-join parent context shared by every
+    /// shard of one logical operation. `None` when telemetry is off.
+    trace_parent: Option<TraceContext>,
+    /// Child context derived by the worker thread at start, read back
+    /// after [`JobHandle::join`] to prove parent linkage.
+    trace_child: Arc<Mutex<Option<TraceContext>>>,
+    /// Parent span the worker's shard span follows from.
+    parent_span: Option<tracing::Span>,
 }
 
 impl<T> JobHandle<T> {
@@ -241,7 +251,18 @@ impl<T> JobHandle<T> {
                 source: std::io::Error::other("worker thread failed to spawn"),
             });
         };
-        match thread.join() {
+        // ODD Phase 4 Leaf B: join timings are recorded on the
+        // fork-join parent span so one logical operation shows one
+        // parent with its shard joins.
+        let started = std::time::Instant::now();
+        let out = thread.join();
+        let elapsed_us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+        if let Some(parent) = self.parent_span.as_ref() {
+            parent.in_scope(|| {
+                tracing::info!(phase = "join", elapsed_us = elapsed_us);
+            });
+        }
+        match out {
             Ok(res) => res,
             Err(_) => Err(Error::Io {
                 path: "background-job".to_string(),
@@ -249,11 +270,244 @@ impl<T> JobHandle<T> {
             }),
         }
     }
+
+    /// Fork-join parent context for this job, if telemetry is on.
+    pub fn trace_parent(&self) -> Option<TraceContext> {
+        self.trace_parent
+    }
+
+    /// Child context derived by the worker thread, if it started and
+    /// telemetry is on. Shares the parent's trace id by construction.
+    pub fn trace_shard(&self) -> Option<TraceContext> {
+        match self.trace_child.lock() {
+            Ok(guard) => *guard,
+            Err(_) => None,
+        }
+    }
 }
 
 /// A runner that spawns background tasks with cancellation and progress reporting.
 #[derive(Debug, Default, Clone)]
 pub struct JobRunner;
+
+/// Outcome of one joined fanout shard.
+pub struct ShardOutcome<T> {
+    /// Shard position in the fanout group.
+    pub index: usize,
+    /// Wall time around this shard's join, in microseconds.
+    pub elapsed_us: u64,
+    /// Child context derived by the shard worker, if it started and
+    /// telemetry is on. Shares the fanout parent's trace id.
+    pub trace: Option<TraceContext>,
+    /// The shard's own result.
+    pub result: Result<T>,
+}
+
+/// Joined report for a fanout group: one parent, per-shard outcomes.
+pub struct FanoutReport<T> {
+    /// The shared fork-join parent context, if telemetry is on.
+    pub parent: Option<TraceContext>,
+    /// Per-shard outcomes in shard order.
+    pub outcomes: Vec<ShardOutcome<T>>,
+}
+
+/// A fork-join group of background shards under one parent context.
+pub struct FanoutHandle<T> {
+    parent: Option<TraceContext>,
+    shards: Vec<JobHandle<T>>,
+}
+
+impl<T> FanoutHandle<T> {
+    /// Number of shards in the group.
+    pub fn len(&self) -> usize {
+        self.shards.len()
+    }
+
+    /// Whether the group holds no shards.
+    pub fn is_empty(&self) -> bool {
+        self.shards.is_empty()
+    }
+
+    /// The shared fork-join parent context, if telemetry is on.
+    pub fn parent_trace(&self) -> Option<TraceContext> {
+        self.parent
+    }
+
+    /// Requests cancellation of every shard in the group.
+    pub fn cancel_all(&self) {
+        for handle in &self.shards {
+            handle.cancel();
+        }
+    }
+
+    /// Joins every shard in order, collecting per-shard join timings
+    /// and child contexts into one report.
+    pub fn join(mut self) -> FanoutReport<T> {
+        let mut outcomes = Vec::new();
+        for (index, handle) in self.shards.drain(..).enumerate() {
+            // Read back the child slot after the blocking join: the
+            // worker records it first thing, so it is always set when
+            // telemetry is on and the thread started.
+            let slot = Arc::clone(&handle.trace_child);
+            let started = std::time::Instant::now();
+            let result = handle.join();
+            let elapsed_us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+            let trace = match slot.lock() {
+                Ok(guard) => *guard,
+                Err(_) => None,
+            };
+            outcomes.push(ShardOutcome {
+                index,
+                elapsed_us,
+                trace,
+                result,
+            });
+        }
+        FanoutReport {
+            parent: self.parent,
+            outcomes,
+        }
+    }
+}
+
+/// ODD Phase 5: retry/fallback policy for orchestration-level retries.
+///
+/// Retries annotate the enclosing (fork-join parent or shard) span with
+/// events — never new leaf spans — so volume stays flat: one
+/// `retry_attempt` event per backoff plus one terminal `retry_done`.
+/// Only attempt counts, backoff budgets and the final outcome are
+/// recorded; error payloads stay out of telemetry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetryPolicy {
+    /// Total attempts including the first (minimum 1; `0` means 1).
+    pub max_attempts: u32,
+    /// Base backoff between attempts, milliseconds (doubles per attempt).
+    pub base_backoff_ms: u64,
+    /// Cap for the exponential backoff, milliseconds.
+    pub max_backoff_ms: u64,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self { max_attempts: 3, base_backoff_ms: 10, max_backoff_ms: 200 }
+    }
+}
+
+/// Accounting for one [`run_with_retry`] call: attempt count, total slept
+/// backoff, and the final outcome. The outcome value itself travels in the
+/// paired `Result`; this struct only counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetryAccounting {
+    /// Number of attempts actually executed (>= 1).
+    pub attempts: u32,
+    /// Whether the final attempt succeeded.
+    pub succeeded: bool,
+    /// Total backoff slept between attempts, milliseconds.
+    pub backoff_ms_total: u64,
+}
+
+/// Outcome wrapper for [`JobRunner::spawn_with_retry`]: the operation value
+/// plus its retry accounting, so joiners can assert attempts without
+/// scraping logs.
+#[derive(Debug)]
+pub struct RetryOutcome<T> {
+    /// The successful operation value.
+    pub value: T,
+    /// Number of attempts actually executed (>= 1).
+    pub attempts: u32,
+    /// Total backoff slept between attempts, milliseconds.
+    pub backoff_ms_total: u64,
+}
+
+/// Backoff before attempt `attempt` (1-based): `base * 2^(attempt-1)`,
+/// capped at `max_backoff_ms`. Attempt 1 never backs off (returns 0).
+pub fn retry_backoff_ms(policy: &RetryPolicy, attempt: u32) -> u64 {
+    if attempt <= 1 {
+        return 0;
+    }
+    let shift = attempt.saturating_sub(2).min(62);
+    let scaled = policy.base_backoff_ms.saturating_mul(1u64 << shift);
+    scaled.min(policy.max_backoff_ms)
+}
+
+/// Runs `op` up to `policy.max_attempts` times, sleeping exponential
+/// backoff between attempts. The closure receives the 1-based attempt
+/// number. [`Error::Cancelled`] is never retried — it returns immediately
+/// so cancellation stays prompt.
+///
+/// Telemetry (ODD Phase 5, gated on `odd_enabled`): one `retry_attempt`
+/// event per backoff plus one terminal `retry_done` event on the current
+/// span. No child spans — leaf volume stays flat.
+pub fn run_with_retry<T, F>(policy: RetryPolicy, mut op: F) -> (Result<T>, RetryAccounting)
+where
+    F: FnMut(u32) -> Result<T>,
+{
+    let max = policy.max_attempts.max(1);
+    let mut backoff_total = 0u64;
+    let mut attempt = 0u32;
+    loop {
+        attempt = attempt.saturating_add(1);
+        match op(attempt) {
+            Ok(value) => {
+                if odd_enabled() {
+                    tracing::info!(
+                        phase = "retry_done",
+                        attempts = attempt,
+                        outcome = "ok",
+                        backoff_ms_total = backoff_total,
+                    );
+                }
+                return (
+                    Ok(value),
+                    RetryAccounting { attempts: attempt, succeeded: true, backoff_ms_total: backoff_total },
+                );
+            }
+            Err(Error::Cancelled) => {
+                if odd_enabled() {
+                    tracing::info!(
+                        phase = "retry_done",
+                        attempts = attempt,
+                        outcome = "cancelled",
+                        backoff_ms_total = backoff_total,
+                    );
+                }
+                return (
+                    Err(Error::Cancelled),
+                    RetryAccounting { attempts: attempt, succeeded: false, backoff_ms_total: backoff_total },
+                );
+            }
+            Err(err) => {
+                if attempt >= max {
+                    if odd_enabled() {
+                        tracing::info!(
+                            phase = "retry_done",
+                            attempts = attempt,
+                            outcome = "err",
+                            backoff_ms_total = backoff_total,
+                        );
+                    }
+                    return (
+                        Err(err),
+                        RetryAccounting { attempts: attempt, succeeded: false, backoff_ms_total: backoff_total },
+                    );
+                }
+                let backoff = retry_backoff_ms(&policy, attempt + 1);
+                if odd_enabled() {
+                    tracing::info!(
+                        phase = "retry_attempt",
+                        attempt = attempt,
+                        next_attempt = attempt + 1,
+                        backoff_ms = backoff,
+                    );
+                }
+                backoff_total = backoff_total.saturating_add(backoff);
+                if backoff > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(backoff));
+                }
+            }
+        }
+    }
+}
 
 impl JobRunner {
     /// Creates a new `JobRunner`.
@@ -281,6 +535,56 @@ impl JobRunner {
             + 'static,
     {
         let cancel_flag = Arc::new(AtomicBool::new(false));
+        let parent = if odd_enabled() {
+            Some(TraceContext::fresh(true))
+        } else {
+            None
+        };
+        Self::spawn_inner(name, cancel_flag, parent, work)
+    }
+
+    /// Spawns a background job that retries an idempotent operation under
+    /// `policy`, joining to a [`RetryOutcome`] with attempt accounting.
+    ///
+    /// ODD Phase 5: retries annotate the existing fork-join parent span
+    /// (events only, no new spans — see [`run_with_retry`]).
+    /// [`Error::Cancelled`] is never retried. The `op` closure receives
+    /// the 1-based attempt number.
+    pub fn spawn_with_retry<T, F>(
+        policy: RetryPolicy,
+        name: &str,
+        op: F,
+    ) -> JobHandle<RetryOutcome<T>>
+    where
+        T: Send + 'static,
+        F: FnMut(u32) -> Result<T> + Send + 'static,
+    {
+        Self::spawn_with_name(name, move |_cancel, _progress| {
+            let (result, accounting) = run_with_retry(policy, op);
+            result.map(|value| RetryOutcome {
+                value,
+                attempts: accounting.attempts,
+                backoff_ms_total: accounting.backoff_ms_total,
+            })
+        })
+    }
+
+    /// Shared worker-thread setup for every spawn path: progress
+    /// plumbing, status tracking, plus the ODD fork-join linkage (one
+    /// parent context/span per logical operation, one child per shard).
+    fn spawn_inner<T, F>(
+        name: &str,
+        cancel_flag: Arc<AtomicBool>,
+        parent: Option<TraceContext>,
+        work: F,
+    ) -> JobHandle<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(Arc<AtomicBool>, Arc<dyn Fn(JobProgress) + Send + Sync>) -> Result<T>
+            + Send
+            + 'static,
+    {
+        let job_name = name.to_string();
         let cancel_for_thread = Arc::clone(&cancel_flag);
         let latest_progress = Arc::new(Mutex::new(None));
         let progress_state = Arc::clone(&latest_progress);
@@ -288,6 +592,18 @@ impl JobRunner {
         let history_state = Arc::clone(&progress_history);
         let status = Arc::new(Mutex::new(JobStatus::Running));
         let status_for_thread = Arc::clone(&status);
+        let trace_child: Arc<Mutex<Option<TraceContext>>> = Arc::new(Mutex::new(None));
+        let child_slot = Arc::clone(&trace_child);
+        let parent_span: Option<tracing::Span> = if parent.is_some() {
+            Some(tracing::info_span!(
+                "jobs.fork_join",
+                component = "rs.compare/jobs",
+                job = job_name.clone()
+            ))
+        } else {
+            None
+        };
+        let shard_parent = parent_span.clone();
 
         let progress_fn: Arc<dyn Fn(JobProgress) + Send + Sync> =
             Arc::new(move |p: JobProgress| {
@@ -302,8 +618,22 @@ impl JobRunner {
                 }
             });
 
-        let thread_builder = thread::Builder::new().name(name.to_string());
+        let thread_builder = thread::Builder::new().name(job_name.clone());
         let thread_handle = thread_builder.spawn(move || {
+            // Every shard derives a child of the fork-join parent (read
+            // back after join to prove linkage) and runs under a shard
+            // span that follows from the parent span.
+            if let Some(child) = parent.map(|p| p.child())
+                && let Ok(mut slot) = child_slot.lock()
+            {
+                *slot = Some(child);
+            }
+            let shard_span =
+                tracing::info_span!("jobs.shard", component = "rs.compare/jobs", job = job_name);
+            if let Some(follow) = shard_parent.as_ref() {
+                shard_span.follows_from(follow);
+            }
+            let _shard_guard = shard_span.enter();
             let res = work(cancel_for_thread, progress_fn);
             if let Ok(mut lock) = status_for_thread.lock() {
                 *lock = match &res {
@@ -323,6 +653,9 @@ impl JobRunner {
             latest_progress,
             progress_history,
             status,
+            trace_parent: parent,
+            trace_child,
+            parent_span,
         }
     }
 
@@ -335,48 +668,41 @@ impl JobRunner {
             + 'static,
     {
         let cancel_flag = token.arc_atomic();
-        let cancel_for_thread = Arc::clone(&cancel_flag);
-        let latest_progress = Arc::new(Mutex::new(None));
-        let progress_state = Arc::clone(&latest_progress);
-        let progress_history = Arc::new(Mutex::new(VecDeque::new()));
-        let history_state = Arc::clone(&progress_history);
-        let status = Arc::new(Mutex::new(JobStatus::Running));
-        let status_for_thread = Arc::clone(&status);
+        let parent = if odd_enabled() {
+            Some(TraceContext::fresh(true))
+        } else {
+            None
+        };
+        Self::spawn_inner("autocompare-job", cancel_flag, parent, work)
+    }
 
-        let progress_fn: Arc<dyn Fn(JobProgress) + Send + Sync> =
-            Arc::new(move |p: JobProgress| {
-                if let Ok(mut lock) = progress_state.lock() {
-                    *lock = Some(p.clone());
-                }
-                if let Ok(mut h_lock) = history_state.lock() {
-                    if h_lock.len() >= MAX_PROGRESS_HISTORY {
-                        let _ = h_lock.pop_front();
-                    }
-                    h_lock.push_back(p);
-                }
-            });
-
-        let thread_builder = thread::Builder::new().name("autocompare-job".to_string());
-        let thread_handle = thread_builder.spawn(move || {
-            let res = work(cancel_for_thread, progress_fn);
-            if let Ok(mut lock) = status_for_thread.lock() {
-                *lock = match &res {
-                    Ok(_) => JobStatus::Completed,
-                    Err(Error::Cancelled) => JobStatus::Cancelled,
-                    Err(_) => JobStatus::Failed,
-                };
-            }
-            res
-        });
-
-        let thread = thread_handle.ok();
-
-        JobHandle {
-            cancel_flag,
-            thread,
-            latest_progress,
-            progress_history,
-            status,
+    /// Spawns a fork-join group: every shard runs on its own thread but
+    /// derives a child of ONE shared parent context, so the join below
+    /// can attribute per-shard timings to one logical operation.
+    ///
+    /// ODD Phase 4 Leaf B: parallel shards as child spans of one parent
+    /// with join timings. Shard names are `{name}-shard-{index}`.
+    pub fn spawn_fanout<T, F>(name: &str, shards: Vec<F>) -> FanoutHandle<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(Arc<AtomicBool>, Arc<dyn Fn(JobProgress) + Send + Sync>) -> Result<T>
+            + Send
+            + 'static,
+    {
+        let parent = if odd_enabled() {
+            Some(TraceContext::fresh(true))
+        } else {
+            None
+        };
+        let mut handles = Vec::new();
+        for (index, work) in shards.into_iter().enumerate() {
+            let shard_name = format!("{name}-shard-{index}");
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            handles.push(Self::spawn_inner(&shard_name, cancel_flag, parent, work));
+        }
+        FanoutHandle {
+            parent,
+            shards: handles,
         }
     }
 
@@ -800,5 +1126,143 @@ mod tests {
         assert_eq!(handle.status(), JobStatus::Cancelled);
         let err = handle.join().unwrap_err();
         assert!(matches!(err, Error::Cancelled));
+    }
+
+    #[test]
+    fn test_fanout_parent_linkage_and_join_timings() {
+        // ODD Phase 4 Leaf B: parallel shards as children of one parent
+        // with join timings. When telemetry is on every shard shares
+        // the parent trace id under a distinct span id; when off every
+        // side is None and the values/timings still hold.
+        let make_shard = |value: i32| {
+            move |_cancel: Arc<AtomicBool>,
+                  progress: Arc<dyn Fn(JobProgress) + Send + Sync>|
+                  -> Result<i32> {
+                progress(JobProgress::new(1, Some(2), "shard working"));
+                thread::sleep(Duration::from_millis(5));
+                progress(JobProgress::new(2, Some(2), "shard done"));
+                Ok(value)
+            }
+        };
+        let fanout = JobRunner::spawn_fanout(
+            "odd-fanout-test",
+            vec![make_shard(10), make_shard(20), make_shard(30)],
+        );
+        assert_eq!(fanout.len(), 3);
+        assert!(!fanout.is_empty());
+        let parent = fanout.parent_trace();
+        let report = fanout.join();
+        assert_eq!(report.outcomes.len(), 3);
+        assert_eq!(report.parent, parent);
+        let mut values = Vec::new();
+        let mut seen_spans = Vec::new();
+        for outcome in &report.outcomes {
+            match &outcome.result {
+                Ok(v) => values.push(*v),
+                Err(_) => panic!("shard must succeed"),
+            }
+            assert!(outcome.elapsed_us > 0, "join timing must be recorded");
+            match (parent, outcome.trace) {
+                (Some(p), Some(child)) => {
+                    assert_eq!(child.trace_id, p.trace_id);
+                    assert_ne!(child.span_id, p.span_id);
+                    seen_spans.push(child.span_id);
+                }
+                (None, None) => {}
+                _ => panic!("parent and shard linkage must agree"),
+            }
+        }
+        assert_eq!(values, vec![10, 20, 30]);
+        for (i, a) in seen_spans.iter().enumerate() {
+            for b in seen_spans.iter().skip(i + 1) {
+                assert_ne!(a, b);
+            }
+        }
+    }
+
+    #[test]
+    fn test_retry_backoff_grows_and_caps() {
+        // ODD Phase 5: attempt count, backoff, final outcome — no leaf spam
+        // (events only, so this asserts the pure backoff table instead).
+        let policy = RetryPolicy { max_attempts: 5, base_backoff_ms: 10, max_backoff_ms: 25 };
+        assert_eq!(retry_backoff_ms(&policy, 1), 0);
+        assert_eq!(retry_backoff_ms(&policy, 2), 10);
+        assert_eq!(retry_backoff_ms(&policy, 3), 20);
+        assert_eq!(retry_backoff_ms(&policy, 4), 25);
+        assert_eq!(retry_backoff_ms(&policy, 5), 25);
+    }
+
+    #[test]
+    fn test_retry_counts_attempts_then_succeeds() {
+        let policy = RetryPolicy { max_attempts: 3, base_backoff_ms: 0, max_backoff_ms: 0 };
+        let mut calls = 0u32;
+        let (result, accounting) = run_with_retry(policy, |attempt| {
+            calls += 1;
+            assert_eq!(attempt, calls);
+            if attempt < 3 {
+                Err(Error::Io {
+                    path: "retry-test".to_string(),
+                    source: std::io::Error::other("boom"),
+                })
+            } else {
+                Ok("ok")
+            }
+        });
+        assert_eq!(result.unwrap(), "ok");
+        assert_eq!(calls, 3);
+        assert_eq!(accounting.attempts, 3);
+        assert!(accounting.succeeded);
+        assert_eq!(accounting.backoff_ms_total, 0);
+    }
+
+    #[test]
+    fn test_retry_exhausts_and_reports_final_outcome() {
+        let policy = RetryPolicy { max_attempts: 2, base_backoff_ms: 0, max_backoff_ms: 0 };
+        let (result, accounting) = run_with_retry(policy, |_| {
+            Err::<u32, _>(Error::Unsupported {
+                path: "t".to_string(),
+                what: "nope",
+            })
+        });
+        assert!(result.is_err());
+        assert_eq!(accounting.attempts, 2);
+        assert!(!accounting.succeeded);
+    }
+
+    #[test]
+    fn test_retry_does_not_retry_cancelled() {
+        let policy = RetryPolicy::default();
+        let mut calls = 0u32;
+        let (result, accounting) = run_with_retry(policy, |_| {
+            calls += 1;
+            Err::<u32, _>(Error::Cancelled)
+        });
+        assert!(matches!(result, Err(Error::Cancelled)));
+        assert_eq!(calls, 1);
+        assert_eq!(accounting.attempts, 1);
+        assert!(!accounting.succeeded);
+    }
+
+    #[test]
+    fn test_spawn_with_retry_reports_accounting() {
+        let tries = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let tries_clone = Arc::clone(&tries);
+        let policy = RetryPolicy { max_attempts: 3, base_backoff_ms: 0, max_backoff_ms: 0 };
+        let handle = JobRunner::spawn_with_retry(policy, "odd-retry-test", move |attempt| {
+            tries_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if attempt < 2 {
+                Err(Error::Io {
+                    path: "retry-spawn".to_string(),
+                    source: std::io::Error::other("flaky"),
+                })
+            } else {
+                Ok(7)
+            }
+        });
+        let outcome = handle.join().expect("retry spawn joins");
+        assert_eq!(outcome.value, 7);
+        assert_eq!(outcome.attempts, 2);
+        assert_eq!(outcome.backoff_ms_total, 0);
+        assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 }
