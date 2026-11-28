@@ -288,11 +288,32 @@ export function setActiveTrace(ctx: unknown): void {
   }
 }
 
-/** Pop the most recently pushed ambient trace (no-op when already empty). */
-export function clearActiveTrace(): void {
-  if (activeTraceStack.length > 0) {
-    activeTraceStack.pop();
+/**
+ * Remove a previously pushed ambient trace. When `ctx` is supplied, removes
+ * the exact matching `(trace_id, span_id)` entry so out-of-order async
+ * completions never pop another operation's trace. When omitted, pops the
+ * top entry (no-op when already empty).
+ */
+export function clearActiveTrace(ctx?: unknown): void {
+  if (activeTraceStack.length === 0) return;
+  if (ctx !== undefined && ctx !== null) {
+    try {
+      const target = parse(ctx);
+      if (target !== null) {
+        for (let i = activeTraceStack.length - 1; i >= 0; i -= 1) {
+          const cur = activeTraceStack[i];
+          if (cur.trace_id === target.trace_id && cur.span_id === target.span_id) {
+            activeTraceStack.splice(i, 1);
+            return;
+          }
+        }
+        return;
+      }
+    } catch {
+      // Fall through to pop
+    }
   }
+  activeTraceStack.pop();
 }
 
 /**

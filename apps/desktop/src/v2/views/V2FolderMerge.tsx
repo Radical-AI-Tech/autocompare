@@ -121,7 +121,7 @@ export default function V2FolderMerge({
       }
     } finally {
       if (obs !== null) {
-        clearActiveTrace();
+        clearActiveTrace(obs.context());
         endSpan(obs);
       }
       setLoading(false);

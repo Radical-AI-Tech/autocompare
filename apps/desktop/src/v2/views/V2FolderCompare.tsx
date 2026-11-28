@@ -174,7 +174,7 @@ export default function V2FolderCompare({
         }
       } finally {
         if (obs !== null) {
-          clearActiveTrace();
+          clearActiveTrace(obs.context());
           endSpan(obs);
         }
         setLoading(false);

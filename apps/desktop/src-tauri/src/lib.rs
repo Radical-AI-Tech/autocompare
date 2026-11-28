@@ -11,8 +11,10 @@
 pub mod commands;
 pub mod menu;
 pub mod state;
+pub mod telemetry;
 
 use state::AppState;
+use telemetry::DesktopTelemetry;
 
 /// Full IPC command table (Wave 1R audit trail).
 ///
@@ -70,9 +72,12 @@ pub const COMMANDS: &[&str] = &[
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let desktop_telemetry = std::sync::Arc::new(DesktopTelemetry::init_default());
+    let telemetry_for_exit = std::sync::Arc::clone(&desktop_telemetry);
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState::default())
+        .manage(desktop_telemetry)
         .setup(|app| {
             match menu::build_menu(app.handle()) {
                 Ok(menu) => {
@@ -134,9 +139,14 @@ pub fn run() {
 
     match builder.build(tauri::generate_context!()) {
         Ok(app) => {
-            app.run(|_handle, _event| {});
+            app.run(move |_handle, event| {
+                if matches!(event, tauri::RunEvent::Exit) {
+                    telemetry_for_exit.shutdown();
+                }
+            });
         }
         Err(err) => {
+            telemetry_for_exit.shutdown();
             eprintln!("desktop: failed to build Tauri app: {err}");
         }
     }
