@@ -1,6 +1,7 @@
 import { describe, it, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import {
+  emitSpanEvent,
   endSpan,
   setTelemetryEnabled,
   startChildSpan,
@@ -121,5 +122,40 @@ describe("observability tracer (ODD Phase 2 Leaf B)", () => {
     assert.ok(endSpan(span) !== null);
     assert.equal(endSpan(span), null);
     assert.equal(getBufferedRecords().length, 1);
+  });
+
+  it("emitSpanEvent links a redacted event to its span", () => {
+    const span = startRootSpan({ op: "text.compare" });
+    const event = emitSpanEvent(span, "ui.tab_dirty", {
+      attributes: { tab: "tab-text-1", from: "clean", to: "dirty" },
+    });
+    assert.ok(event !== null);
+    assert.equal(event["kind"], "event");
+    assert.equal(event["name"], "ui.tab_dirty");
+    assert.equal(event["trace_id"], span.trace_id);
+    assert.equal(event["span_id"], span.span_id);
+    assert.equal(event["severity"], "info");
+    assert.ok(typeof event["at"] === "string");
+    endSpan(span);
+    assert.equal(getBufferedRecords().length, 2);
+  });
+
+  it("error events bypass sampling like error spans", () => {
+    const span = startRootSpan({ op: "ui.tab_switch", sampled: false });
+    assert.equal(
+      emitSpanEvent(span, "ui.render", { attributes: { ok: true } }),
+      null,
+      "info events on sampled-out traces are dropped",
+    );
+    const kept = emitSpanEvent(span, "ui.render_failed", {
+      severity: "error",
+      attributes: { github_token: "ghp_deadbeef" },
+    });
+    assert.ok(kept !== null);
+    assert.equal(kept["severity"], "error");
+    assert.equal(
+      (kept["attributes"] as Record<string, unknown>)["github_token"],
+      "[redacted]",
+    );
   });
 });

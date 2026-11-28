@@ -24,7 +24,12 @@ import {
   type TraceContext,
 } from "./context.ts";
 import { redactAttributes, type RedactOptions } from "./redact.ts";
-import { emitSpan, noteInstrumentationError, type SinkRecord } from "./sink.ts";
+import {
+  emitEvent,
+  emitSpan,
+  noteInstrumentationError,
+  type SinkRecord,
+} from "./sink.ts";
 
 export const SCHEMA_VERSION = 1;
 export const REDACTION_MARKER = "v1-default";
@@ -321,6 +326,74 @@ export function endSpan(span: Span): SpanRecord | null {
       }
     }
     emitSpan(record);
+    return record;
+  } catch {
+    noteInstrumentationError();
+    return null;
+  }
+}
+
+export type EventSeverity = "debug" | "info" | "warn" | "error";
+
+export interface SpanEventOptions {
+  severity?: EventSeverity;
+  attributes?: Record<string, unknown>;
+  repro?: { e2e?: string; fixture?: string };
+  redact?: RedactOptions;
+}
+
+export interface SpanEventRecord extends SinkRecord {
+  schema_version: 1;
+  kind: "event";
+  name: string;
+  trace_id: string;
+  span_id: string;
+  at: string;
+  severity: EventSeverity;
+  attributes: Record<string, unknown>;
+  repro?: { e2e?: string; fixture?: string };
+}
+
+/**
+ * Emit a point-in-time event linked to a span (ODD §6 event envelope).
+ * Attributes are redacted; `error` severity bypasses sampling like error
+ * spans (§7). Returns the record, or `null` when dropped/off. Never throws.
+ */
+export function emitSpanEvent(
+  span: Span,
+  name: string,
+  opts?: SpanEventOptions,
+): SpanEventRecord | null {
+  try {
+    if (span === null || span === undefined) return null;
+    const state = spanStates.get(span as unknown as object);
+    if (state === undefined || state.ended) return null;
+    if (typeof name !== "string" || name.length === 0) return null;
+    if (!isTelemetryEnabled()) return null;
+    const severity = opts?.severity ?? "info";
+    const isError = severity === "error";
+    if (!shouldKeep(state.ctx, isError)) return null;
+    const record: SpanEventRecord = {
+      schema_version: SCHEMA_VERSION,
+      kind: "event",
+      name,
+      trace_id: state.ctx.trace_id,
+      span_id: state.ctx.span_id,
+      at: new Date().toISOString(),
+      severity,
+      attributes: redactAttributes(opts?.attributes ?? {}, {
+        allowPaths: opts?.redact?.allowPaths ?? state.redact.allowPaths,
+      }),
+    };
+    if (opts?.repro !== undefined) {
+      const repro: { e2e?: string; fixture?: string } = {};
+      if (typeof opts.repro.e2e === "string") repro.e2e = opts.repro.e2e;
+      if (typeof opts.repro.fixture === "string") {
+        repro.fixture = opts.repro.fixture;
+      }
+      if (Object.keys(repro).length > 0) record.repro = repro;
+    }
+    emitEvent(record);
     return record;
   } catch {
     noteInstrumentationError();

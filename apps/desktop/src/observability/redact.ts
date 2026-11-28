@@ -17,6 +17,11 @@
 export interface RedactOptions {
   /** Opt-in to emit raw paths (default false → hash). Mirrors `obs.allowPaths`. */
   allowPaths?: boolean;
+  /**
+   * Per-session salt for path hashing (mirrors Rust `hash_path(path, salt)`).
+   * When omitted, the module salt from `setPathSalt` is used (default "").
+   */
+  salt?: string;
 }
 
 /** Truncation budgets (§11). */
@@ -59,12 +64,37 @@ export function toSnakeCase(key: string): string {
 }
 
 /** Deterministic non-crypto hash for path placeholders (no fs/crypto deps). */
-function hashPath(value: string): string {
+function hashPathWithSalt(value: string, salt: string): string {
+  // Domain separation mirrors Rust `hash_path` (salt + 0x00 + path);
+  // djb2 stands in for SHA-256 to stay sync + browser-safe.
+  // Empty salt hashes the bare path so default output is stable.
+  const input = salt === "" ? value : `${salt}\0${value}`;
   let h = 5381;
-  for (let i = 0; i < value.length; i += 1) {
-    h = ((h << 5) + h + value.charCodeAt(i)) | 0;
+  for (let i = 0; i < input.length; i += 1) {
+    h = ((h << 5) + h + input.charCodeAt(i)) | 0;
   }
   return `path_hash:${(h >>> 0).toString(16).padStart(8, "0")}`;
+}
+
+/** Module-level per-session salt (mirrors the Rust per-session salt). */
+let pathSalt = "";
+
+export function setPathSalt(salt: string): void {
+  pathSalt = typeof salt === "string" ? salt : "";
+}
+
+export function getPathSalt(): string {
+  return pathSalt;
+}
+
+function effectiveSalt(opts?: RedactOptions): string {
+  if (opts?.salt !== undefined) return opts.salt;
+  return pathSalt;
+}
+
+/** Salted path hash: same path + different salt → different token. */
+export function hashPathSalted(value: string, salt: string): string {
+  return hashPathWithSalt(value, salt);
 }
 
 function truncate(value: string, budget: number): string {
@@ -87,7 +117,7 @@ function scrubText(value: string): string {
 
 export function redactPath(value: string, opts?: RedactOptions): string {
   if (opts?.allowPaths === true) return truncate(value, STRING_BUDGET);
-  return hashPath(value);
+  return hashPathWithSalt(value, effectiveSalt(opts));
 }
 
 /** Redact stderr output: truncate to 500 chars, then secret-scan (§11). */
@@ -154,7 +184,10 @@ export function redactAttributes(
   opts?: RedactOptions,
 ): Record<string, unknown> {
   try {
-    const options: RedactOptions = { allowPaths: opts?.allowPaths === true };
+    const options: RedactOptions = {
+      allowPaths: opts?.allowPaths === true,
+      salt: effectiveSalt(opts),
+    };
     const result = redactValue(input, "", options, 0, new Set());
     if (result !== null && typeof result === "object" && !Array.isArray(result)) {
       return result as Record<string, unknown>;

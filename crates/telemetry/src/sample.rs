@@ -43,9 +43,14 @@ impl Sampling {
 
     /// Global kill-switch: `AUTOCOMPARE_TELEMETRY=off` disables everything.
     pub fn enabled() -> bool {
-        std::env::var("AUTOCOMPARE_TELEMETRY")
-            .map(|v| !v.eq_ignore_ascii_case("off"))
-            .unwrap_or(true)
+        Self::enabled_for(std::env::var("AUTOCOMPARE_TELEMETRY").ok().as_deref())
+    }
+
+    /// Pure kill-switch predicate (kept separate so tests stay deterministic
+    /// without touching process env): only the exact value `off` (any ASCII
+    /// case) disables; unset or anything else enables.
+    fn enabled_for(value: Option<&str>) -> bool {
+        value.is_none_or(|v| !v.eq_ignore_ascii_case("off"))
     }
 
     /// Error spans are always kept; allowlisted ops are always kept.
@@ -57,5 +62,54 @@ impl Sampling {
             return true;
         }
         dice < self.rate
+    }
+
+    /// Roll the dice for a non-error op (`rand` intentionally avoided: the
+    /// caller owns randomness so tests stay deterministic).
+    pub fn should_sample(&self, op: &str, dice: f64) -> bool {
+        self.keep(op, false, dice)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errors_bypass_zero_rate() {
+        let s = Sampling::new(0.0);
+        assert!(s.keep("text.compare", true, 0.99));
+        assert!(!s.keep("text.compare", false, 0.99));
+    }
+
+    #[test]
+    fn allowlist_bypasses_sampling() {
+        let mut s = Sampling::new(0.0);
+        s.always.push("sync.apply".to_string());
+        assert!(s.keep("sync.apply", false, 0.99));
+        assert!(!s.keep("text.compare", false, 0.99));
+    }
+
+    #[test]
+    fn rate_is_clamped_and_full_rate_keeps_all() {
+        assert_eq!(Sampling::new(9.9).rate, 1.0);
+        assert_eq!(Sampling::new(-1.0).rate, 0.0);
+        let full = Sampling::new(1.0);
+        assert!(full.keep("text.compare", false, 0.999));
+        assert!(full.should_sample("text.compare", 0.0));
+    }
+
+    #[test]
+    fn kill_switch_reads_env() {
+        // Pure predicate: only exact "off" (any case) disables.
+        assert!(Sampling::enabled_for(None));
+        assert!(Sampling::enabled_for(Some("on")));
+        assert!(Sampling::enabled_for(Some("1")));
+        assert!(Sampling::enabled_for(Some("")));
+        assert!(!Sampling::enabled_for(Some("off")));
+        assert!(!Sampling::enabled_for(Some("OFF")));
+        assert!(!Sampling::enabled_for(Some("Off")));
+        // Live env read must never fail; result depends on the runner env.
+        let _ = Sampling::enabled();
     }
 }
