@@ -1,5 +1,3 @@
-import { ArrowDownToLine, Search } from "lucide-react";
-import { Button, Checkbox, ToolbarButton } from "../../../ui";
 /**
  * Wave-71: single-row hex controls toolbar (Beyond Compare style).
  *
@@ -12,6 +10,9 @@ import { Button, Checkbox, ToolbarButton } from "../../../ui";
  * legacy testids ride the same controls so wave-19/23/36/42/55/60/62/66L
  * specs keep passing unmodified.
  */
+
+import { ArrowDownToLine, ChevronLeft, ChevronRight, Search } from "lucide-react";
+import { Button, Checkbox, Field, Select, StatusText, ToolbarButton, UnifiedNavCluster } from "../../../ui";
 
 export interface HexToolbarProps {
   readonly pageLabel: string;
@@ -27,7 +28,27 @@ export interface HexToolbarProps {
   readonly onToggleFind: () => void;
   readonly gotoOpen: boolean;
   readonly onToggleGoto: () => void;
-}// Wave-55 typography contract: the copy buttons keep the ac-chrome-label
+  // HEX2 (BC parity batch): diff-only navigation (prev/next differing
+  // offset via the existing hex page IPC), bytes-per-line layout, and
+  // the sync-scroll follow toggle. All live in this ONE toolbar row
+  // (chrome budget: no new stacked rows, no popover chrome).
+  readonly onPrevDiff: () => void;
+  readonly onNextDiff: () => void;
+  /**
+   * Wave-216 R5: ViewCommandBus hook for diff nav (Text/Merge
+   * `onBusCommand` parity). Page Prev/Next stay local; only the
+   * Prev/Next-DIFF buttons ride the bus when the prop is provided.
+   */
+  readonly onBusCommand?: (cmd: "prev" | "next") => void;
+  readonly diffNavBusy: boolean;
+  readonly diffStatusText: string;
+  readonly bytesPerRow: number;
+  readonly onBytesPerRow: (v: number) => void;
+  readonly syncScroll: boolean;
+  readonly onToggleSyncScroll: (v: boolean) => void;
+}
+
+// Wave-55 typography contract: the copy buttons keep the ac-chrome-label
 // ramp (tight tracking), so `hex-copy-bar`'s first button still measures
 // -0.12px letter-spacing.
 export default function HexToolbar(props: HexToolbarProps): React.JSX.Element {
@@ -45,6 +66,15 @@ export default function HexToolbar(props: HexToolbarProps): React.JSX.Element {
     onToggleFind,
     gotoOpen,
     onToggleGoto,
+    onPrevDiff,
+    onNextDiff,
+    onBusCommand,
+    diffNavBusy,
+    diffStatusText,
+    bytesPerRow,
+    onBytesPerRow,
+    syncScroll,
+    onToggleSyncScroll,
   } = props;
   return (
     <div
@@ -53,26 +83,70 @@ export default function HexToolbar(props: HexToolbarProps): React.JSX.Element {
       data-testid="hexview/toolbar"
       className="tv-controls-bar"
     >
-      <Button onClick={onPrevPage} disabled={prevDisabled}>
+      <ToolbarButton data-testid="hexview/toolbar-prev-page" onClick={onPrevPage} disabled={prevDisabled} icon={ChevronLeft} label="Prev">
         Prev
-      </Button>
-      <Button onClick={onNextPage} disabled={nextDisabled}>
+      </ToolbarButton>
+      <ToolbarButton data-testid="hexview/toolbar-next-page" onClick={onNextPage} disabled={nextDisabled} icon={ChevronRight} label="Next">
         Next
-      </Button>
-      <span
-        data-testid="hexview/page-label"
-        className="text-[length:var(--ac-font-size-ui)] font-normal leading-[var(--ac-line-height-ui)] tracking-[var(--ac-letter-spacing-ui-tight)] text-[var(--ac-fg-muted)]"
-      >
+      </ToolbarButton>
+      <StatusText data-testid="hexview/page-label">
         {pageLabel}
-      </span>
+      </StatusText>
       <span aria-hidden="true" className="tv-controls-sep" />
-      <Checkbox data-testid="hexview/diffsonly-toggle" label="onToggleDiffsOnly(e.target.checked)}" checked={diffsOnly} onChange={(e) => onToggleDiffsOnly(e.target.checked)} />
+      {/* HEX2: diff-only navigation (BC next/previous difference).
+          Wave-239: rides the shared UnifiedNavCluster (bus-first, same testids). */}
+      <UnifiedNavCluster
+        prevTestid="hex-diff-prev"
+        nextTestid="hex-diff-next"
+        prevLabel="Prev diff"
+        nextLabel="Next diff"
+        onPrev={onPrevDiff}
+        onNext={onNextDiff}
+        prevDisabled={diffNavBusy}
+        nextDisabled={diffNavBusy}
+        onBusCommand={onBusCommand}
+      />
+      <StatusText data-testid="hex-diff-status" role="status">
+        {diffStatusText}
+      </StatusText>
       <span aria-hidden="true" className="tv-controls-sep" />
-      <span data-testid="hex-copy-bar" className="inline-flex flex-wrap items-center gap-[var(--ac-space-2)]">
-        <Button data-testid="hex-copy-hex" onClick={onCopyHex}>
+      <Checkbox
+        id="hexview/diffsonly-toggle"
+        data-testid="hexview/diffsonly-toggle"
+        label="Differences only"
+        checked={diffsOnly}
+        onChange={(e) => onToggleDiffsOnly(e.target.checked)}
+      />
+      {/* HEX2: bytes-per-line layout (BC hex columns parity) + sync-scroll
+          follow toggle. Shared Field primitive, same row, no stacked chrome. */}
+      <Field label="Bytes/line" htmlFor="hexview/bytes-per-line">
+        <Select
+          id="hexview/bytes-per-line"
+          data-testid="hexview/bytes-per-line"
+          aria-label="Bytes per line"
+          controlSize="sm"
+          value={String(bytesPerRow)}
+          onChange={(e) => onBytesPerRow(Number(e.target.value))}
+        >
+          <option value="8">8</option>
+          <option value="16">16</option>
+          <option value="32">32</option>
+        </Select>
+      </Field>
+      <Checkbox
+        id="hexview/sync-toggle"
+        data-testid="hexview/sync-toggle"
+        label="Sync scroll"
+        title="Follow the selection on both panes together"
+        checked={syncScroll}
+        onChange={(e) => onToggleSyncScroll(e.target.checked)}
+      />
+      <span aria-hidden="true" className="tv-controls-sep" />
+      <span data-testid="hex-copy-bar" className="ac-control-group">
+        <Button data-testid="hex-copy-hex" size="sm" onClick={onCopyHex}>
           Copy hex
         </Button>
-        <Button data-testid="hex-copy-ascii" onClick={onCopyAscii}>
+        <Button data-testid="hex-copy-ascii" size="sm" onClick={onCopyAscii}>
           Copy ASCII
         </Button>
       </span>
@@ -80,25 +154,21 @@ export default function HexToolbar(props: HexToolbarProps): React.JSX.Element {
       <ToolbarButton
         data-testid="hexview/toolbar-find"
         label={findOpen ? "Hide find (Ctrl+F)" : "Show find (Ctrl+F)"}
-        aria-label={findOpen ? "Hide find (Ctrl+F)" : "Show find (Ctrl+F)"}
         title="Find bytes (Ctrl+F)"
-        aria-expanded={findOpen}
+        expanded={findOpen}
+        icon={Search}
         onClick={onToggleFind}
-        
       >
-        <Search size={14} strokeWidth={1.75} aria-hidden="true" />
         <span>Find</span>
       </ToolbarButton>
       <ToolbarButton
         data-testid="hexview/toolbar-goto"
         label={gotoOpen ? "Hide goto (Ctrl+G)" : "Show goto (Ctrl+G)"}
-        aria-label={gotoOpen ? "Hide goto (Ctrl+G)" : "Show goto (Ctrl+G)"}
         title="Goto offset (Ctrl+G)"
-        aria-expanded={gotoOpen}
+        expanded={gotoOpen}
+        icon={ArrowDownToLine}
         onClick={onToggleGoto}
-        
       >
-        <ArrowDownToLine size={14} strokeWidth={1.75} aria-hidden="true" />
         <span>Goto</span>
       </ToolbarButton>
     </div>

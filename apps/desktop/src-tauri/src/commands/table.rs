@@ -34,7 +34,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use super::{read_file_meta, FileMetaDto};
+use super::{FileMetaDto, read_file_meta};
 
 /// Maximum table file size accepted for parsing (both sides).
 pub const TABLE_MAX_BYTES: u64 = 8 * 1024 * 1024;
@@ -47,6 +47,9 @@ pub const MAX_PAGE_COLS: u64 = 128;
 
 /// Maximum hits returned by one [`table_find`] call (both sides).
 pub const MAX_FIND_HITS: usize = 100;
+
+/// Parsed table payload: (header, data rows, sheet names).
+type TableColumns = (Vec<String>, Vec<Vec<String>>, Vec<String>);
 
 /// Summary of one table comparison. Mirrors `ipc/table.ts` `TableSummary`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,6 +81,15 @@ pub struct TableSummary {
     pub left_meta: Option<FileMetaDto>,
     #[serde(default)]
     pub right_meta: Option<FileMetaDto>,
+    /// Sheet names when left file is an Excel `.xlsx` workbook.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_sheets: Vec<String>,
+    /// Sheet names when right file is an Excel `.xlsx` workbook.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub right_sheets: Vec<String>,
+    /// Active compared sheet name when either side is an `.xlsx` workbook.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_sheet: Option<String>,
 }
 
 /// One bounded cell window over both tables.
@@ -128,7 +140,29 @@ pub struct TableHit {
     pub value: String,
 }
 
-/// Server-side session: parsed tables plus the effective key columns.
+/// Receipt returned after mutating a single cached table cell.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TableEditReceipt {
+    pub session_id: String,
+    pub side: String,
+    pub row: u64,
+    pub col: u64,
+    pub value: String,
+}
+
+/// Receipt returned after serializing one table side back to disk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TableSaveReceipt {
+    pub session_id: String,
+    pub side: String,
+    pub path: String,
+    pub rows_written: u64,
+    pub bytes_written: u64,
+}
+
+/// Server-side session: parsed tables plus the effective delimiter.
 /// Parsed rows never cross IPC except through bounded pages/hits; the
 /// summary itself is returned to the caller at compare time.
 #[derive(Debug, Clone)]
@@ -137,6 +171,7 @@ struct TableSession {
     header_r: Vec<String>,
     rows_l: Vec<Vec<String>>,
     rows_r: Vec<Vec<String>>,
+    delim: char,
 }
 
 static SESSIONS: LazyLock<Mutex<HashMap<String, TableSession>>> =
@@ -215,10 +250,10 @@ fn end_row(field: &mut String, row: &mut Vec<String>, rows: &mut Vec<Vec<String>
     }
 }
 
-/// Parses one delimited file: rows of cells with `,` separators,
+/// Parses one delimited file: rows of cells with `delim` separators,
 /// RFC-4180-lite quoting (doubled `""` escapes, delimiters and
 /// newlines inside quotes are data) and `\r\n` tolerance.
-fn parse_csv(text: &str) -> Vec<Vec<String>> {
+fn parse_csv(text: &str, delim: char) -> Vec<Vec<String>> {
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut row: Vec<String> = Vec::new();
     let mut field = String::new();
@@ -241,7 +276,7 @@ fn parse_csv(text: &str) -> Vec<Vec<String>> {
             }
         } else if c == '"' && field.is_empty() {
             in_quotes = true;
-        } else if c == ',' {
+        } else if c == delim {
             row.push(std::mem::take(&mut field));
         } else if c == '\n' {
             end_row(&mut field, &mut row, &mut rows);
@@ -260,9 +295,21 @@ fn parse_csv(text: &str) -> Vec<Vec<String>> {
     rows
 }
 
-/// Reads, size-caps and parses one table file into `(header, rows)`.
-/// The first row is the header (empty when the file has no rows).
-fn load_table(path: &Path) -> Result<(Vec<String>, Vec<Vec<String>>), String> {
+fn is_xlsx_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("xlsx"))
+}
+
+/// Reads, size-caps and parses one table file (CSV/delimited or Excel `.xlsx`)
+/// into `(header, rows, sheet_names)`.
+/// For `.xlsx` workbooks, selects `requested_sheet` (or the first sheet when
+/// `None`) and splits the first row as the header.
+fn load_table(
+    path: &Path,
+    delim: char,
+    requested_sheet: Option<&str>,
+) -> Result<TableColumns, String> {
     let size = match std::fs::metadata(path) {
         Ok(meta) => meta.len(),
         Err(err) => return Err(open_msg(path, &err)),
@@ -277,13 +324,34 @@ fn load_table(path: &Path) -> Result<(Vec<String>, Vec<Vec<String>>), String> {
         Ok(b) => b,
         Err(err) => return Err(open_msg(path, &err)),
     };
+    if is_xlsx_path(path) {
+        let wb = autocompare_diff::Workbook::from_xlsx(bytes.as_slice())
+            .ok_or_else(|| format!("{}: not a valid Excel (.xlsx) workbook", path.display()))?;
+        let sheet_names: Vec<String> = wb.sheets.iter().map(|s| s.name.clone()).collect();
+        let picked = match requested_sheet {
+            Some(name) => wb.sheet(name),
+            None => wb.sheets.first(),
+        };
+        let Some(sheet) = picked else {
+            return Ok((Vec::new(), Vec::new(), sheet_names));
+        };
+        let mut rows = sheet.table.rows.clone();
+        if !sheet.table.header.is_empty() {
+            return Ok((sheet.table.header.clone(), rows, sheet_names));
+        }
+        if rows.is_empty() {
+            return Ok((Vec::new(), Vec::new(), sheet_names));
+        }
+        let header = rows.remove(0);
+        return Ok((header, rows, sheet_names));
+    }
     let text = String::from_utf8_lossy(bytes.as_slice());
-    let mut rows = parse_csv(text.as_ref());
+    let mut rows = parse_csv(text.as_ref(), delim);
     if rows.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok((Vec::new(), Vec::new(), Vec::new()));
     }
     let header = rows.remove(0);
-    Ok((header, rows))
+    Ok((header, rows, Vec::new()))
 }
 
 fn width(rows: &[Vec<String>]) -> usize {
@@ -322,18 +390,126 @@ fn detect_key_column(rows: &[Vec<String>]) -> Option<usize> {
     None
 }
 
+/// Resolves the optional `delimiter` wire param to one separator
+/// char. Omitted or empty means `,` (legacy path byte-identical); a
+/// single char wins; anything longer is an honest error (prevents
+/// silent mis-splits).
+fn resolve_delimiter(raw: Option<String>) -> Result<char, String> {
+    match raw {
+        None => Ok(','),
+        Some(s) if s.is_empty() => Ok(','),
+        Some(s) => match s.chars().count() {
+            1 => Ok(s.chars().next().unwrap_or(',')),
+            _ => Err("delimiter must be a single character".to_string()),
+        },
+    }
+}
+
+/// Resolves the optional numeric tolerance from its three accepted
+/// spellings (`numericTolerance` / `numeric_tolerance` / `epsilon`,
+/// first `Some` wins). Omitted means exact numeric equality; a set
+/// value must be finite and `>= 0` (mirrors the engine
+/// `cells_equal_with_tolerance` contract).
+fn resolve_numeric_tolerance(
+    numeric_tolerance_camel: Option<f64>,
+    numeric_tolerance_snake: Option<f64>,
+    epsilon: Option<f64>,
+) -> Result<Option<f64>, String> {
+    let picked = numeric_tolerance_camel
+        .or(numeric_tolerance_snake)
+        .or(epsilon);
+    match picked {
+        None => Ok(None),
+        Some(v) if v.is_finite() && v >= 0.0 => Ok(Some(v)),
+        Some(_) => Err("numeric tolerance must be a finite number >= 0".to_string()),
+    }
+}
+
+/// Parses both cells as finite `f64` (surrounding whitespace ignored)
+/// and reports `|a - b| <= tol`. Non-numeric text, NaN/infinite
+/// values and invalid tolerances never match (mirrors the engine
+/// `cells_equal_with_tolerance` numeric half).
+fn numeric_cells_equal(a: &str, b: &str, tol: f64) -> bool {
+    if !(tol.is_finite() && tol >= 0.0) {
+        return false;
+    }
+    let (Ok(x), Ok(y)) = (a.trim().parse::<f64>(), b.trim().parse::<f64>()) else {
+        return false;
+    };
+    if !x.is_finite() || !y.is_finite() {
+        return false;
+    }
+    (x - y).abs() <= tol
+}
+
+/// Normalises one cell for tolerant comparison: trims and collapses
+/// whitespace runs when `ignore_space`, case-folds when `ignore_case`.
+/// Displayed cells are untouched; only equality goes through here.
+fn norm_cell(cell: &str, ignore_case: bool, ignore_space: bool) -> String {
+    let mut s = if ignore_space {
+        cell.split_whitespace().collect::<Vec<&str>>().join(" ")
+    } else {
+        cell.to_owned()
+    };
+    if ignore_case {
+        s = s.to_lowercase();
+    }
+    s
+}
+
+fn cells_equal(
+    a: &str,
+    b: &str,
+    ignore_case: bool,
+    ignore_space: bool,
+    numeric_tol: Option<f64>,
+) -> bool {
+    // Exact win first, then the numeric-tolerance half (engine order:
+    // exact, case-fold via flags below, numeric). A set tolerance lets
+    // "1.001" equal "1.002" at 0.01 without touching text equality.
+    if a == b {
+        return true;
+    }
+    if let Some(tol) = numeric_tol
+        && numeric_cells_equal(a, b, tol)
+    {
+        return true;
+    }
+    norm_cell(a, ignore_case, ignore_space) == norm_cell(b, ignore_case, ignore_space)
+}
+
+fn rows_equal(
+    a: &[String],
+    b: &[String],
+    ignore_case: bool,
+    ignore_space: bool,
+    numeric_tol: Option<f64>,
+) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|(x, y)| cells_equal(x, y, ignore_case, ignore_space, numeric_tol))
+}
+
 /// Aligns rows by key column and counts `(matching, modified,
 /// left_only, right_only)`. Rows with empty/missing keys count as
 /// one-sided; duplicate right keys attach to their first row.
-fn align_counts(left: &[Vec<String>], right: &[Vec<String>], key: usize) -> (u64, u64, u64, u64) {
-    let mut right_index: HashMap<&str, usize> = HashMap::new();
+/// Key lookup and row equality honour `ignore_case` / `ignore_space`.
+fn align_counts(
+    left: &[Vec<String>],
+    right: &[Vec<String>],
+    key: usize,
+    ignore_case: bool,
+    ignore_space: bool,
+    numeric_tol: Option<f64>,
+) -> (u64, u64, u64, u64) {
+    let mut right_index: HashMap<String, usize> = HashMap::new();
     let mut right_no_key: u64 = 0;
     for (i, row) in right.iter().enumerate() {
         match row.get(key) {
             Some(cell) if !cell.trim().is_empty() => {
-                if !right_index.contains_key(cell.as_str()) {
-                    right_index.insert(cell.as_str(), i);
-                }
+                let norm = norm_cell(cell, ignore_case, ignore_space);
+                right_index.entry(norm).or_insert(i);
             }
             _ => {
                 right_no_key = right_no_key.saturating_add(1);
@@ -345,16 +521,18 @@ fn align_counts(left: &[Vec<String>], right: &[Vec<String>], key: usize) -> (u64
     let mut modified: u64 = 0;
     let mut left_only: u64 = 0;
     for row in left {
-        let key_text: Option<&str> = match row.get(key) {
-            Some(cell) if !cell.trim().is_empty() => Some(cell.as_str()),
+        let key_text: Option<String> = match row.get(key) {
+            Some(cell) if !cell.trim().is_empty() => {
+                Some(norm_cell(cell, ignore_case, ignore_space))
+            }
             _ => None,
         };
         match key_text {
-            Some(k) => match right_index.get(k) {
+            Some(k) => match right_index.get(&k) {
                 Some(pos) => {
                     used.insert(*pos);
                     let same = match right.get(*pos) {
-                        Some(rrow) => rrow == row,
+                        Some(rrow) => rows_equal(rrow, row, ignore_case, ignore_space, numeric_tol),
                         None => false,
                     };
                     if same {
@@ -431,17 +609,54 @@ fn page_cells(cells: &[String], start_col: u64, col_limit: u64) -> Vec<String> {
 /// Compare parity). A non-empty list wins when EVERY index is in-range
 /// for BOTH tables; otherwise (empty list, or any index out of range)
 /// the call falls back to the pre-66M auto-detect path byte-identically.
+///
+/// Wave-163c: optional `ignoreCase`/`ignore_case` and
+/// `ignoreSpace`/`ignore_space` tolerate case and whitespace in cell
+/// comparison (positional and key mode alike). Either spelling wins;
+/// omitted flags mean byte-identical cells. Old callers sending only
+/// `{left, right, by_key, key_columns}` are unaffected.
+///
+/// Wave-C2c: optional `delimiter` (single-char string, omitted/empty
+/// = `,`), plus optional numeric tolerance under three spellings
+/// (`numericTolerance` / `numeric_tolerance` / `epsilon`, first `Some`
+/// wins, must be finite `>= 0`). The tolerance lets near-equal numbers
+/// (`1.001` vs `1.002` at `0.01`) compare equal in positional and key
+/// mode alike (engine `cells_equal_with_tolerance` parity); text
+/// equality is untouched.
 #[tauri::command]
+#[allow(non_snake_case, clippy::too_many_arguments)]
 pub fn table_compare(
     left: String,
     right: String,
     by_key: bool,
     key_columns: Vec<u64>,
+    ignoreCase: Option<bool>,
+    ignore_case: Option<bool>,
+    ignoreSpace: Option<bool>,
+    ignore_space: Option<bool>,
+    delimiter: Option<String>,
+    numericTolerance: Option<f64>,
+    numeric_tolerance: Option<f64>,
+    epsilon: Option<f64>,
+    sheet: Option<String>,
 ) -> Result<TableSummary, String> {
+    let ignore_cs = ignoreCase.or(ignore_case).unwrap_or(false);
+    let ignore_ws = ignoreSpace.or(ignore_space).unwrap_or(false);
+    let delim = resolve_delimiter(delimiter)?;
+    let num_tol = resolve_numeric_tolerance(numericTolerance, numeric_tolerance, epsilon)?;
+    let req_sheet = sheet.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let left_path = Path::new(left.as_str());
     let right_path = Path::new(right.as_str());
-    let (header_l, rows_l) = load_table(left_path)?;
-    let (header_r, rows_r) = load_table(right_path)?;
+    let (header_l, rows_l, left_sheets) = load_table(left_path, delim, req_sheet)?;
+    let (header_r, rows_r, right_sheets) = load_table(right_path, delim, req_sheet)?;
+    let active_sheet = if !left_sheets.is_empty() || !right_sheets.is_empty() {
+        req_sheet
+            .map(String::from)
+            .or_else(|| left_sheets.first().cloned())
+            .or_else(|| right_sheets.first().cloned())
+    } else {
+        None
+    };
 
     let left_w = width(rows_l.as_slice());
     let right_w = width(rows_r.as_slice());
@@ -465,30 +680,44 @@ pub fn table_compare(
     }
     let (equal, diff_rows) = if keys.is_empty() {
         // Positional (requested or fallback): zipped full-row
-        // mismatches plus the length delta.
+        // mismatches plus the length delta. Cell equality honours the
+        // wave-163c ignore flags plus the wave-C2c numeric tolerance.
         let mut mismatches: u64 = 0;
         for (row_l, row_r) in rows_l.iter().zip(rows_r.iter()) {
-            if row_l != row_r {
+            if !rows_equal(row_l, row_r, ignore_cs, ignore_ws, num_tol) {
                 mismatches = mismatches.saturating_add(1);
             }
         }
         let delta = rows_l.len().abs_diff(rows_r.len()) as u64;
         let diff_rows = mismatches.saturating_add(delta);
-        let equal =
-            header_l == header_r && rows_l == rows_r && diff_rows == 0;
+        // Wave-C2c: numeric tolerance applies to body cells only;
+        // headers are names (exact-or-flagged), matching key mode.
+        let equal = rows_equal(&header_l, &header_r, ignore_cs, ignore_ws, None)
+            && rows_l.len() == rows_r.len()
+            && diff_rows == 0;
         (equal, diff_rows)
     } else {
         let key = match keys.first() {
             Some(k) => *k,
             None => 0,
         };
-        let (_, modified, left_only, right_only) =
-            align_counts(rows_l.as_slice(), rows_r.as_slice(), key);
+        let (_, modified, left_only, right_only) = align_counts(
+            rows_l.as_slice(),
+            rows_r.as_slice(),
+            key,
+            ignore_cs,
+            ignore_ws,
+            num_tol,
+        );
         let diff_rows = modified
             .saturating_add(left_only)
             .saturating_add(right_only);
-        let equal =
-            header_l == header_r && modified == 0 && left_only == 0 && right_only == 0;
+        // Wave-C2c: headers stay exact-or-flagged (no numeric tolerance
+        // on header names); body equality carries the tolerance.
+        let equal = rows_equal(&header_l, &header_r, ignore_cs, ignore_ws, None)
+            && modified == 0
+            && left_only == 0
+            && right_only == 0;
         (equal, diff_rows)
     };
 
@@ -504,6 +733,9 @@ pub fn table_compare(
         key_columns: keys.iter().map(|k| *k as u64).collect(),
         left_meta: read_file_meta(&left),
         right_meta: read_file_meta(&right),
+        left_sheets,
+        right_sheets,
+        active_sheet,
     };
     put_session(
         summary.session_id.as_str(),
@@ -512,6 +744,7 @@ pub fn table_compare(
             header_r,
             rows_l,
             rows_r,
+            delim,
         },
     )?;
     Ok(summary)
@@ -622,6 +855,108 @@ pub fn table_find(session: String, query: String) -> Result<Vec<TableHit>, Strin
     Ok(hits)
 }
 
+fn format_csv_cell(cell: &str, delim: char) -> String {
+    if cell.contains(delim) || cell.contains('"') || cell.contains('\n') || cell.contains('\r') {
+        format!("\"{}\"", cell.replace('"', "\"\""))
+    } else {
+        cell.to_owned()
+    }
+}
+
+fn serialize_csv(header: &[String], rows: &[Vec<String>], delim: char) -> String {
+    let sep = delim.to_string();
+    let mut out_lines: Vec<String> = Vec::with_capacity(rows.len().saturating_add(1));
+    if !header.is_empty() {
+        let h: Vec<String> = header.iter().map(|c| format_csv_cell(c, delim)).collect();
+        out_lines.push(h.join(&sep));
+    }
+    for row in rows {
+        let r: Vec<String> = row.iter().map(|c| format_csv_cell(c, delim)).collect();
+        out_lines.push(r.join(&sep));
+    }
+    if out_lines.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", out_lines.join("\n"))
+    }
+}
+
+/// Mutates a single cell in the cached table session (`side`: `"left"` | `"right"`).
+#[tauri::command]
+pub fn table_apply_edit(
+    session: String,
+    side: String,
+    row: u64,
+    col: u64,
+    value: String,
+) -> Result<TableEditReceipt, String> {
+    let is_left = match side.as_str() {
+        "left" => true,
+        "right" => false,
+        other => return Err(format!("invalid table side: {other}")),
+    };
+    let r_idx = usize::try_from(row).map_err(|_| format!("row out of range: {row}"))?;
+    let c_idx = usize::try_from(col).map_err(|_| format!("col out of range: {col}"))?;
+    let mut guard = SESSIONS.lock().map_err(|_| store_msg())?;
+    let entry = guard
+        .get_mut(session.as_str())
+        .ok_or_else(|| unknown_session_msg(session.as_str()))?;
+    let target_rows = if is_left {
+        &mut entry.rows_l
+    } else {
+        &mut entry.rows_r
+    };
+    let target_row = target_rows
+        .get_mut(r_idx)
+        .ok_or_else(|| format!("row {row} out of range"))?;
+    while target_row.len() <= c_idx {
+        target_row.push(String::new());
+    }
+    if let Some(slot) = target_row.get_mut(c_idx) {
+        *slot = value.clone();
+    }
+    Ok(TableEditReceipt {
+        session_id: session,
+        side,
+        row,
+        col,
+        value,
+    })
+}
+
+/// Serializes one side of the cached table session to `path` as RFC-4180 CSV.
+#[tauri::command]
+pub fn table_save_side(
+    session: String,
+    side: String,
+    path: String,
+) -> Result<TableSaveReceipt, String> {
+    if path.trim().is_empty() {
+        return Err("path must not be empty".to_string());
+    }
+    let is_left = match side.as_str() {
+        "left" => true,
+        "right" => false,
+        other => return Err(format!("invalid table side: {other}")),
+    };
+    let snapshot = get_session(session.as_str())?;
+    let (header, rows) = if is_left {
+        (&snapshot.header_l, &snapshot.rows_l)
+    } else {
+        (&snapshot.header_r, &snapshot.rows_r)
+    };
+    let content = serialize_csv(header.as_slice(), rows.as_slice(), snapshot.delim);
+    std::fs::write(Path::new(path.as_str()), content.as_bytes())
+        .map_err(|err| format!("writing {path} failed: {err}"))?;
+    Ok(TableSaveReceipt {
+        session_id: session,
+        side,
+        path,
+        rows_written: rows.len() as u64,
+        bytes_written: content.len() as u64,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -649,6 +984,17 @@ mod tests {
         by_key: bool,
         key_columns: Vec<u64>,
     ) -> Result<TableSummary, String> {
+        open_session_with_flags(left, right, by_key, key_columns, None, None)
+    }
+
+    fn open_session_with_flags(
+        left: &str,
+        right: &str,
+        by_key: bool,
+        key_columns: Vec<u64>,
+        ignore_case: Option<bool>,
+        ignore_space: Option<bool>,
+    ) -> Result<TableSummary, String> {
         let l = temp_path("l");
         let r = temp_path("r");
         if !write_text(&l, left) || !write_text(&r, right) {
@@ -661,6 +1007,15 @@ mod tests {
             r.display().to_string(),
             by_key,
             key_columns,
+            ignore_case,
+            None,
+            ignore_space,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
         );
         remove_quiet(&l);
         remove_quiet(&r);
@@ -697,6 +1052,64 @@ mod tests {
     }
 
     #[test]
+    fn ignore_case_flag_tolerates_cell_case_positional() {
+        let left = "id,name\n1,Amy\n";
+        let right = "id,name\n1,amy\n";
+        let strict = open_session_with_flags(left, right, false, Vec::new(), None, None);
+        let strict_summary = match strict {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        assert!(!strict_summary.equal);
+        let folded = open_session_with_flags(left, right, false, Vec::new(), Some(true), None);
+        let summary = match folded {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        assert!(summary.equal);
+        assert_eq!(summary.diff_rows, 0);
+    }
+
+    #[test]
+    fn ignore_space_flag_tolerates_cell_whitespace_positional() {
+        let left = "id,name\n1,  amy   jones \n";
+        let right = "id,name\n1,amy jones\n";
+        let strict = open_session_with_flags(left, right, false, Vec::new(), None, None);
+        let strict_summary = match strict {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        assert!(!strict_summary.equal);
+        let trimmed = open_session_with_flags(left, right, false, Vec::new(), None, Some(true));
+        let summary = match trimmed {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        assert!(summary.equal);
+        assert_eq!(summary.diff_rows, 0);
+    }
+
+    #[test]
+    fn ignore_flags_apply_in_key_mode() {
+        let left = "id,name\nA1,Amy\n";
+        let right = "id,name\na1,amy\n";
+        let strict = open_session_with_flags(left, right, true, vec![0], None, None);
+        let strict_summary = match strict {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        assert!(!strict_summary.equal);
+        // Case-folded keys align and case-folded cells match.
+        let folded = open_session_with_flags(left, right, true, vec![0], Some(true), None);
+        let summary = match folded {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        assert!(summary.equal);
+        assert_eq!(summary.diff_rows, 0);
+    }
+
+    #[test]
     fn empty_files_have_zero_counts() {
         let res = open_session("", "", false, Vec::new());
         assert!(res.is_ok());
@@ -717,6 +1130,15 @@ mod tests {
             "/tmp/wave1b-definitely-missing-right.csv".to_string(),
             false,
             Vec::new(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
         );
         assert!(res.is_err());
         let msg = match res {
@@ -1023,6 +1445,9 @@ mod tests {
                 mtime_unix: Some(1700000000),
             }),
             right_meta: None,
+            left_sheets: Vec::new(),
+            right_sheets: Vec::new(),
+            active_sheet: None,
         };
         let json_result = serde_json::to_string(&summary);
         assert!(json_result.is_ok());
@@ -1044,15 +1469,17 @@ mod tests {
     }
 
     #[test]
-    fn summary_dto_missing_meta_deserializes_to_none() {
+    fn summary_dto_missing_meta_deserializes_to_none() -> Result<(), String> {
         let json = r#"{"sessionId":"s1","leftRows":1,"rightRows":1,"leftCols":1,"rightCols":1,"equal":true,"byKey":false,"diffRows":0,"keyColumns":[]}"#;
-        let summary: TableSummary = serde_json::from_str(json).expect("deserialize without meta");
+        let summary: TableSummary =
+            serde_json::from_str(json).map_err(|e| format!("deserialize without meta: {e}"))?;
         assert_eq!(summary.left_meta, None);
         assert_eq!(summary.right_meta, None);
+        Ok(())
     }
 
     #[test]
-    fn table_compare_populates_file_meta_for_fixtures_and_null_for_missing() {
+    fn table_compare_populates_file_meta_for_fixtures_and_null_for_missing() -> Result<(), String> {
         use std::io::Write;
         let dir = std::env::temp_dir();
         let left = dir.join("wave85-meta-left.csv");
@@ -1060,32 +1487,56 @@ mod tests {
         let left_content = "id,val\n1,a\n";
         let right_content = "id,val\n1,b\n";
         {
-            let mut f1 = std::fs::File::create(&left).expect("create left fixture");
-            f1.write_all(left_content.as_bytes()).expect("write left");
-            let mut f2 = std::fs::File::create(&right).expect("create right fixture");
-            f2.write_all(right_content.as_bytes()).expect("write right");
+            let mut f1 =
+                std::fs::File::create(&left).map_err(|e| format!("create left fixture: {e}"))?;
+            f1.write_all(left_content.as_bytes())
+                .map_err(|e| format!("write left: {e}"))?;
+            let mut f2 =
+                std::fs::File::create(&right).map_err(|e| format!("create right fixture: {e}"))?;
+            f2.write_all(right_content.as_bytes())
+                .map_err(|e| format!("write right: {e}"))?;
         }
         let ls = left.display().to_string();
         let rs = right.display().to_string();
-        let res = table_compare(ls.clone(), rs.clone(), false, Vec::new())
-            .expect("table_compare must succeed");
+        let res = table_compare(
+            ls.clone(),
+            rs.clone(),
+            false,
+            Vec::new(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )?;
 
-        let left_meta = res.left_meta.expect("left_meta should be populated");
+        let left_meta = res
+            .left_meta
+            .ok_or_else(|| "left_meta should be populated".to_string())?;
         assert_eq!(left_meta.bytes, left_content.len() as u64);
         assert!(left_meta.mtime_unix.is_some());
-        assert!(left_meta.mtime_unix.unwrap() > 0);
+        let mtime = left_meta.mtime_unix.unwrap_or(0);
+        assert!(mtime > 0);
 
-        let right_meta = res.right_meta.expect("right_meta should be populated");
+        let right_meta = res
+            .right_meta
+            .ok_or_else(|| "right_meta should be populated".to_string())?;
         assert_eq!(right_meta.bytes, right_content.len() as u64);
         assert!(right_meta.mtime_unix.is_some());
-        assert!(right_meta.mtime_unix.unwrap() > 0);
+        let mtime = right_meta.mtime_unix.unwrap_or(0);
+        assert!(mtime > 0);
 
         // Missing path yields None / null meta without failing
         let missing_meta = read_file_meta("/definitely/not/a/real/path/wave85-missing.csv");
         assert_eq!(missing_meta, None);
 
         // Verify JSON wire spelling matches contract
-        let json = serde_json::to_string(&res).expect("serialize table_compare result");
+        let json = serde_json::to_string(&res)
+            .map_err(|e| format!("serialize table_compare result: {e}"))?;
         assert!(json.contains("\"leftMeta\":{"));
         assert!(json.contains("\"rightMeta\":{"));
         assert!(json.contains("\"bytes\":"));
@@ -1093,6 +1544,7 @@ mod tests {
 
         let _ = std::fs::remove_file(&left);
         let _ = std::fs::remove_file(&right);
+        Ok(())
     }
 
     #[test]
@@ -1112,5 +1564,319 @@ mod tests {
         let back: Result<TableHit, _> = serde_json::from_str(json.as_str());
         assert!(back.is_ok());
         assert_eq!(back.ok(), Some(hit));
+    }
+
+    /// Wave-C2c helper: full 12-arg compare over temp fixtures.
+    fn open_session_with_pic_opts(
+        left: &str,
+        right: &str,
+        delimiter: Option<String>,
+        numeric_tolerance: Option<f64>,
+        epsilon: Option<f64>,
+    ) -> Result<TableSummary, String> {
+        let l = temp_path("picopt-l");
+        let r = temp_path("picopt-r");
+        if !write_text(&l, left) || !write_text(&r, right) {
+            remove_quiet(&l);
+            remove_quiet(&r);
+            return Err("test fixture write failed".to_string());
+        }
+        let res = table_compare(
+            l.display().to_string(),
+            r.display().to_string(),
+            false,
+            Vec::new(),
+            None,
+            None,
+            None,
+            None,
+            delimiter,
+            numeric_tolerance,
+            None,
+            epsilon,
+            None,
+        );
+        remove_quiet(&l);
+        remove_quiet(&r);
+        res
+    }
+
+    #[test]
+    fn delimiter_semicolon_splits_columns() {
+        // The delimiter applies to BOTH files (one format per compare).
+        // A `;` file under the default parse is a single wide column;
+        // under `;` it splits into two — same content, honest col count.
+        let semi = "id;name\n1;amy\n";
+        let strict = open_session_with_pic_opts(semi, semi, None, None, None);
+        let strict_summary = match strict {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        assert!(strict_summary.equal);
+        assert_eq!(strict_summary.left_cols, 1);
+        let split = open_session_with_pic_opts(semi, semi, Some(";".to_string()), None, None);
+        let summary = match split {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        assert!(summary.equal);
+        assert_eq!(summary.left_cols, 2);
+        assert_eq!(summary.diff_rows, 0);
+        // Cross-delimiter files genuinely differ (`,` side stays one col).
+        let mixed =
+            open_session_with_pic_opts(semi, "id,name\n1,amy\n", Some(";".to_string()), None, None);
+        let mixed_summary = match mixed {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        assert!(!mixed_summary.equal);
+    }
+
+    #[test]
+    fn delimiter_multi_char_is_rejected() {
+        let res =
+            open_session_with_pic_opts("a\n1\n", "a\n1\n", Some(";;".to_string()), None, None);
+        assert!(res.is_err());
+        let msg = match res {
+            Ok(_) => return,
+            Err(e) => e,
+        };
+        assert!(msg.contains("single character"));
+    }
+
+    #[test]
+    fn numeric_tolerance_equalizes_near_numbers() {
+        let left = "id,val\n1,1.001\n";
+        let right = "id,val\n1,1.002\n";
+        let strict = open_session_with_pic_opts(left, right, None, None, None);
+        let strict_summary = match strict {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        assert!(!strict_summary.equal);
+        let relaxed = open_session_with_pic_opts(left, right, None, Some(0.01), None);
+        let summary = match relaxed {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        assert!(summary.equal);
+        assert_eq!(summary.diff_rows, 0);
+        // `epsilon` spelling wins identically.
+        let via_epsilon = open_session_with_pic_opts(left, right, None, None, Some(0.01));
+        let eps_summary = match via_epsilon {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        assert!(eps_summary.equal);
+    }
+
+    #[test]
+    fn numeric_tolerance_outside_band_stays_unequal() {
+        let left = "id,val\n1,1.001\n";
+        let right = "id,val\n1,1.02\n";
+        let res = open_session_with_pic_opts(left, right, None, Some(0.01), None);
+        let summary = match res {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        assert!(!summary.equal);
+    }
+
+    #[test]
+    fn numeric_tolerance_rejects_bad_values() {
+        for bad in [f64::NAN, f64::INFINITY, -0.5] {
+            let res = open_session_with_pic_opts("a\n1\n", "a\n1\n", None, Some(bad), None);
+            assert!(res.is_err(), "tolerance {bad} must fail");
+        }
+    }
+
+    #[test]
+    fn legacy_omitted_pic_opts_stay_byte_identical() {
+        // No delimiter / no tolerance = the pre-C2c path exactly.
+        let csv = "id,val\n1,1.5\n";
+        let res = open_session_with_pic_opts(csv, csv, None, None, None);
+        let summary = match res {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        assert!(summary.equal);
+        assert_eq!((summary.left_cols, summary.right_cols), (2, 2));
+    }
+
+    #[test]
+    fn apply_edit_and_save_side_round_trips_csv() {
+        let csv = "id,name\n1,amy\n";
+        let res = open_session(csv, csv, false, Vec::new());
+        assert!(res.is_ok());
+        let session_id = match res {
+            Ok(s) => s.session_id,
+            Err(_) => return,
+        };
+        let edit = table_apply_edit(
+            session_id.clone(),
+            "right".to_string(),
+            0,
+            1,
+            "amy, jr".to_string(),
+        );
+        assert!(edit.is_ok());
+        let out = temp_path("saved-csv");
+        let saved = table_save_side(session_id, "right".to_string(), out.display().to_string());
+        assert!(saved.is_ok());
+        let content = std::fs::read_to_string(&out).unwrap_or_default();
+        remove_quiet(&out);
+        assert!(content.contains("\"amy, jr\""));
+    }
+
+    fn make_xlsx(sheets: &[(&str, &str)]) -> Vec<u8> {
+        fn add_entry(out: &mut Vec<u8>, name: &str, data: &[u8]) {
+            out.extend_from_slice(b"PK\x03\x04");
+            out.extend_from_slice(&[0u8; 4]);
+            out.extend_from_slice(&[0u8, 0u8]);
+            out.extend_from_slice(&[0u8; 8]);
+            let len = data.len() as u32;
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&[0u8, 0u8]);
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(data);
+        }
+        let mut bytes = Vec::new();
+        let mut wb_xml = String::from("<workbook><sheets>");
+        for (idx, (name, _)) in sheets.iter().enumerate() {
+            let id = idx + 1;
+            wb_xml.push_str(&format!(
+                "<sheet name=\"{name}\" sheetId=\"{id}\" r:id=\"rId{id}\"/>"
+            ));
+        }
+        wb_xml.push_str("</sheets></workbook>");
+        add_entry(&mut bytes, "xl/workbook.xml", wb_xml.as_bytes());
+        for (idx, (_, xml)) in sheets.iter().enumerate() {
+            add_entry(
+                &mut bytes,
+                &format!("xl/worksheets/sheet{}.xml", idx + 1),
+                xml.as_bytes(),
+            );
+        }
+        bytes
+    }
+
+    #[test]
+    fn xlsx_multisheet_compare_selects_sheet_and_lists_names() -> Result<(), String> {
+        let n = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let left = std::env::temp_dir().join(format!("xlsx-l-{}-{n}.xlsx", std::process::id()));
+        let right = std::env::temp_dir().join(format!("xlsx-r-{}-{n}.xlsx", std::process::id()));
+        let sheet1 = "<worksheet><sheetData><row r=\"1\"><c r=\"A1\"><v>id</v></c><c r=\"B1\"><v>val</v></c></row><row r=\"2\"><c r=\"A2\"><v>1</v></c><c r=\"B2\"><v>10</v></c></row></sheetData></worksheet>";
+        let sheet2_l = "<worksheet><sheetData><row r=\"1\"><c r=\"A1\"><v>k</v></c><c r=\"B1\"><v>v</v></c></row><row r=\"2\"><c r=\"A2\"><v>a</v></c><c r=\"B2\"><v>100</v></c></row></sheetData></worksheet>";
+        let sheet2_r = "<worksheet><sheetData><row r=\"1\"><c r=\"A1\"><v>k</v></c><c r=\"B1\"><v>v</v></c></row><row r=\"2\"><c r=\"A2\"><v>a</v></c><c r=\"B2\"><v>200</v></c></row></sheetData></worksheet>";
+        assert!(
+            std::fs::write(
+                &left,
+                make_xlsx(&[("Summary", sheet1), ("Details", sheet2_l)])
+            )
+            .is_ok()
+        );
+        assert!(
+            std::fs::write(
+                &right,
+                make_xlsx(&[("Summary", sheet1), ("Details", sheet2_r)])
+            )
+            .is_ok()
+        );
+
+        // Default first sheet (Summary) is equal.
+        let s1 = table_compare(
+            left.display().to_string(),
+            right.display().to_string(),
+            false,
+            Vec::new(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )?;
+        assert!(s1.equal);
+        assert_eq!(s1.left_sheets, vec!["Summary", "Details"]);
+        assert_eq!(s1.active_sheet.as_deref(), Some("Summary"));
+
+        // Selecting Details sheet detects the difference.
+        let s2 = table_compare(
+            left.display().to_string(),
+            right.display().to_string(),
+            false,
+            Vec::new(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("Details".to_string()),
+        )?;
+        assert!(!s2.equal);
+        assert_eq!(s2.diff_rows, 1);
+        assert_eq!(s2.active_sheet.as_deref(), Some("Details"));
+
+        remove_quiet(&left);
+        remove_quiet(&right);
+        Ok(())
+    }
+
+    #[test]
+    fn parity_fixture_smoke_multisheet_xlsx() -> Result<(), String> {
+        let fixtures = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../tools/parity-harness/fixtures");
+        let left = fixtures.join("workbook_left.xlsx");
+        let right = fixtures.join("workbook_right.xlsx");
+        if !left.exists() || !right.exists() {
+            return Ok(());
+        }
+        let s1 = table_compare(
+            left.display().to_string(),
+            right.display().to_string(),
+            false,
+            Vec::new(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )?;
+        assert!(s1.equal);
+        assert_eq!(s1.left_sheets, vec!["Summary", "Q1 Revenue"]);
+        assert_eq!(s1.right_sheets, vec!["Summary", "Q1 Revenue"]);
+        assert_eq!(s1.active_sheet.as_deref(), Some("Summary"));
+
+        let s2 = table_compare(
+            left.display().to_string(),
+            right.display().to_string(),
+            false,
+            Vec::new(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("Q1 Revenue".to_string()),
+        )?;
+        assert!(!s2.equal);
+        assert_eq!(s2.diff_rows, 2);
+        assert_eq!(s2.active_sheet.as_deref(), Some("Q1 Revenue"));
+        Ok(())
     }
 }

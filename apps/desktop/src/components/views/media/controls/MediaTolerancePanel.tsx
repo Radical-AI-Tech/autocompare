@@ -1,35 +1,53 @@
 /**
- * Wave-72: collapsible audio tolerance panel (Beyond Compare style).
- *
- * In-flow collapsible (never `position: absolute`, so the wave-7
- * overlap gate holds with the panel open): open by default in audio
- * mode for backward compat (the wave-48 spec fills the tolerance box
- * on load), toggled from the toolbar or Esc. Purely presentational:
- * tolerance state and the recompute activation live in `MediaView`
- * (wave-48 logic byte-identical). The legacy `mediaview/tolerance`
- * testid rides the same input.
+ * Wave-233: Media audio tolerance panel migrated onto ui/Modal primitive (centered card on scrim,
+ * role=dialog aria-modal, autofocus, Esc+backdrop+close single onClose).
+ * All testids byte-identical (mediaview/tolerance-panel, mediaview/tolerance,
+ * Wave-C2c: coarse tolerance slider wired to the same value + re-compare
+ * path (picture byte-distance 0..255; audio keeps the text box for
+ * sub-unit precision, the slider snaps to the rounded value). No
+ * geometry change: slider stacks in the existing column flow.
  */
-import { X } from "lucide-react";
+import { useId } from "react";
+import { Button, Input, Modal } from "../../../ui";
 
 export interface MediaTolerancePanelProps {
+  readonly open?: boolean;
   readonly tolerance: string;
   readonly onToleranceChange: (v: string) => void;
   readonly onRecompare: () => void;
   readonly onClose: () => void;
 }
 
-export default function MediaTolerancePanel(props: MediaTolerancePanelProps): React.JSX.Element {
-  const { tolerance, onToleranceChange, onRecompare, onClose } = props;
+/** Coarse slider domain (picture byte-distance units). */
+export const MEDIA_TOLERANCE_SLIDER_MAX = 255;
+
+export default function MediaTolerancePanel(props: MediaTolerancePanelProps): React.JSX.Element | null {
+  const { open = true, tolerance, onToleranceChange, onRecompare, onClose } = props;
+  const sliderId = useId();
+  // Wave-C2c: slider mirrors the text box (rounded + clamped); typing
+  // stays the precise path, the slider is the coarse setter.
+  const parsed = tolerance.trim() === "" ? 0 : Number(tolerance);
+  const sliderValue = Number.isFinite(parsed)
+    ? Math.min(Math.max(Math.round(parsed), 0), MEDIA_TOLERANCE_SLIDER_MAX)
+    : 0;
+
   return (
-    <section data-testid="mediaview/tolerance-panel" className="tv-controls-panel">
-      <div className="flex flex-wrap items-center gap-[var(--ac-space-2)]" role="search" aria-label="audio tolerance">
+    <Modal
+      open={open}
+      onClose={onClose}
+      label="Audio tolerance"
+      testid="mediaview/tolerance-panel"
+      closeTestid="mediaview/tolerance-close"
+      closeAriaLabel="Dismiss tolerance (Esc)"
+    >
+      <div className="flex flex-col gap-3 pt-1">
         <label
           htmlFor="mediaview-tolerance"
-          className="text-[length:var(--ac-font-size-ui)] font-normal leading-[var(--ac-line-height-ui)] tracking-[var(--ac-letter-spacing-ui-tight)] text-[var(--ac-fg-muted)]"
+          className="ac-meta font-normal text-[var(--ac-fg-muted)]"
         >
-          Tolerance
+          Tolerance (decimal threshold for audio diffing)
         </label>
-        <input
+        <Input
           id="mediaview-tolerance"
           data-testid="mediaview/tolerance"
           value={tolerance}
@@ -44,19 +62,40 @@ export default function MediaTolerancePanel(props: MediaTolerancePanelProps): Re
           placeholder="exact"
           autoComplete="off"
           spellCheck={false}
-          className="w-24 rounded-md border border-[var(--ac-border)] bg-[var(--ac-bg)] px-[var(--ac-space-2)] py-[var(--ac-space-1)] ac-mono text-[length:var(--ac-font-size-code)] font-normal leading-[var(--ac-line-height-code)] tracking-[var(--ac-letter-spacing-code)] text-[var(--ac-fg)] focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-[var(--ac-focus-ring)]"
+          controlSize="sm"
+          className="w-full ac-code"
+          autoFocus
         />
-        <button
-          type="button"
-          data-testid="mediaview/tolerance-close"
-          aria-label="Dismiss tolerance (Esc)"
-          title="Dismiss tolerance (Esc)"
-          onClick={onClose}
-          className="inline-flex items-center rounded-md border border-[var(--ac-border)] bg-[var(--ac-bg-raised)] px-[var(--ac-space-3)] py-[var(--ac-space-1)] ac-chrome-label font-medium text-[var(--ac-fg)] shadow-xs transition hover:bg-[var(--ac-toolbar-btn-hover-bg)] focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-[var(--ac-focus-ring)]"
+        {/* Wave-C2c: coarse slider, same value + same re-compare. */}
+        <label
+          htmlFor={sliderId}
+          className="ac-meta font-normal text-[var(--ac-fg-muted)]"
         >
-          <X size={12} aria-hidden="true" />
-        </button>
+          Tolerance slider (0–255, coarse)
+        </label>
+        <input
+          id={sliderId}
+          type="range"
+          data-testid="mediaview/tolerance-slider"
+          aria-label="tolerance slider"
+          min={0}
+          max={MEDIA_TOLERANCE_SLIDER_MAX}
+          step={1}
+          value={sliderValue}
+          onChange={(event) => {
+            onToleranceChange(event.target.value);
+          }}
+        />
+        <div className="flex items-center justify-end gap-2">
+          <Button
+            size="sm"
+            variant="secondary"
+            onClick={onRecompare}
+          >
+            Recompare
+          </Button>
+        </div>
       </div>
-    </section>
+    </Modal>
   );
 }

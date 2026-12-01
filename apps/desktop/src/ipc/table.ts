@@ -34,6 +34,12 @@ export interface TableSummary {
   readonly keyColumns: readonly number[];
   readonly leftMeta?: TableFileMeta | null;
   readonly rightMeta?: TableFileMeta | null;
+  /** Sheet names when left file is an Excel `.xlsx` workbook. */
+  readonly leftSheets?: readonly string[];
+  /** Sheet names when right file is an Excel `.xlsx` workbook. */
+  readonly rightSheets?: readonly string[];
+  /** Active compared sheet name when either side is an `.xlsx` workbook. */
+  readonly activeSheet?: string | null;
 }
 
 /** Rust mirror: `commands::table::TablePage`. */
@@ -62,25 +68,111 @@ export interface TableHit {
 }
 
 /**
- * Opens a table session for two CSV files. `byKey` requests
- * key-aligned comparison; an empty `keyColumns` in the result means
- * positional fallback (no headers or no unique column).
+ * Ignore flags for [`tableCompare`] (both default `false` = exact cell
+ * match).
  *
- * Wave-66M: `keyColumns` carries user-designated key columns. Omitted
- * (or empty) preserves the legacy wire path: the backend auto-detects
- * under `byKey` and falls back to positional otherwise.
+ * Wave-164: optional `opts` extend the wire backward-compatibly (mirrors
+ * the `textCompare` options pattern). Omitted (or both `false`) keeps
+ * the legacy 4-field wire byte-identical. Passing a flag sends both
+ * camelCase and snake_case spellings, matching the Rust command which
+ * accepts either; the backend applies them to every cell comparison
+ * (positional + key mode).
+ *
+ * Wave-C2c: optional `delimiter` (single-char string; omitted/empty =
+ * `,`) plus numeric tolerance under three spellings
+ * (`numericTolerance` / `numeric_tolerance` / `epsilon`, first `Some`
+ * wins on the Rust side). A set tolerance lets near-equal numbers
+ * compare equal; unset keeps the legacy wire byte-identical.
  */
+export interface TableIgnoreOptions {
+  readonly ignoreCase?: boolean;
+  readonly ignoreSpace?: boolean;
+  // snake_case spellings:
+  readonly ignore_case?: boolean;
+  readonly ignore_space?: boolean;
+  // Wave-C2c engine-ready table options:
+  readonly delimiter?: string;
+  readonly numericTolerance?: number;
+  readonly numeric_tolerance?: number;
+  readonly epsilon?: number;
+  /** Optional Excel `.xlsx` sheet name to compare. */
+  readonly sheet?: string;
+}
+
+function tablePicOptsWire(opts: TableIgnoreOptions): {
+  delimiter: string | null;
+  numericTolerance: number | null;
+  numeric_tolerance: number | null;
+  epsilon: number | null;
+} {
+  const rawDelim = typeof opts.delimiter === "string" ? opts.delimiter : "";
+  const pickNum = (v: unknown): number | null =>
+    typeof v === "number" && Number.isFinite(v) ? v : null;
+  // First Some wins on the Rust side; mirror that here so the last
+  // request hook shows exactly what the backend will honor.
+  const tol =
+    pickNum(opts.numericTolerance) ?? pickNum(opts.numeric_tolerance) ?? pickNum(opts.epsilon);
+  return {
+    delimiter: rawDelim === "" ? null : rawDelim,
+    numericTolerance: tol,
+    numeric_tolerance: tol,
+    epsilon: tol,
+  };
+}
+
 export function tableCompare(
   left: string,
   right: string,
   byKey: boolean,
   keyColumns?: readonly number[],
+  opts?: TableIgnoreOptions,
 ): Promise<TableSummary> {
+  // Wave-164: optional `opts` carry ignore flags (case/space). Omitted
+  // (or both `false`) keeps the legacy 4-field wire byte-identical.
+  const cs = opts?.ignoreCase === true || opts?.ignore_case === true;
+  const ws = opts?.ignoreSpace === true || opts?.ignore_space === true;
+  // Wave-C2c: delimiter + numeric tolerance ride the same optional
+  // `opts` (engine-ready, still omitted when unset).
+  const pic = opts === undefined ? null : tablePicOptsWire(opts);
+  const hasPic =
+    pic !== null && (pic.delimiter !== null || pic.numericTolerance !== null);
+  const sheet = typeof opts?.sheet === "string" && opts.sheet.trim().length > 0 ? opts.sheet.trim() : null;
+  if (typeof window !== "undefined") {
+    (window as unknown as Record<string, unknown>)["__TABLE_IGNORE_LAST__"] = {
+      ignoreCase: cs,
+      ignoreSpace: ws,
+    };
+    (window as unknown as Record<string, unknown>)["__TABLE_PICOPTS_LAST__"] = {
+      delimiter: pic?.delimiter ?? null,
+      numericTolerance: pic?.numericTolerance ?? null,
+    };
+  }
+  if (!cs && !ws && !hasPic && sheet === null) {
+    return invoke<TableSummary>("table_compare", {
+      left,
+      right,
+      by_key: byKey,
+      key_columns: keyColumns === undefined ? [] : [...keyColumns],
+    });
+  }
   return invoke<TableSummary>("table_compare", {
     left,
     right,
     by_key: byKey,
     key_columns: keyColumns === undefined ? [] : [...keyColumns],
+    ignoreCase: cs,
+    ignore_case: cs,
+    ignoreSpace: ws,
+    ignore_space: ws,
+    ...(hasPic
+      ? {
+          delimiter: pic.delimiter,
+          numericTolerance: pic.numericTolerance,
+          numeric_tolerance: pic.numeric_tolerance,
+          epsilon: pic.epsilon,
+        }
+      : {}),
+    ...(sheet !== null ? { sheet } : {}),
   });
 }
 
@@ -104,4 +196,52 @@ export function tableGetPage(
 /** Substring-searches both session tables (≤100 hits, left first). */
 export function tableFind(session: string, query: string): Promise<TableHit[]> {
   return invoke<TableHit[]>("table_find", { session, query });
+}
+
+/** Rust mirror: `commands::table::TableEditReceipt`. */
+export interface TableEditReceipt {
+  readonly sessionId: string;
+  readonly side: "left" | "right";
+  readonly row: number;
+  readonly col: number;
+  readonly value: string;
+}
+
+/** Rust mirror: `commands::table::TableSaveReceipt`. */
+export interface TableSaveReceipt {
+  readonly sessionId: string;
+  readonly side: "left" | "right";
+  readonly path: string;
+  readonly rowsWritten: number;
+  readonly bytesWritten: number;
+}
+
+/** Mutates one cached cell on `"left"` or `"right"`. */
+export function tableApplyEdit(
+  session: string,
+  side: "left" | "right",
+  row: number,
+  col: number,
+  value: string,
+): Promise<TableEditReceipt> {
+  return invoke<TableEditReceipt>("table_apply_edit", {
+    session,
+    side,
+    row,
+    col,
+    value,
+  });
+}
+
+/** Serializes one table side back to disk as RFC-4180 CSV. */
+export function tableSaveSide(
+  session: string,
+  side: "left" | "right",
+  path: string,
+): Promise<TableSaveReceipt> {
+  return invoke<TableSaveReceipt>("table_save_side", {
+    session,
+    side,
+    path,
+  });
 }

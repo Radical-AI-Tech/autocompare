@@ -12,7 +12,7 @@
  * text-arrow glyphs); labels and testids unchanged.
  */
 import { ArrowDown, ArrowUp, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Search } from "lucide-react";
-import { Button, ToolbarButton } from "../../../ui";
+import { Button, DotButton, StatusText, ToolbarButton, UnifiedNavCluster } from "../../../ui";
 
 export interface MergeToolbarProps {
   readonly position: string;
@@ -29,31 +29,53 @@ export interface MergeToolbarProps {
   readonly selectedId?: number | null;
   /** Wave-147: jump to conflict by id (same selectConflict path as nav). */
   readonly onSelectId?: (id: number) => void;
+  /**
+   * GAP-13 (FIXMERGE): active-conflict pointer + per-hunk Take
+   * Left/Center/Right (BC 3-way toolbar parity). `activeId` names the
+   * selected conflict, `activePosition` mirrors the view position label
+   * (`Conflict i of n`); the three take callbacks resolve the ACTIVE
+   * conflict only (per-conflict card buttons stay untouched). All props
+   * optional so legacy mounts render byte-identical chrome.
+   */
+  readonly activeId?: number | null;
+  readonly activePosition?: string | null;
+  readonly onTakeActiveLeft?: () => void;
+  readonly onTakeActiveCenter?: () => void;
+  readonly onTakeActiveRight?: () => void;
+  readonly takeActiveDisabled?: boolean;
+  /** Active conflict resolution choice ("left" | "right" | "base" | null) */
+  readonly activeChoice?: "base" | "left" | "right" | "bothLeftFirst" | "bothRightFirst" | null;
 }
 
 export default function MergeToolbar(props: MergeToolbarProps): React.JSX.Element {
-  const { position, onPrev, onNext, onTakeAllLeft, onTakeAllRight, takeAllNote, findOpen, onToggleFind, conflictIds, selectedId, onSelectId } = props;  return (
+  const { position, onPrev, onNext, onTakeAllLeft, onTakeAllRight, takeAllNote, findOpen, onToggleFind, conflictIds, selectedId, onSelectId, activeId, activePosition, onTakeActiveLeft, onTakeActiveCenter, onTakeActiveRight, takeActiveDisabled, activeChoice } = props;
+  const showActiveTakes = onTakeActiveLeft !== undefined || onTakeActiveCenter !== undefined || onTakeActiveRight !== undefined;
+  const activeDisabled = takeActiveDisabled === true || activeId === null || activeId === undefined;
+  return (
     <div
       role="toolbar"
       aria-label="Merge controls"
       data-testid="mergeview/toolbar"
       className="tv-controls-bar"
     >
-      <Button data-testid="merge-prev" onClick={onPrev}>
-        <ChevronLeft size={14} aria-hidden="true" /> Prev conflict
-      </Button>
-      <Button data-testid="merge-next" onClick={onNext}>
-        Next conflict <ChevronRight size={14} aria-hidden="true" />
-      </Button>
-      <span
-        data-testid="merge-conflict-position"
-        className="text-[length:var(--ac-font-size-ui)] font-normal leading-[var(--ac-line-height-ui)] tracking-[var(--ac-letter-spacing-ui-tight)] text-[var(--ac-fg-muted)]"
-      >
+      {/* Wave-239: conflict nav rides the shared UnifiedNavCluster (Button chrome, same testids). */}
+      <UnifiedNavCluster
+        variant="button"
+        prevTestid="merge-prev"
+        nextTestid="merge-next"
+        prevLabel="Prev conflict"
+        nextLabel="Next conflict"
+        prevIcon={ChevronLeft}
+        nextIcon={ChevronRight}
+        onPrev={onPrev}
+        onNext={onNext}
+      />
+      <StatusText data-testid="merge-conflict-position">
         {position}
-      </span>
+      </StatusText>
       {/* Wave-147: toolbar-embedded overview ruler (BC right-edge ruler
           folded into the single toolbar row: same row, no new stacked
-          rows, chrome budget holds). One 12px dot per conflict in
+          rows, chrome budget holds). One 12px DotButton dot per conflict in
           conflict order; click jumps via the same selectConflict path
           as prev/next. Reuses existing accent/border tokens only. */}
       {(conflictIds ?? []).length > 0 && (
@@ -61,57 +83,106 @@ export default function MergeToolbar(props: MergeToolbarProps): React.JSX.Elemen
           data-testid="merge-overview"
           role="group"
           aria-label="conflict overview"
-          className="inline-flex items-center gap-[var(--ac-space-1)]"
+          className="ac-control-group--tight"
         >
           {(conflictIds ?? []).map((id) => {
             const active = selectedId === id;
             return (
-              <Button
+              <DotButton
                 key={id}
+                active={active}
                 data-testid={`merge-overview-dot-${id}`}
                 aria-label={`go to conflict ${id}`}
                 aria-current={active ? "true" : undefined}
                 title={`go to conflict ${id}`}
                 onClick={() => onSelectId?.(id)}
-                className="inline-flex h-3 w-3 items-center justify-center rounded-full border border-[var(--ac-border)] bg-[var(--ac-bg)] transition hover:bg-[var(--ac-toolbar-btn-hover-bg)] focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-[var(--ac-focus-ring)]"
-                style={active ? { backgroundColor: "var(--ac-accent)", borderColor: "var(--ac-accent)" } : undefined}
-              >
-                <span aria-hidden="true" className="block h-1 w-1 rounded-full" style={{ backgroundColor: active ? "var(--ac-bg)" : "var(--ac-fg-muted)" }} />
-              </Button>
+              />
             );
           })}
         </span>
       )}
       <span aria-hidden="true" className="tv-controls-sep" />
-      <Button data-testid="merge-take-all-left" onClick={onTakeAllLeft}>
-        <ChevronsLeft size={14} aria-hidden="true" /> Take all left
+      <Button size="sm" data-testid="merge-take-all-left" onClick={onTakeAllLeft}>
+        <ChevronsLeft size={14} strokeWidth={1.75} aria-hidden="true" /> Take All Left
       </Button>
-      <Button data-testid="merge-take-all-right" onClick={onTakeAllRight}>
-        Take all right <ChevronsRight size={14} aria-hidden="true" />
+      <Button size="sm" data-testid="merge-take-all-right" onClick={onTakeAllRight}>
+        Take All Right <ChevronsRight size={14} strokeWidth={1.75} aria-hidden="true" />
       </Button>
       {takeAllNote === null ? null : (
-        <span
+        <StatusText
           data-testid="merge-take-all-status"
           role="status"
-          className="text-[length:var(--ac-font-size-ui)] font-normal leading-[var(--ac-line-height-ui)] tracking-[var(--ac-letter-spacing-ui-tight)] text-[var(--ac-fg-muted)]"
         >
           {takeAllNote}
-        </span>
+        </StatusText>
       )}
+      {/* GAP-13 (FIXMERGE): active-conflict pointer + per-hunk Take
+          Left/Center/Right for the SELECTED conflict (BC 3-way toolbar
+          parity). Same row, compact buttons; per-conflict card buttons
+          below stay untouched. Renders only when the view wires the
+          active-take callbacks, so legacy mounts are byte-identical. */}
+      {showActiveTakes ? (
+        <>
+          <span aria-hidden="true" className="tv-controls-sep" />
+          <StatusText
+            data-testid="merge-active-conflict"
+            data-active-id={activeId ?? ""}
+            role="status"
+            aria-label={activePosition ?? (activeId === null || activeId === undefined ? "no active conflict" : `conflict ${activeId}`)}
+            title={activePosition ?? "no active conflict"}
+          >
+            {activePosition ?? "no active conflict"}
+          </StatusText>
+          <Button
+            size="sm"
+            data-testid="merge-take-active-left"
+            aria-pressed={activeChoice === "left"}
+            onClick={onTakeActiveLeft}
+            disabled={activeDisabled || onTakeActiveLeft === undefined}
+            title="Take Left for the active conflict"
+            className={activeChoice === "left" ? "aria-pressed:border-[var(--ac-accent)] aria-pressed:bg-[var(--ac-selection-bg)] aria-pressed:text-[var(--ac-selection-fg)]" : ""}
+          >
+            <ChevronLeft size={14} strokeWidth={1.75} aria-hidden="true" /> Take Left
+          </Button>
+          <Button
+            size="sm"
+            data-testid="merge-take-active-center"
+            aria-pressed={activeChoice === "base"}
+            onClick={onTakeActiveCenter}
+            disabled={activeDisabled || onTakeActiveCenter === undefined}
+            title="Take Center (common ancestor) for the active conflict"
+            className={activeChoice === "base" ? "aria-pressed:border-[var(--ac-accent)] aria-pressed:bg-[var(--ac-selection-bg)] aria-pressed:text-[var(--ac-selection-fg)]" : ""}
+          >
+            Take Center
+          </Button>
+          <Button
+            size="sm"
+            data-testid="merge-take-active-right"
+            aria-pressed={activeChoice === "right"}
+            onClick={onTakeActiveRight}
+            disabled={activeDisabled || onTakeActiveRight === undefined}
+            title="Take Right for the active conflict"
+            className={activeChoice === "right" ? "aria-pressed:border-[var(--ac-accent)] aria-pressed:bg-[var(--ac-selection-bg)] aria-pressed:text-[var(--ac-selection-fg)]" : ""}
+          >
+            Take Right <ChevronRight size={14} strokeWidth={1.75} aria-hidden="true" />
+          </Button>
+        </>
+      ) : null}
       <span aria-hidden="true" className="tv-controls-sep" />
       <ToolbarButton
         data-testid="mergeview/toolbar-find"
+        size="sm"
         label={findOpen ? "Hide find (Ctrl+F)" : "Show find (Ctrl+F)"}
-        aria-label={findOpen ? "Hide find (Ctrl+F)" : "Show find (Ctrl+F)"}
         title="Find in merge (Ctrl+F)"
-        aria-expanded={findOpen}
+        expanded={findOpen}
+        icon={Search}
         onClick={onToggleFind}
-        
       >
-        <Search size={14} strokeWidth={1.75} aria-hidden="true" />
         <span>Find</span>
       </ToolbarButton>
-      <span className="inline-flex items-center gap-[var(--ac-space-1)] text-[length:var(--ac-font-size-ui)] font-normal leading-[var(--ac-line-height-ui)] tracking-[var(--ac-letter-spacing-ui-tight)] text-[var(--ac-fg-muted)]">(keys: j/k, n/p, <ArrowUp size={12} aria-hidden="true" />/<ArrowDown size={12} aria-hidden="true" />)</span>
+      <StatusText className="ac-control-group--tight">
+        (keys: j/k, n/p, <ArrowUp size={14} strokeWidth={1.75} aria-hidden="true" />/<ArrowDown size={14} strokeWidth={1.75} aria-hidden="true" />)
+      </StatusText>
     </div>
   );
 }

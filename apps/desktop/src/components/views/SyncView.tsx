@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { ArrowLeft, ArrowRight, Trash2 } from "lucide-react";
 import { syncApply, syncPlan, type SyncDirection, type SyncPlan, type SyncStep } from "../../ipc/sync";
+import { Button, EmptyState, InlineNotice } from "../ui";
 import { SyncNamePanel, SyncToolbar } from "./sync/controls";
 import { errString, isRecord } from "./types";
 import type { ViewPaths } from "./types";
@@ -62,6 +63,27 @@ function directionLabel(direction: SyncDirection): string {
   }
 }
 
+/**
+ * Agent-SYNC: BC Folder Sync mode name derived from the locked
+ * direction+prune contract (no IPC change). BC offers Mirror /
+ * Update Left / Update Right / Update Both; the engine expresses those
+ * as direction+prune combos (`gui_sync_options` in
+ * `crates/compare/src/sync.rs`), so the label here reuses the same
+ * mapping purely for display. Prune on a both-ways plan is engine-
+ * inert (prune only deletes one-sided losers of a one-directional
+ * sync), so the Both name wins regardless of the prune flag.
+ */
+function bcModeName(direction: SyncDirection, prune: boolean): string {
+  switch (direction) {
+    case "NewerWins":
+      return "Update both";
+    case "RightToLeft":
+      return prune ? "Mirror right to left" : "Update left";
+    case "LeftToRight":
+      return prune ? "Mirror left to right" : "Update right";
+  }
+}
+
 function isStep(v: unknown): v is SyncStep {
   if (!isRecord(v)) return false;
   return (
@@ -82,7 +104,8 @@ export default function SyncView({ leftPath, rightPath }: ViewPaths): React.JSX.
   const [applying, setApplying] = useState(false);
   // Wave-64: step filter (folder-63 pattern in sync). Substring match
   // over the planned rel_path, case-insensitive. List-only: preview and
-  // real apply always run the full plan. No new IPC; reset on session.
+  // real apply run the included subset (name filter never trims apply;
+  // per-item Exclude does). No new IPC; reset on session.
   const [nameQuery, setNameQuery] = useState("");
   // Wave-66N: sync direction + prune (BC Update Left/Right idiom mapped
   // onto the locked 3-direction contract). Defaults hold the wire
@@ -91,6 +114,14 @@ export default function SyncView({ leftPath, rightPath }: ViewPaths): React.JSX.
   // settings per session); only plan/receipt reset on re-plan.
   const [direction, setDirection] = useState<SyncDirection>("LeftToRight");
   const [prune, setPrune] = useState(false);
+  // Agent-SYNC: per-item include/exclude (BC Folder Sync idiom). Keys are
+  // rel_paths so exclusions survive direction/prune re-plans and name-
+  // filter edits; they reset only when the path pair changes (new
+  // session). List-only until apply: `runApply` sends the included
+  // subset, so dry-run/real counts stay honest.
+  const [excluded, setExcluded] = useState<ReadonlySet<string>>(new Set());
+  // Wave-228: diff selection cursor for prev/next ViewCommandBus stepping.
+  const [selectedPath, setSelectedPath] = useState<string | null>(null);
   // Wave-73: collapsible name-filter panel (BC Folder Sync style).
   // Boots open for backward compat (the wave-64 filter box stays visible
   // on load, mirroring folder-67B/media-72); an effect below reopens it
@@ -117,6 +148,9 @@ export default function SyncView({ leftPath, rightPath }: ViewPaths): React.JSX.
     setPlan(null);
     setReceipt(null);
     if (pathsChanged) setNameQuery("");
+    if (pathsChanged) setExcluded(new Set());
+    if (pathsChanged) setSelectedPath(null);
+    if (pathsChanged) setStepFilter("all");
     // Defaults (left-wins, no prune) send NO opts: byte-identical IPC to
     // the pre-66N wire. Anything else sends explicit opts.
     const opts =
@@ -159,18 +193,39 @@ export default function SyncView({ leftPath, rightPath }: ViewPaths): React.JSX.
     setApplying(true);
     setReceipt(null);
     try {
-      const report = await syncApply(leftPath, rightPath, plan, dryRun);
+      // Agent-SYNC: apply only the included subset. The mock
+      // (`VITE_MOCK_IPC=1`) echoes the full fixture plan, so the dry-run
+      // line is computed locally from the sent subset to stay honest;
+      // the real backend plans from what we send.
+      const included = plan.steps.filter((s) => !excluded.has(s.rel_path));
+      const sent: SyncPlan = { steps: included, skipped: plan.skipped, truncated: plan.truncated };
+      const plannedCopies = included.filter((s) => s.action === "CopyToRight" || s.action === "CopyToLeft").length;
+      const plannedDeletes = included.length - plannedCopies;
+      const report = await syncApply(leftPath, rightPath, sent, dryRun);
       const failed = report.failed.length > 0 ? `, ${report.failed.length} failed` : "";
+      const excludedNote = excluded.size > 0 ? ` (${excluded.size} excluded, not applied)` : "";
       setReceipt(
         dryRun
-          ? `dry run: ${report.plannedCopies} copies, ${report.plannedDeletes} deletes planned${failed} — nothing touched`
-          : `applied: ${report.copied} copied, ${report.deleted} deleted${failed}`,
+          ? `dry run: ${plannedCopies} copies, ${plannedDeletes} deletes planned${excludedNote}${failed} — nothing touched`
+          : `applied: ${report.copied} copied, ${report.deleted} deleted${failed}${excludedNote}`,
       );
     } catch (e) {
       setReceipt(`apply failed: ${errString(e)}`);
     } finally {
       setApplying(false);
     }
+  }
+
+  function toggleInclude(relPath: string): void {
+    // A toggle invalidates any previous receipt (it described a
+    // different included set); the next dry run / apply re-proves.
+    setReceipt(null);
+    setExcluded((prev) => {
+      const next = new Set(prev);
+      if (next.has(relPath)) next.delete(relPath);
+      else next.add(relPath);
+      return next;
+    });
   }
 
   /* Wave-62 pattern in sync (extended wave-73): Ctrl/Cmd+F focuses the
@@ -213,15 +268,113 @@ export default function SyncView({ leftPath, rightPath }: ViewPaths): React.JSX.
     };
   }, []);
 
+  // Wave-SYNCL3: L2 `autocompare:view-filter` bus (Beyond Compare View menu
+  // parity: Show All / Differences / Same / Context, dispatched by the top
+  // Toolbar via `handleViewFilter`). Applies only when the event
+  // targets this kind (`viewKind === "sync"` or an unkinded event);
+  // other kinds are ignored so folder/text/hex filters never leak across
+  // views.
+  const [stepFilter, setStepFilter] = useState<"all" | "diffs" | "same" | "context">("all");
+
+  useEffect(() => {
+    const onViewFilter = (e: Event): void => {
+      const detail = (e as CustomEvent<{ filter?: unknown; viewKind?: unknown }>).detail;
+      const kind = detail?.viewKind;
+      if (typeof kind === "string" && kind !== "" && kind !== "sync") return;
+      const f = detail?.filter;
+      if (f === "all" || f === "diffs" || f === "same" || f === "context") {
+        setStepFilter(f);
+      }
+    };
+    window.addEventListener("autocompare:view-filter", onViewFilter);
+    return () => {
+      window.removeEventListener("autocompare:view-filter", onViewFilter);
+    };
+  }, []);
+
+  useEffect(() => {
+    (window as unknown as Record<string, unknown>)["__SYNC_FILTER_LAST__"] = stepFilter;
+  }, [stepFilter]);
+
   /* Wave-73: an active filter is never hidden by default -- if a filter
      value lands while the panel is collapsed (e.g. kept across a
      direction/prune re-plan after the user collapsed it), reopen. */
   const steps = plan?.steps ?? [];
+  // Wave-SYNCL3: filter steps based on L2 view-filter bus.
+  // In sync plans, every step is a diff action (copy or delete to synchronize).
+  // "same" produces 0 steps as identical items have no planned action.
+  // "diffs", "context", and "all" keep the planned diff actions.
+  const stepFiltered = steps.filter((_step) => {
+    if (stepFilter === "same") return false;
+    return true;
+  });
   const nameNeedle = nameQuery.trim().toLowerCase();
   const visibleSteps =
-    nameNeedle === "" ? steps : steps.filter((s) => s.rel_path.toLowerCase().includes(nameNeedle));
-  const copies = steps.filter((s) => s.action === "CopyToRight" || s.action === "CopyToLeft").length;
-  const deletes = steps.length - copies;
+    nameNeedle === "" ? stepFiltered : stepFiltered.filter((s) => s.rel_path.toLowerCase().includes(nameNeedle));
+
+  const stepDiffRef = useRef<((dir: 1 | -1) => void) | null>(null);
+  stepDiffRef.current = (dir: 1 | -1) => {
+    if (visibleSteps.length === 0) return;
+    const currentIdx = selectedPath ? visibleSteps.findIndex((s) => s.rel_path === selectedPath) : -1;
+    let nextIdx: number;
+    if (currentIdx === -1) {
+      nextIdx = dir === 1 ? 0 : visibleSteps.length - 1;
+    } else {
+      nextIdx = Math.min(visibleSteps.length - 1, Math.max(0, currentIdx + dir));
+    }
+    const next = visibleSteps[nextIdx];
+    if (next) {
+      setSelectedPath(next.rel_path);
+      const el =
+        typeof CSS !== "undefined" && typeof CSS.escape === "function"
+          ? document.querySelector(`[data-path="${CSS.escape(next.rel_path)}"]`)
+          : null;
+      if (el instanceof HTMLElement) {
+        el.scrollIntoView({ block: "nearest" });
+      }
+    }
+  };
+
+  /* Wave-180 / Wave-228: `autocompare:view-command` bus (unified top Toolbar
+     parity). Connects to ViewCommandBus: prev/next step through the
+     planned diff steps without crashing. Kind-scoped so other view
+     commands do not leak. Never throws.
+     Wave-L3B: copy/copy-right park HONESTLY in-view (REPORT BLOCKER
+     note). Sync owns no per-file copy affordance — plan rows carry an
+     include/exclude toggle, not a clipboard copy — and the engine
+     exposes no per-step copy hunk to stage, so the listener records a
+     parked headless hook (`__SYNC_COPY_PARKED__`) and changes nothing
+     visual. No crash, no silent new behavior. */
+  useEffect(() => {
+    const onBusCmd = (e: Event): void => {
+      const detail = (e as CustomEvent<{ cmd?: unknown; viewKind?: unknown }>).detail;
+      const kind = detail?.viewKind;
+      if (typeof kind === "string" && kind !== "" && kind !== "sync") return;
+      const cmd = detail?.cmd;
+      if (cmd === "prev") {
+        stepDiffRef.current?.(-1);
+      } else if (cmd === "next") {
+        stepDiffRef.current?.(1);
+      } else if (cmd === "copy" || cmd === "copy-right") {
+        try {
+          const w = window as unknown as Record<string, unknown>;
+          w["__SYNC_COPY_PARKED__"] = Number(w["__SYNC_COPY_PARKED__"] ?? 0) + 1;
+        } catch {
+          /* ignore */
+        }
+      }
+    };
+    window.addEventListener("autocompare:view-command", onBusCmd);
+    return () => {
+      window.removeEventListener("autocompare:view-command", onBusCmd);
+    };
+  }, []);
+  // Agent-SYNC honest counts: apply runs the included subset only, so
+  // the preview counts below (and the dry-run line) are computed over
+  // included steps, never the raw plan.
+  const includedSteps = steps.filter((s) => !excluded.has(s.rel_path));
+  const copies = includedSteps.filter((s) => s.action === "CopyToRight" || s.action === "CopyToLeft").length;
+  const deletes = includedSteps.length - copies;
   // Wave-73 status bar: per-op direction counts reused from the existing
   // plan steps (no backend change -- the sync_plan contract only carries
   // step actions, so the bar honestly reports those action counts).
@@ -229,6 +382,15 @@ export default function SyncView({ leftPath, rightPath }: ViewPaths): React.JSX.
   const toLeft = steps.filter((s) => s.action === "CopyToLeft").length;
   const delRight = steps.filter((s) => s.action === "DeleteRight").length;
   const delLeft = steps.filter((s) => s.action === "DeleteLeft").length;
+
+  const applyDisabledReason = applying
+    ? "sync in progress"
+    : steps.length === 0
+      ? "folders are in sync — no steps planned"
+      : includedSteps.length === 0
+        ? "all steps excluded — include at least one step to apply"
+        : null;
+  const canApply = steps.length > 0 && includedSteps.length > 0 && !applying;
 
   function closeNamePanel(): void {
     // Esc / dismiss clears the query (wave-64 note-hides contract) and
@@ -238,21 +400,27 @@ export default function SyncView({ leftPath, rightPath }: ViewPaths): React.JSX.
   }
 
   return (
-    <section aria-label="folder sync plan">
+    <section aria-label="folder sync plan" data-filter={stepFilter} className="flex min-h-0 flex-1 flex-col overflow-y-auto">
       {status === "loading" && (
         <p data-testid="syncview/status" className="px-[var(--ac-space-4)] py-[var(--ac-space-2)] text-[length:var(--ac-font-size-ui)] font-normal leading-[var(--ac-line-height-ui)] tracking-[var(--ac-letter-spacing-ui-tight)] text-[var(--ac-fg-muted)]">
           Planning sync…
         </p>
       )}
       {status === "error" && (
-        <p data-testid="syncview/error" role="alert" className="px-[var(--ac-space-4)] py-[var(--ac-space-2)] text-[length:var(--ac-font-size-ui)] font-normal leading-[var(--ac-line-height-ui)] tracking-[var(--ac-letter-spacing-ui-tight)] text-[var(--ac-fg)]">
+        <InlineNotice testid="syncview/error">
           {error ?? "sync plan failed"}
-        </p>
+        </InlineNotice>
       )}
-      {status === "empty" && (
-        <p data-testid="syncview/empty" className="px-[var(--ac-space-4)] py-[var(--ac-space-8)] text-center text-[length:var(--ac-font-size-ui)] font-normal leading-[var(--ac-line-height-ui)] tracking-[var(--ac-letter-spacing-ui-tight)] text-[var(--ac-fg-muted)]">
-          {leftPath === "" || rightPath === "" ? "Pick two folders to sync — needs two paths." : "Folders are in sync — no steps planned."}
-        </p>
+      {status === "empty" && (leftPath === "" || rightPath === "") && (
+        <div
+          data-testid="workspace/blank-empty"
+          className="mx-auto flex w-full max-w-3xl flex-col items-center gap-3 px-8 py-16 text-center"
+        >
+          <EmptyState title="Pick two folders to sync — needs two paths." testid="syncview/empty" />
+        </div>
+      )}
+      {status === "empty" && leftPath !== "" && rightPath !== "" && (
+        <EmptyState title="Folders are in sync — no steps planned." testid="syncview/empty" />
       )}
       {(status === "ready" || status === "empty") && plan !== null && (
         <>
@@ -278,21 +446,28 @@ export default function SyncView({ leftPath, rightPath }: ViewPaths): React.JSX.
               }
             }}
             applying={applying}
-            canApply={steps.length > 0}
+            canApply={canApply}
+            disabledReason={applyDisabledReason}
             onDry={() => void runApply(true)}
             onReal={() => void runApply(false)}
+            onBusCommand={(cmd) => {
+              if (cmd === "prev") stepDiffRef.current?.(-1);
+              else if (cmd === "next") stepDiffRef.current?.(1);
+            }}
           />
           <p data-testid="syncview/totals" className="px-[var(--ac-space-4)] py-[var(--ac-space-2)] text-[length:var(--ac-font-size-ui)] font-normal leading-[var(--ac-line-height-ui)] tracking-[var(--ac-letter-spacing-ui-tight)] text-[var(--ac-fg-muted)] border-b border-[var(--ac-border-subtle)] bg-[var(--ac-bg)]">
-            {steps.length} steps ({copies} copies, {deletes} deletes)
+            {excluded.size === 0
+              ? `${steps.length} steps (${copies} copies, ${deletes} deletes)`
+              : `${includedSteps.length} of ${steps.length} steps included (${copies} copies, ${deletes} deletes, ${excluded.size} excluded)`}
             {plan.truncated ? " — truncated" : ""}
           </p>
-          <p data-testid="syncview/mode-note" role="status" className="px-[var(--ac-space-4)] py-[var(--ac-space-1)] text-[length:var(--ac-font-size-ui)] font-normal leading-[var(--ac-line-height-ui)] tracking-[var(--ac-letter-spacing-ui-tight)] text-[var(--ac-fg-muted)]">
-            direction: {directionLabel(direction)} &middot; prune: {prune ? "on" : "off"}
-          </p>
+          <InlineNotice testid="syncview/mode-note">
+            direction: {directionLabel(direction)} &middot; prune: {prune ? "on" : "off"} &middot; mode: {bcModeName(direction, prune)}{stepFilter !== "all" ? ` \u00b7 filter: ${stepFilter}` : ""}
+          </InlineNotice>
           {receipt !== null && (
-            <p data-testid="syncview/receipt" role="status" className="px-[var(--ac-space-4)] py-[var(--ac-space-1)] text-[length:var(--ac-font-size-ui)] font-normal leading-[var(--ac-line-height-ui)] tracking-[var(--ac-letter-spacing-ui-tight)] text-[var(--ac-fg-muted)]">
+            <InlineNotice testid="syncview/receipt">
               {receipt}
-            </p>
+            </InlineNotice>
           )}
           <SyncNamePanel
             open={filterOpen}
@@ -301,31 +476,94 @@ export default function SyncView({ leftPath, rightPath }: ViewPaths): React.JSX.
             onClose={closeNamePanel}
           />
           {nameNeedle !== "" && (
-            <p data-testid="syncview/name-note" role="status" className="px-[var(--ac-space-4)] py-[var(--ac-space-1)] text-[length:var(--ac-font-size-ui)] font-normal leading-[var(--ac-line-height-ui)] tracking-[var(--ac-letter-spacing-ui-tight)] text-[var(--ac-fg-muted)]">
+            <InlineNotice testid="syncview/name-note">
               {visibleSteps.length} of {steps.length} steps match &ldquo;{nameQuery.trim()}&rdquo; — list only, apply runs the full plan.
-            </p>
+            </InlineNotice>
           )}
-          <div data-testid="syncview/list">
-            {visibleSteps.map((step) => {
+          <div data-testid="syncview/list" data-filter={stepFilter}>
+            {visibleSteps.length === 0 && stepFilter === "same" && (
+              <EmptyState
+                title={`No sync steps match view filter \u201C${stepFilter}\u201D — sync plan only contains differences to reconcile.`}
+                testid="syncview/filter-empty"
+              />
+            )}
+            {visibleSteps.map((step, index) => {
               const glyph = actionGlyph(step.action);
+              const included = !excluded.has(step.rel_path);
+              const side =
+                step.action === "CopyToRight" || step.action === "DeleteLeft"
+                  ? "left-only"
+                  : "right-only";
+              const sidePlace =
+                side === "right-only"
+                  ? { width: "50%", marginLeft: "auto", boxSizing: "border-box" as const }
+                  : { width: "50%", marginRight: "auto", boxSizing: "border-box" as const };
               return (
                 <div
                   key={step.rel_path}
                   data-testid="syncview/row"
                   data-action={step.action}
                   data-path={step.rel_path}
-                  className="sv-row flex items-center gap-[var(--ac-space-2)] px-[var(--ac-space-4)] py-[var(--ac-space-1)] font-normal leading-[var(--ac-line-height-code)] tracking-[var(--ac-letter-spacing-code)]"
+                  data-side={side}
+                  data-bracket="single"
+                  data-included={included ? "true" : "false"}
+                  data-selected={selectedPath === step.rel_path ? "true" : "false"}
+                  onClick={() => setSelectedPath(step.rel_path)}
+                  className={`sv-row fv-cell-empty fv-rail font-normal leading-[var(--ac-line-height-code)] tracking-[var(--ac-letter-spacing-code)]${included ? "" : " opacity-50"}${selectedPath === step.rel_path ? " is-selected" : ""}`}
                 >
-                <span data-testid="syncview/row-glyph" data-glyph={glyph} aria-hidden="true" className="inline-flex shrink-0 items-center text-[var(--ac-fg-muted)]">
-                  {glyph === "to-right" ? (<ArrowRight size={12} />) : glyph === "to-left" ? (<ArrowLeft size={12} />) : (<Trash2 size={12} />)}
-                </span>
-                  <span className="text-[var(--ac-fg-muted)]">{step.is_dir ? "dir" : "file"}</span>
-                <span className="min-w-0 flex-1 truncate" title={step.rel_path}>{step.rel_path}</span>
-                  <span data-testid="syncview/row-action" data-action={step.action} className="text-[var(--ac-fg-muted)]">[{actionLabel(step.action)}]</span>
+                  <div
+                    style={sidePlace}
+                    className="flex items-center gap-[var(--ac-space-2)] px-[var(--ac-space-4)] py-[var(--ac-space-1)]"
+                  >
+                    <span
+                      data-testid="syncview/row-glyph"
+                      data-glyph={glyph}
+                      aria-hidden="true"
+                      className="inline-flex shrink-0 items-center text-[var(--ac-fg-muted)]"
+                    >
+                      {glyph === "to-right" ? (
+                        <ArrowRight size={12} />
+                      ) : glyph === "to-left" ? (
+                        <ArrowLeft size={12} />
+                      ) : (
+                        <Trash2 size={12} />
+                      )}
+                    </span>
+                    <span className="text-[var(--ac-fg-muted)]">{step.is_dir ? "dir" : "file"}</span>
+                    <span className="min-w-0 flex-1 truncate" title={step.rel_path}>
+                      {step.rel_path}
+                    </span>
+                    {/* Wave-185: right-pinned action cluster (BC Folder Sync
+                        center-action-column echo). The badge + include toggle
+                        ride one nowrap group at the row end so narrow windows
+                        keep them together on the row line (uniform-height
+                        gate); testids/aria/words byte-identical. */}
+                    <span className="ml-auto inline-flex shrink-0 items-center gap-[var(--ac-space-2)]">
+                      <span
+                        data-testid="syncview/row-action"
+                        data-action={step.action}
+                        className="whitespace-nowrap text-[var(--ac-fg-muted)]"
+                      >
+                        [{actionLabel(step.action)}]
+                      </span>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        data-testid={`sync-include-${index}`}
+                        aria-pressed={included}
+                        aria-label={`${included ? "Exclude" : "Include"} ${step.rel_path} ${included ? "from" : "in"} apply`}
+                        title={included ? "Exclude from apply (preview keeps it listed)" : "Include in apply"}
+                        onClick={() => toggleInclude(step.rel_path)}
+                      >
+                        {included ? "Exclude" : "Include"}
+                      </Button>
+                    </span>
+                  </div>
                 </div>
               );
             })}
-            </div>
+          </div>
           {/* Wave-73 bottom status bar (BC Folder Sync style). Honest
               scope: reuses the existing plan steps + direction/prune
               state only -- per-op counts by step action plus the mode.
@@ -338,9 +576,11 @@ export default function SyncView({ leftPath, rightPath }: ViewPaths): React.JSX.
           >
             <span data-testid="syncview/statusbar-counts">
               {steps.length} steps · to right {toRight} · to left {toLeft} · deletes L{delLeft}/R{delRight} · showing {visibleSteps.length}
+              {excluded.size === 0 ? "" : ` · ${includedSteps.length} included, ${excluded.size} excluded`}
+              {stepFilter !== "all" ? ` · filter: ${stepFilter}` : ""}
             </span>
             <span data-testid="syncview/statusbar-mode">
-              direction: {directionLabel(direction)} · prune: {prune ? "on" : "off"}
+              direction: {directionLabel(direction)} · prune: {prune ? "on" : "off"} · mode: {bcModeName(direction, prune)}{stepFilter !== "all" ? ` · filter: ${stepFilter}` : ""} · dry run previews only, nothing touched until Apply
             </span>
           </div>
         </>

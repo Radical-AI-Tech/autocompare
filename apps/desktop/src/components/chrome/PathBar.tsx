@@ -1,12 +1,17 @@
 import React, { useEffect, useId, useRef, useState } from "react";
-import { Check, ChevronDown, Copy } from "lucide-react";
-import { Input } from "../ui";
+import { Check, ChevronDown, Copy, FolderOpen } from "lucide-react";
+import { Button, Input, ToolbarButton } from "../ui";
 import {
+  coercePickedPath,
   extractDroppedPath,
   extractDroppedPaths,
+  hoveredPaneHalf,
+  isFolderViewActive,
   markDropRecompare,
+  resolveStripSideFromRect,
 } from "../dnd/dropPaths";
 import { useTauriPathBarDrop } from "../dnd/PaneDropZone";
+import { pickOpenDialog } from "../session/useSession";
 
 export interface PathBarProps {
   leftPath: string;
@@ -40,6 +45,14 @@ export interface PathBarProps {
 
 /** Wave-26: Beyond Compare style per-pane recent-path cap. */
 export const PATHBAR_HISTORY_MAX = 8;
+
+/**
+ * Wave-G2: honest busy note for drops attempted while comparing. The
+ * `comparing` gate never swallows a drop silently — it reports this
+ * instead of staging, so a mid-compare Finder drop reads as paused,
+ * not dead.
+ */
+export const PATHBAR_BUSY_NOTE = "busy — compare running, drop paused";
 
 function historyKey(side: "left" | "right" | "base"): string {
   return `ac:pathbar-history:${side}`;
@@ -88,6 +101,7 @@ function PathField({
   hasNote,
   onFieldSubmit,
   onMultiDrop,
+  onBusyDrop,
 }: {
   testId: string;
   label: string;
@@ -98,6 +112,8 @@ function PathField({
   hasNote: boolean;
   onFieldSubmit: (side: "left" | "right" | "base", path: string) => void;
   onMultiDrop?: (paths: readonly string[]) => void;
+  /** Wave-G2: honest busy reporter — fired when a drop lands while comparing. */
+  onBusyDrop?: () => void;
 }): React.JSX.Element {
   const [copied, setCopied] = useState(false);
   const [history, setHistory] = useState<string[]>(() => readPathHistory(side));
@@ -172,12 +188,104 @@ function PathField({
 
   const isFieldEmpty = draft.trim() === "";
 
+  // Wave-173: click-to-browse (BC Browse parity). Native dialog via the
+  // existing session helper (`pickOpenDialog`, `__MOCK_DIALOG_OPEN__`
+  // stub hook); a picked path rides the SAME submit path as a drop
+  // (draft + history + `onFieldSubmit`, so single-side stages honestly
+  // and both-sides auto-compares via the existing runner prop). Folder /
+  // sync views browse directories, file views + base browse files
+  // (kind-matched, `isFolderViewActive` sniff — chrome owns no kind
+  // prop). Cancel stays silent (standard UX); mock without a stub parks
+  // disabled with the contract reason (FolderView twin).
+  const canBrowse =
+    typeof window !== "undefined" &&
+    (typeof (window as unknown as Record<string, unknown>).__MOCK_DIALOG_OPEN__ === "function" ||
+      (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ !== undefined);
+  const browseReason = canBrowse
+    ? null
+    : "file picker needs the Tauri shell (mock has no native dialog)";
+
+  const handleBrowse = (): void => {
+    if (comparing) {
+      onBusyDrop?.();
+      return;
+    }
+    void (async () => {
+      const picked = await pickOpenDialog({
+        directory: side === "base" ? false : isFolderViewActive(),
+        multiple: false,
+        title: `Select ${label}`,
+      });
+      const path = coercePickedPath(picked as string | readonly string[] | null);
+      if (!path) return;
+      onDraftChange(path);
+      setHistory(recordPathHistory(side, path));
+      onFieldSubmit(side, path);
+    })();
+  };
+
   return (
     <div
       ref={wrapRef}
-      className="relative flex min-w-0 flex-1 items-center gap-[var(--ac-space-2)]"
-      onKeyDown={(event) => {
-        if (event.key === "Escape") setOpen(false);
+      data-pathfield-side={side}
+      className={`relative flex min-w-0 flex-1 items-center gap-[var(--ac-space-2)]${dropActive ? " ac-drop-highlight" : ""}`}
+      // Wave-231: single dismiss contract — document-level `pointerdown`
+      // (click-outside) + document-level `keydown` Escape in the effect
+      // above. No per-div Esc handler (it would double the same close).
+      onDragOver={(event) => {
+        if (comparing) {
+          event.preventDefault();
+          event.stopPropagation();
+          return;
+        }
+        event.preventDefault();
+        event.stopPropagation();
+        try {
+          if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
+        } catch {
+          // Best-effort only
+        }
+        setDropActive(true);
+      }}
+      onDragLeave={(event) => {
+        if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        setDropActive(false);
+      }}
+      onDrop={(event) => {
+        const isBusy =
+          comparing ||
+          Boolean(
+            typeof document !== "undefined" &&
+              document.querySelector(
+                '[data-comparing="true"], [data-testid="pathbar"][aria-busy="true"], [data-testid="toolbar/action-compare"][aria-busy="true"]',
+              ),
+          );
+        if (isBusy) {
+          event.preventDefault();
+          event.stopPropagation();
+          onBusyDrop?.();
+          return;
+        }
+        event.preventDefault();
+        event.stopPropagation();
+        setDropActive(false);
+
+        markDropRecompare();
+
+        const paths = extractDroppedPaths(event.dataTransfer);
+        if (paths.length >= 2 && onMultiDrop) {
+          onMultiDrop(paths);
+          return;
+        }
+
+        const path = (paths.length >= 1 ? paths[0] : extractDroppedPath(event.dataTransfer))?.trim();
+        if (path) {
+          onDraftChange(path);
+          setHistory(recordPathHistory(side, path));
+          onFieldSubmit(side, path);
+        }
       }}
     >
       <span className="sr-only">{label}</span>
@@ -203,7 +311,14 @@ function PathField({
             }
           }}
           onDragOver={(event) => {
-            if (comparing) return;
+            // Wave-G2: comparing never swallows the gesture silently —
+            // preventDefault keeps the browser from navigating, the busy
+            // note (via onDrop) explains the pause, no affordance arms.
+            if (comparing) {
+              event.preventDefault();
+              event.stopPropagation();
+              return;
+            }
             event.preventDefault();
             event.stopPropagation();
             try {
@@ -219,7 +334,21 @@ function PathField({
             setDropActive(false);
           }}
           onDrop={(event) => {
-            if (comparing) return;
+            // Wave-G2: honest busy note instead of a silent no-op.
+            const isBusy =
+              comparing ||
+              Boolean(
+                typeof document !== "undefined" &&
+                  document.querySelector(
+                    '[data-comparing="true"], [data-testid="pathbar"][aria-busy="true"], [data-testid="toolbar/action-compare"][aria-busy="true"]',
+                  ),
+              );
+            if (isBusy) {
+              event.preventDefault();
+              event.stopPropagation();
+              onBusyDrop?.();
+              return;
+            }
             event.preventDefault();
             event.stopPropagation();
             setDropActive(false);
@@ -246,14 +375,15 @@ function PathField({
               ? { outline: "2px dashed var(--ac-accent)", outlineOffset: "-1px" }
               : undefined
           }
-          className="ac-mono min-w-0 flex-1 truncate text-[length:var(--ac-font-size-code)]"
+          className="ac-code min-w-0 flex-1 truncate"
         />
       </form>
-      <button
-        type="button"
+      <ToolbarButton
         data-testid={`${testId}-history-toggle`}
-        aria-label={`${label} history`}
-        aria-expanded={open}
+        label={`${label} history`}
+        expanded={open}
+        size="md"
+        icon={ChevronDown}
         aria-controls={listId}
         disabled={comparing}
         aria-disabled={comparing ? true : undefined}
@@ -261,30 +391,40 @@ function PathField({
         onClick={() => {
           if (!comparing) setOpen((prev) => !prev);
         }}
-        className="flex size-7 shrink-0 items-center justify-center rounded-md text-[var(--ac-fg-muted)] transition-colors hover:bg-[var(--ac-toolbar-btn-hover-bg)] hover:text-[var(--ac-fg)] focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-[var(--ac-focus-ring)] disabled:cursor-not-allowed disabled:opacity-50"
-      >
-        <ChevronDown size={14} aria-hidden="true" />
-      </button>
-      <button
-        type="button"
-        aria-label={`Copy ${label}`}
+        className="shrink-0"
+      />
+      <ToolbarButton
+        data-testid={`${testId}-copy`}
+        label={`Copy ${label}`}
         disabled={comparing}
+        size="md"
+        icon={copied ? Check : Copy}
         aria-disabled={comparing ? true : undefined}
         title={copied ? "Copied" : `Copy ${label}`}
         onClick={() => {
           if (!comparing) void handleCopy();
         }}
-        className="flex size-7 shrink-0 items-center justify-center rounded-md text-[var(--ac-fg-muted)] transition-colors hover:bg-[var(--ac-toolbar-btn-hover-bg)] hover:text-[var(--ac-fg)] focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-[var(--ac-focus-ring)] disabled:cursor-not-allowed disabled:opacity-50"
-      >
-        {copied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
-      </button>
+        className="shrink-0"
+      />
+      <ToolbarButton
+        data-testid={`${testId}-browse`}
+        label={`Browse for ${label}`}
+        disabled={comparing || !canBrowse}
+        size="md"
+        icon={FolderOpen}
+        aria-disabled={comparing || !canBrowse ? true : undefined}
+        title={canBrowse ? `Browse for ${label}` : (browseReason ?? undefined)}
+        data-disabled-reason={!canBrowse ? (browseReason ?? undefined) : undefined}
+        onClick={handleBrowse}
+        className="shrink-0"
+      />
       {open ? (
         <div
           id={listId}
           role="listbox"
           aria-label={`${label} history`}
           data-testid={`${testId}-history`}
-          className="absolute top-full right-0 left-0 z-30 mt-[var(--ac-space-1)] max-h-56 overflow-y-auto rounded-md border border-[var(--ac-border)] bg-[var(--ac-bg-raised)] py-[var(--ac-space-1)] shadow-md"
+          className="absolute top-full right-0 left-0 z-30 mt-[var(--ac-space-1)] max-h-56 overflow-y-auto rounded-[5px] border border-[var(--ac-border)] bg-[var(--ac-bg-raised)] py-[var(--ac-space-1)] shadow-md"
         >
           {history.length === 0 ? (
             <p data-testid={`${testId}-history-empty`} className="px-[var(--ac-space-2)] py-[var(--ac-space-2)] text-xs text-[var(--ac-fg-muted)]">
@@ -292,18 +432,19 @@ function PathField({
             </p>
           ) : (
             history.map((entry) => (
-              <button
+              <Button
                 key={entry}
-                type="button"
+                variant="ghost"
+                fullWidth
                 role="option"
                 aria-selected="false"
                 data-testid={`${testId}-history-item`}
                 title={entry}
                 onClick={() => handlePick(entry)}
-                className="ac-mono block w-full truncate px-[var(--ac-space-2)] py-[var(--ac-space-2)] text-left text-xs text-[var(--ac-fg)] hover:bg-[var(--ac-toolbar-btn-hover-bg)] focus-visible:outline-hidden focus-visible:bg-[var(--ac-toolbar-btn-hover-bg)]"
+                className="ac-mono truncate px-[var(--ac-space-2)] text-left text-xs font-normal text-[var(--ac-fg)] hover:bg-[var(--ac-toolbar-btn-hover-bg)] focus-visible:outline-hidden focus-visible:bg-[var(--ac-toolbar-btn-hover-bg)]"
               >
                 {entry}
-              </button>
+              </Button>
             ))
           )}
         </div>
@@ -346,23 +487,39 @@ export function PathBar({
   const barRef = useRef<HTMLDivElement | null>(null);
   const [stripDropActive, setStripDropActive] = useState(false);
 
+  // Wave-159: sync busy note from pane/tauri drops attempted while comparing
+  useEffect(() => {
+    const onDropBusy = (e: Event): void => {
+      const detail = (e as CustomEvent<{ note?: string }>).detail;
+      setLocalNote(detail?.note ?? PATHBAR_BUSY_NOTE);
+    };
+    window.addEventListener("autocompare:drop-busy", onDropBusy);
+    return () => window.removeEventListener("autocompare:drop-busy", onDropBusy);
+  }, []);
+
   // Active-tab switches push new paths down; adopt them. Local edits,
   // submits, and history picks never trigger this (prop unchanged).
   useEffect(() => {
     if (syncedLeftRef.current !== leftPath) {
+      const wasEmpty = !syncedLeftRef.current;
       syncedLeftRef.current = leftPath;
-      setLeftDraft(leftPath ?? "");
+      if (!wasEmpty || !leftDraft) {
+        setLeftDraft(leftPath ?? "");
+      }
       setLocalNote(null);
     }
-  }, [leftPath]);
+  }, [leftPath, leftDraft]);
 
   useEffect(() => {
     if (syncedRightRef.current !== rightPath) {
+      const wasEmpty = !syncedRightRef.current;
       syncedRightRef.current = rightPath;
-      setRightDraft(rightPath ?? "");
+      if (!wasEmpty || !rightDraft) {
+        setRightDraft(rightPath ?? "");
+      }
       setLocalNote(null);
     }
-  }, [rightPath]);
+  }, [rightPath, rightDraft]);
 
   // Wave-134: active-tab switches push a new base down; local edits and
   // submits never trigger this (prop unchanged).
@@ -388,12 +545,17 @@ export function PathBar({
     path: string,
     overrideOtherPath?: string,
   ): void => {
-    if (comparing) return;
+    // Wave-G2: comparing gate reports honestly instead of swallowing the submit.
+    if (comparing) {
+      setLocalNote(PATHBAR_BUSY_NOTE);
+      return;
+    }
     const thisPath = path.trim();
 
     // Wave-134: base submits standalone (history already recorded by the
     // field) — no two-paths gate, no compare run. Blank clears honestly.
     if (side === "base") {
+      syncedBaseRef.current = thisPath;
       setLocalNote(null);
       if (onSubmitBase) {
         submitAsync(onSubmitBase(thisPath));
@@ -412,8 +574,46 @@ export function PathBar({
     ).trim();
 
     if (thisPath === "" || otherPath === "") {
-      setLocalNote("needs two paths");
+      // Wave-173: single-side stage stays LOCAL (no App submit, no sync
+      // claim) so the prop-sync effects above never mistake the staged
+      // draft for a stale tab switch and wipe it + the honest note. The
+      // refs only advance on a real submit below, where App echoes the
+      // same paths back as props.
+      const sideLabel = side === "left" ? "left" : "right";
+      const otherLabel = side === "left" ? "right" : "left";
+      setLocalNote(`needs two paths (${sideLabel} staged — drop ${otherLabel} to compare)`);
       return;
+    }
+
+    if (side === "left") {
+      syncedLeftRef.current = thisPath;
+    } else if (side === "right") {
+      syncedRightRef.current = thisPath;
+    }
+
+    // D2-pathdrop: blank-session single-drop convergence (BC parity). The
+    // stage-local branch above never tells App about a lone staged side,
+    // so when the SECOND side drops with both drafts filled, App still
+    // holds the other side as "" and answers "needs two paths" — the
+    // first drop is silently lost and no compare ever fires. When the
+    // other draft is filled but the other PROP (App state) is still
+    // blank, stage the other side first (App-only stage, no compare —
+    // this side is still missing there), then the submit below finds
+    // both sides and fires exactly one compare. Multi-drop
+    // (`overrideOtherPath`) already pairs both sides, so it skips this.
+    // Typed-but-unsubmitted edits over a non-blank prop keep the old
+    // single-submit behavior (out of scope).
+    if (overrideOtherPath === undefined) {
+      const otherProp = (side === "left" ? rightPath : leftPath).trim();
+      if (otherPath !== "" && otherProp === "") {
+        const otherSide = side === "left" ? "right" : "left";
+        if (otherSide === "left") {
+          syncedLeftRef.current = otherPath;
+        } else {
+          syncedRightRef.current = otherPath;
+        }
+        submitAsync(effectiveSubmit?.(otherSide, otherPath));
+      }
     }
 
     setLocalNote(null);
@@ -421,11 +621,27 @@ export function PathBar({
   };
 
   const handleMultiDrop = (paths: readonly string[]): void => {
-    if (comparing) return;
+    // Wave-G2: comparing gate reports honestly instead of swallowing the drop.
+    if (comparing) {
+      setLocalNote(PATHBAR_BUSY_NOTE);
+      return;
+    }
     markDropRecompare();
     const item0 = paths[0]?.trim();
     const item1 = paths[1]?.trim();
-    if (!item0 || !item1) return;
+    if (!item0 || !item1) {
+      // Wave-FIXP (N7 parity): single-path multi-drop is never a silent no-op.
+      if (item0) {
+        setLeftDraft(item0);
+        recordPathHistory("left", item0);
+        handleFieldSubmit("left", item0);
+      } else if (item1) {
+        setRightDraft(item1);
+        recordPathHistory("right", item1);
+        handleFieldSubmit("right", item1);
+      }
+      return;
+    }
     setLeftDraft(item0);
     setRightDraft(item1);
     recordPathHistory("left", item0);
@@ -446,8 +662,11 @@ export function PathBar({
   // Position maps to the field side; single-file stages that side +
   // submits, 2-file dual stages Item0 -> left, Item1 -> right. The hook
   // keeps the latest callbacks via ref, so inline closures stay fresh.
+  // Wave-G2: always subscribed (even while comparing) so a mid-compare
+  // shell drop lands on the honest busy note instead of vanishing —
+  // `handleFieldSubmit`/`handleMultiDrop` own the comparing gate.
   useTauriPathBarDrop(
-    !comparing,
+    true,
     (side, path) => {
       const trimmed = path.trim();
       if (trimmed === "") return;
@@ -466,29 +685,44 @@ export function PathBar({
     },
   );
 
-  // Wave-116: compact single-row height (h-8) with tighter side padding.
+  // Wave-116: compact single-row height (token --ac-pathbar-h, 32px) with
+  // tighter side padding.
   // Wave-124: Enter submits compare after recording history; pending/comparing state;
   // honest 'needs two paths' empty check.
   // Wave-126: file/folder drop targets with dashed outline affordance,
   // history record, submit on drop, multi-drop Item0 -> left, Item1 -> right.
   // Wave-140: whole strip droppable — gap/label drops resolve the side by
-  // x vs strip midpoint (clientX<=0 falls back left, same as pane halves),
-  // single-file stages that side + submit, dual stages Item0->left Item1->right.
+  // x vs the bar rect (shared `resolveStripSideFromRect`, same helper the
+  // pane halves use: one owner, one midpoint rule, hovered-half fallback
+  // when the shell gives no position). Single-file stages that side +
+  // submit, dual stages Item0->left Item1->right.
   const resolveStripSide = (clientX: number): "left" | "right" => {
-    const bar = barRef.current;
-    if (bar && clientX > 0) {
-      try {
-        const rect = bar.getBoundingClientRect();
-        return clientX >= rect.left + rect.width / 2 ? "right" : "left";
-      } catch {
-        return "left";
-      }
+    let rect: { readonly left: number; readonly width: number } | null = null;
+    try {
+      const r = barRef.current?.getBoundingClientRect();
+      if (r) rect = { left: r.left, width: r.width };
+    } catch {
+      rect = null;
     }
-    return "left";
+    return resolveStripSideFromRect(clientX, rect, hoveredPaneHalf() ?? "left");
   };
 
   const handleStripDrop = (event: React.DragEvent<HTMLDivElement>): void => {
-    if (comparing) return;
+    // Wave-G2: honest busy note instead of a silent no-op.
+    const isBusy =
+      comparing ||
+      Boolean(
+        typeof document !== "undefined" &&
+          document.querySelector(
+            '[data-comparing="true"], [data-testid="pathbar"][aria-busy="true"], [data-testid="toolbar/action-compare"][aria-busy="true"]',
+          ),
+      );
+    if (isBusy) {
+      event.preventDefault();
+      event.stopPropagation();
+      setLocalNote(PATHBAR_BUSY_NOTE);
+      return;
+    }
     event.preventDefault();
     event.stopPropagation();
     setStripDropActive(false);
@@ -522,7 +756,13 @@ export function PathBar({
       title={note ?? undefined}
       data-note={note ?? undefined}
       onDragOver={(event) => {
-        if (comparing) return;
+        // Wave-G2: comparing keeps preventDefault (no navigation) but arms
+        // no affordance — the drop itself reports the busy note.
+        if (comparing) {
+          event.preventDefault();
+          event.stopPropagation();
+          return;
+        }
         event.preventDefault();
         event.stopPropagation();
         try {
@@ -542,7 +782,7 @@ export function PathBar({
           ? { outline: "2px dashed var(--ac-accent)", outlineOffset: "-1px" }
           : undefined
       }
-      className="flex h-8 items-center gap-[var(--ac-space-2)] border-b border-[var(--ac-border)] bg-[var(--ac-bg-raised)] px-[var(--ac-space-2)]"
+      className={`flex h-[var(--ac-pathbar-h)] items-center gap-[var(--ac-space-2)] border-b border-[var(--ac-border)] bg-[var(--ac-bg-raised)] px-[var(--ac-space-2)]${stripDropActive ? " ac-drop-highlight" : ""}`}
     >
       <PathField
         testId="pathbar/left"
@@ -554,6 +794,7 @@ export function PathBar({
         hasNote={Boolean(note)}
         onFieldSubmit={handleFieldSubmit}
         onMultiDrop={handleMultiDrop}
+        onBusyDrop={() => setLocalNote(PATHBAR_BUSY_NOTE)}
       />
       {/* Wave-134: merge ancestor field (BC 3-pane middle). History +
           Enter-submit reuse the shared PathField; a 2-file drop here
@@ -568,6 +809,7 @@ export function PathBar({
           comparing={comparing}
           hasNote={false}
           onFieldSubmit={handleFieldSubmit}
+          onBusyDrop={() => setLocalNote(PATHBAR_BUSY_NOTE)}
         />
       ) : null}
       {note ? (
@@ -575,7 +817,7 @@ export function PathBar({
           data-testid="pathbar/note"
           role="status"
           aria-live="polite"
-          className="shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium text-[var(--ac-alert-fg,#e06c75)]"
+          className="shrink-0 rounded-[5px] px-1.5 py-0.5 text-[11px] font-medium text-[var(--ac-alert-fg,#e06c75)]"
         >
           {note}
         </span>
@@ -590,6 +832,7 @@ export function PathBar({
         hasNote={Boolean(note)}
         onFieldSubmit={handleFieldSubmit}
         onMultiDrop={handleMultiDrop}
+        onBusyDrop={() => setLocalNote(PATHBAR_BUSY_NOTE)}
       />
     </div>
   );

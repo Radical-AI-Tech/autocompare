@@ -20,9 +20,10 @@ pub mod folder;
 pub mod hex;
 pub mod media;
 pub mod merge;
+pub mod script;
 pub mod session;
 pub mod sync;
 pub mod table;
 pub mod text;
 
-pub use text::{read_file_meta, FileMetaDto};
+pub use text::{FileMetaDto, read_file_meta};

@@ -253,6 +253,8 @@ enum ReportFormat {
     Html,
     Json,
     Md,
+    Patch,
+    Csv,
 }
 
 impl ReportFormat {
@@ -261,8 +263,10 @@ impl ReportFormat {
             "html" | "htm" => Ok(Self::Html),
             "json" => Ok(Self::Json),
             "md" | "markdown" => Ok(Self::Md),
+            "patch" | "diff" => Ok(Self::Patch),
+            "csv" => Ok(Self::Csv),
             _ => Err(format!(
-                "unknown report format '{raw}'; expected html, json, or md"
+                "unknown report format '{raw}'; expected html, json, md, patch, or csv"
             )),
         }
     }
@@ -469,6 +473,25 @@ pub fn session_save(descriptor: SessionDocument) -> Result<String, String> {
     Ok(id)
 }
 
+/// Deletes a saved session by id. Returns `true` when a stored document
+/// was removed, `false` when nothing was stored under the id (idempotent
+/// delete, never an error). Invalid ids are an error; other IO failures
+/// travel back as [`String`]. Locked documents are removed like any other
+/// row: the SessionManager delete path never checks `locked` (last-row
+/// guard only), so refusing here would silently strand undeletable rows.
+#[tauri::command]
+pub fn session_delete(id: String) -> Result<bool, String> {
+    if !valid_id(&id) {
+        return Err(format!("unknown session id '{id}'"));
+    }
+    let path = sessions_dir().join(format!("{id}.json"));
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(true),
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(format!("deleting session '{id}' failed: {source}")),
+    }
+}
+
 /// Loads persisted settings, or defaults when nothing is stored yet.
 /// A corrupt store is an error, never a silent default.
 #[tauri::command]
@@ -616,21 +639,29 @@ fn apply_setting(
     Ok(())
 }
 
-/// Renders a session descriptor to `html`, `json`, or `md` and writes it
-/// to `out_path` (confined to the temp directory). Returns the written
-/// path. The file is verified non-empty after the write.
+/// Renders a session descriptor to `html`, `json`, `md`, `patch`, or `csv`
+/// (or writes a pre-rendered diff report body when `rendered_body` is supplied)
+/// and writes it to `out_path` (confined to the temp directory). Returns the
+/// written path. The file is verified non-empty after the write.
 #[tauri::command]
 pub fn report_export(
     session: SessionDocument,
     format: String,
     out_path: String,
+    rendered_body: Option<String>,
 ) -> Result<String, String> {
     validate_descriptor(&session)?;
-    let rendered = match ReportFormat::parse(&format)? {
-        ReportFormat::Html => render_html_report(&session),
-        ReportFormat::Json => serde_json::to_string_pretty(&session)
-            .map_err(|source| format!("encoding report failed: {source}"))?,
-        ReportFormat::Md => render_markdown_report(&session),
+    let parsed_format = ReportFormat::parse(&format)?;
+    let rendered = match rendered_body {
+        Some(body) if !body.trim().is_empty() => body,
+        _ => match parsed_format {
+            ReportFormat::Html => render_html_report(&session),
+            ReportFormat::Json => serde_json::to_string_pretty(&session)
+                .map_err(|source| format!("encoding report failed: {source}"))?,
+            ReportFormat::Md => render_markdown_report(&session),
+            ReportFormat::Patch => render_markdown_report(&session),
+            ReportFormat::Csv => render_csv_report(&session),
+        },
     };
     if rendered.is_empty() {
         return Err("rendered report is empty".to_string());
@@ -708,6 +739,19 @@ fn render_html_report(session: &SessionDocument) -> String {
         out.push_str("</li>\n");
     }
     out.push_str("</ul>\n</body>\n</html>\n");
+    out
+}
+
+/// CSV fallback report body for a session descriptor.
+fn render_csv_report(session: &SessionDocument) -> String {
+    let mut out = String::from("Title,Type,Left,Right\n");
+    for tab in &session.tabs {
+        let left = tab.left_path.as_deref().unwrap_or("").replace('"', "\"\"");
+        let right = tab.right_path.as_deref().unwrap_or("").replace('"', "\"\"");
+        let title = tab.title.replace('"', "\"\"");
+        let kind = tab.session_type.replace('"', "\"\"");
+        out.push_str(&format!("\"{title}\",\"{kind}\",\"{left}\",\"{right}\"\n"));
+    }
     out
 }
 
@@ -810,6 +854,30 @@ mod tests {
     }
 
     #[test]
+    fn session_delete_round_trip_removes_file_and_relist_misses() {
+        let doc = sample_doc();
+        let id = session_save(doc).expect("save");
+        let path = sessions_dir().join(format!("{id}.json"));
+        assert!(path.is_file(), "saved doc must exist on disk");
+        assert!(session_delete(id.clone()).expect("delete"));
+        assert!(!path.exists(), "deleted doc must be gone from disk");
+        assert!(
+            session_list().iter().all(|e| e.id != id),
+            "re-list must miss the deleted id"
+        );
+        // Idempotent second delete: missing file is Ok(false), never error.
+        assert!(!session_delete(id.clone()).expect("re-delete"));
+        assert!(session_load(id).is_err(), "load after delete must fail");
+    }
+
+    #[test]
+    fn session_delete_rejects_bad_ids() {
+        for bad in ["", "../evil", "a/b", "a\\b", "..", "."] {
+            assert!(session_delete(bad.to_string()).is_err(), "id: {bad}");
+        }
+    }
+
+    #[test]
     fn settings_round_trip() {
         let settings = settings_get().expect("get");
         let json = serde_json::to_string(&settings).expect("serialize");
@@ -873,12 +941,13 @@ mod tests {
     #[test]
     fn report_export_writes_non_empty_tmp_files() {
         let doc = sample_doc();
-        for format in ["html", "json", "md"] {
+        for format in ["html", "json", "md", "patch", "csv"] {
             let out = unique_path(&format!("report-1d.{format}"));
             let written = report_export(
                 doc.clone(),
                 format.to_string(),
                 out.to_string_lossy().to_string(),
+                None,
             )
             .expect("export");
             let content = std::fs::read_to_string(&written).expect("read");
@@ -894,8 +963,28 @@ mod tests {
                 let parsed: SessionDocument = serde_json::from_str(&content).expect("parse");
                 assert_eq!(parsed.tabs.len(), 2);
             }
+            if format == "csv" {
+                assert!(content.starts_with("Title,Type,Left,Right\n"));
+            }
             let _ = std::fs::remove_file(&written);
         }
+    }
+
+    #[test]
+    fn report_export_accepts_custom_rendered_body() {
+        let doc = sample_doc();
+        let out = unique_path("report-custom.patch");
+        let patch = "--- a/left.txt\n+++ b/right.txt\n@@ -1,1 +1,1 @@\n-old\n+new\n".to_string();
+        let written = report_export(
+            doc,
+            "patch".to_string(),
+            out.to_string_lossy().to_string(),
+            Some(patch.clone()),
+        )
+        .expect("export custom patch");
+        let content = std::fs::read_to_string(&written).expect("read");
+        assert_eq!(content, patch);
+        let _ = std::fs::remove_file(&written);
     }
 
     #[test]
@@ -906,11 +995,17 @@ mod tests {
             doc.clone(),
             "pdf".to_string(),
             out.to_string_lossy().to_string(),
+            None,
         )
         .expect_err("unknown format must fail");
         assert!(err.contains("unknown report format"), "unexpected: {err}");
-        let err = report_export(doc, "html".to_string(), "/etc/wave1d-evil.html".to_string())
-            .expect_err("escaping tmp must fail");
+        let err = report_export(
+            doc,
+            "html".to_string(),
+            "/etc/wave1d-evil.html".to_string(),
+            None,
+        )
+        .expect_err("escaping tmp must fail");
         assert!(err.contains("temp directory"), "unexpected: {err}");
     }
 }

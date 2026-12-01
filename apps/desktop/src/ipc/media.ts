@@ -27,11 +27,11 @@ export interface ByteDiffSample {
   readonly right: number;
 }
 
-/** Rust mirror: `commands::media::PictureSummary` (bounded, no bitmaps). */
+/** Rust mirror: `commands::media::PictureSummary` (bounded, no raw bitmaps). */
 export interface PictureSummary {
   readonly receipt: string;
   readonly identical: boolean;
-  /** Sniffed container: `"png"` or `"unknown"`. */
+  /** Sniffed container: `"png"`, `"bmp"`, `"ppm"`, or `"unknown"`. */
   readonly format: string;
   readonly widthL: number;
   readonly heightL: number;
@@ -39,7 +39,7 @@ export interface PictureSummary {
   readonly heightR: number;
   readonly sizeL: number;
   readonly sizeR: number;
-  /** Fraction of equal bytes over the longer file, in `[0.0, 1.0]`. */
+  /** Similarity score in `[0.0, 1.0]` (pixel overlap when decoded, else byte similarity). */
   readonly score: number;
   readonly differingBytes: number;
   readonly totalBytes: number;
@@ -47,6 +47,16 @@ export interface PictureSummary {
   readonly samples: readonly ByteDiffSample[];
   /** True when differing positions exceeded the sample cap. */
   readonly truncated: boolean;
+  /** True when both sides decoded to real RGBA pixels via `autocompare_diff`. */
+  readonly pixelDecoded?: boolean;
+  /** Differing pixels over the overlap when pixel-decoded. */
+  readonly differingPixels?: number;
+  /** Total overlapping pixels compared when pixel-decoded. */
+  readonly totalPixels?: number;
+  /** Inclusive bounding box `[minX, minY, maxX, maxY]` of differing pixels. */
+  readonly bbox?: readonly [number, number, number, number];
+  /** Base64-encoded PNG difference heatmap (red diffs over dimmed grayscale). */
+  readonly heatmapPngBase64?: string;
 }
 
 /** Rust mirror: `commands::media::AudioDiffWindow`. */
@@ -55,6 +65,14 @@ export interface AudioDiffWindow {
   readonly window: number;
   /** Window start in seconds. */
   readonly atSeconds: number;
+}
+
+/** Rust mirror: `commands::media::AudioTagDiff`. */
+export interface AudioTagDiff {
+  readonly field: string;
+  readonly left: string | null;
+  readonly right: string | null;
+  readonly status: "same" | "different" | "leftOnly" | "rightOnly";
 }
 
 /** Rust mirror: `commands::media::AudioSummary` (bounded, no samples). */
@@ -79,14 +97,31 @@ export interface AudioSummary {
   readonly diffWindows: readonly AudioDiffWindow[];
   /** True when differing windows exceeded the sample cap. */
   readonly truncated: boolean;
+  /** Sniffed container label (`"WAV"`, `"MP3"`, etc.). */
+  readonly audioFormat?: string;
+  /** Decoded metadata tag differences (ID3/FLAC/MP4/AAC), when present. */
+  readonly tagDiffs?: readonly AudioTagDiff[];
 }
 
 /**
  * Compare two picture files; resolves a bounded summary (scalar metrics
  * plus downsampled diff stats, never full bitmaps).
+ *
+ * Wave-C2c: optional `tolerance` (per-byte threshold, `None`/omitted =
+ * exact byte equality) mirrors the Rust `picture_compare` param. The
+ * mock adapter ignores it (fixed fixture); the headless proof hook
+ * below records the last requested value.
  */
-export function pictureCompare(left: string, right: string): Promise<PictureSummary> {
-  return invoke<PictureSummary>("picture_compare", { left, right });
+export function pictureCompare(left: string, right: string, tolerance?: number): Promise<PictureSummary> {
+  if (typeof window !== "undefined") {
+    (window as unknown as Record<string, unknown>)["__PICTURE_TOLERANCE_LAST__"] =
+      typeof tolerance === "number" && Number.isFinite(tolerance) ? tolerance : null;
+  }
+  return invoke<PictureSummary>("picture_compare", {
+    left,
+    right,
+    tolerance: tolerance ?? null,
+  });
 }
 
 /**

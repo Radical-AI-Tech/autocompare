@@ -26,6 +26,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
@@ -34,8 +35,9 @@ use std::time::UNIX_EPOCH;
 
 use autocompare_compare::{
     FolderComparison, FolderEntry, FolderOptions, FolderStatus, NodeInfo,
-    compare_folders_cancellable,
+    compare_folders_cancellable, compare_vfs_folders_cancellable,
 };
+use autocompare_vfs::{LocalFs, SnapshotFs, TarGzFs, Vfs, ZipFs};
 use serde::{Deserialize, Serialize};
 
 /// Maximum entries returned by one [`folder_get_tree`] call. Bounds every
@@ -165,10 +167,22 @@ pub struct FolderCancelDto {
     pub cancelled: bool,
 }
 
+/// Receipt returned by [`folder_copy_entry`] and [`folder_delete_entry`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderActionReceipt {
+    pub session: String,
+    pub rel_path: String,
+    pub action: String,
+    pub bytes_affected: u64,
+}
+
 /// Cached full folder comparison. Lives in Rust memory only; the UI pages
 /// through it via [`folder_get_tree`].
 #[derive(Debug, Clone)]
 struct StoredFolder {
+    left_root: PathBuf,
+    right_root: PathBuf,
     comparison: FolderComparison,
 }
 
@@ -242,34 +256,75 @@ pub fn entry_matches(status: FolderStatusDto, filter: &str) -> Result<bool, Stri
 /// Compares two folder trees and caches the full result under a new
 /// snapshot id. Only the summary travels back over IPC.
 ///
+/// `masks` is an optional BC-Rules style file-mask list (semicolon
+/// separated, `*`/`?` wildcards, `-` prefix excludes) matched against
+/// file names and relative paths. `None` (or empty) disables mask
+/// filtering; masks apply at compare time, before any `filter` used
+/// by [`folder_get_tree`].
+///
+/// `contentCompare` / `content_compare` (either spelling wins) maps to
+/// engine [`FolderOptions::content_compare`]: byte-compare files whose
+/// sizes match (symlink-aware, never follows links). Omitted (or both
+/// `false`) keeps the legacy mtime/size fast path. `quickCompare` /
+/// `quick_compare` is the inverse alias (`true` = fast path); an
+/// explicit `contentCompare` wins over `quickCompare`.
+///
 /// The walk runs through [`compare_folders_cancellable`] against a flag
 /// registered up front, so a concurrent [`folder_cancel`] for the returned
 /// session id can interrupt it.
 #[tauri::command]
-pub fn folder_compare(left: String, right: String) -> Result<FolderCompareDto, String> {
+#[allow(non_snake_case)]
+pub fn folder_compare(
+    left: String,
+    right: String,
+    masks: Option<String>,
+    contentCompare: Option<bool>,
+    content_compare: Option<bool>,
+    quickCompare: Option<bool>,
+    quick_compare: Option<bool>,
+) -> Result<FolderCompareDto, String> {
     if left.is_empty() {
         return Err("left path must not be empty".to_string());
     }
     if right.is_empty() {
         return Err("right path must not be empty".to_string());
     }
+    // Empty/whitespace-only masks mean "no filtering", matching the
+    // engine's backward-compatible default.
+    let masks = masks.filter(|m| !m.trim().is_empty());
     let session = next_session_id();
     let cancel = Arc::new(AtomicBool::new(false));
     {
         let mut inflight = lock_inflight()?;
         inflight.insert(session.clone(), Arc::clone(&cancel));
     }
-    let outcome = compare_folders_cancellable(
-        std::path::Path::new(&left),
-        std::path::Path::new(&right),
-        &FolderOptions::default(),
-        &cancel,
-    );
+    let options = FolderOptions {
+        masks,
+        content_compare: contentCompare
+            .or(content_compare)
+            .or_else(|| quickCompare.or(quick_compare).map(|q| !q))
+            .unwrap_or(false),
+        ..FolderOptions::default()
+    };
+    let left_path = std::path::Path::new(&left);
+    let right_path = std::path::Path::new(&right);
+    let outcome = if is_virtual_archive_path(left_path) || is_virtual_archive_path(right_path) {
+        match (open_folder_vfs(left_path), open_folder_vfs(right_path)) {
+            (Ok(l_vfs), Ok(r_vfs)) => {
+                compare_vfs_folders_cancellable(&*l_vfs, &*r_vfs, &options, Some(&cancel))
+                    .map_err(|e| e.to_string())
+            }
+            (Err(e), _) | (_, Err(e)) => Err(e),
+        }
+    } else {
+        compare_folders_cancellable(left_path, right_path, &options, &cancel)
+            .map_err(|e| e.to_string())
+    };
     {
         let mut inflight = lock_inflight()?;
         inflight.remove(&session);
     }
-    let comparison = outcome.map_err(|e| e.to_string())?;
+    let comparison = outcome?;
     let dto = FolderCompareDto {
         session: session.clone(),
         left_root: left.clone(),
@@ -279,7 +334,14 @@ pub fn folder_compare(left: String, right: String) -> Result<FolderCompareDto, S
     };
     {
         let mut guard = lock_snapshots()?;
-        guard.insert(session, StoredFolder { comparison });
+        guard.insert(
+            session,
+            StoredFolder {
+                left_root: PathBuf::from(&left),
+                right_root: PathBuf::from(&right),
+                comparison,
+            },
+        );
     }
     Ok(dto)
 }
@@ -347,6 +409,147 @@ pub fn folder_cancel(session: String) -> Result<FolderCancelDto, String> {
         }
     }
     Ok(FolderCancelDto { session, cancelled })
+}
+
+/// Returns true when `path` is a supported archive or snapshot container
+/// (`.zip`, `.tar`, `.tar.gz`, `.tgz`, `.bcss`).
+fn is_virtual_archive_path(path: &Path) -> bool {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    lower.ends_with(".zip")
+        || lower.ends_with(".tar")
+        || lower.ends_with(".tar.gz")
+        || lower.ends_with(".tgz")
+        || lower.ends_with(".bcss")
+}
+
+/// Opens `path` as a read-only or local [`Vfs`] for archive/snapshot comparison.
+fn open_folder_vfs(path: &Path) -> Result<Box<dyn Vfs>, String> {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    if lower.ends_with(".zip") {
+        ZipFs::open_file(path)
+            .map(|fs| Box::new(fs) as Box<dyn Vfs>)
+            .map_err(|e| format!("opening zip {}: {e}", path.display()))
+    } else if lower.ends_with(".tar") || lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+        TarGzFs::open_file(path)
+            .map(|fs| Box::new(fs) as Box<dyn Vfs>)
+            .map_err(|e| format!("opening tar {}: {e}", path.display()))
+    } else if lower.ends_with(".bcss") {
+        SnapshotFs::open_file(path)
+            .map(|fs| Box::new(fs) as Box<dyn Vfs>)
+            .map_err(|e| format!("opening snapshot {}: {e}", path.display()))
+    } else {
+        LocalFs::new(path)
+            .map(|fs| Box::new(fs) as Box<dyn Vfs>)
+            .map_err(|e| format!("opening folder {}: {e}", path.display()))
+    }
+}
+
+/// Safely joins a relative path onto `root`, rejecting absolute paths or `..` traversal.
+fn resolve_inside_root(root: &Path, rel_path: &str) -> Result<PathBuf, String> {
+    let trimmed = rel_path.trim();
+    if trimmed.is_empty() {
+        return Err("relative path must not be empty".to_string());
+    }
+    let rel = Path::new(trimmed);
+    let mut out = root.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(part) => out.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("unsafe relative path rejected: {rel_path}"));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Copies a file or directory recursively without ever following symlinks.
+fn copy_recursive_no_symlinks(src: &Path, dst: &Path) -> Result<u64, String> {
+    let meta = std::fs::symlink_metadata(src)
+        .map_err(|e| format!("reading metadata for {} failed: {e}", src.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("refusing to follow symlink: {}", src.display()));
+    }
+    if meta.is_dir() {
+        std::fs::create_dir_all(dst)
+            .map_err(|e| format!("creating directory {} failed: {e}", dst.display()))?;
+        let mut total: u64 = 0;
+        let entries = std::fs::read_dir(src)
+            .map_err(|e| format!("reading directory {} failed: {e}", src.display()))?;
+        for item in entries {
+            let entry = item.map_err(|e| format!("reading dir entry failed: {e}"))?;
+            let child_src = entry.path();
+            let child_dst = dst.join(entry.file_name());
+            total = total.saturating_add(copy_recursive_no_symlinks(&child_src, &child_dst)?);
+        }
+        return Ok(total);
+    }
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("creating parent directory {} failed: {e}", parent.display()))?;
+    }
+    std::fs::copy(src, dst)
+        .map_err(|e| format!("copying {} to {} failed: {e}", src.display(), dst.display()))
+}
+
+/// Copies a single file or directory entry between left and right roots (`"leftToRight"` | `"rightToLeft"`).
+#[tauri::command]
+pub fn folder_copy_entry(
+    session: String,
+    rel_path: String,
+    dir: String,
+) -> Result<FolderActionReceipt, String> {
+    let cached = snapshot(&session)?;
+    let (src_root, dst_root) = match dir.as_str() {
+        "leftToRight" => (&cached.left_root, &cached.right_root),
+        "rightToLeft" => (&cached.right_root, &cached.left_root),
+        other => return Err(format!("invalid copy direction '{other}'")),
+    };
+    let src = resolve_inside_root(src_root, &rel_path)?;
+    let dst = resolve_inside_root(dst_root, &rel_path)?;
+    let bytes_affected = copy_recursive_no_symlinks(&src, &dst)?;
+    Ok(FolderActionReceipt {
+        session,
+        rel_path,
+        action: dir,
+        bytes_affected,
+    })
+}
+
+/// Deletes a single file or directory entry on `side` (`"left"` | `"right"`).
+#[tauri::command]
+pub fn folder_delete_entry(
+    session: String,
+    rel_path: String,
+    side: String,
+) -> Result<FolderActionReceipt, String> {
+    let cached = snapshot(&session)?;
+    let root = match side.as_str() {
+        "left" => &cached.left_root,
+        "right" => &cached.right_root,
+        other => return Err(format!("invalid folder side '{other}'")),
+    };
+    let target = resolve_inside_root(root, &rel_path)?;
+    let meta = std::fs::symlink_metadata(&target)
+        .map_err(|e| format!("reading metadata for {} failed: {e}", target.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("refusing to delete symlink: {}", target.display()));
+    }
+    let bytes_affected = meta.len();
+    if meta.is_dir() {
+        std::fs::remove_dir_all(&target)
+            .map_err(|e| format!("deleting directory {} failed: {e}", target.display()))?;
+    } else {
+        std::fs::remove_file(&target)
+            .map_err(|e| format!("deleting file {} failed: {e}", target.display()))?;
+    }
+    Ok(FolderActionReceipt {
+        session,
+        rel_path,
+        action: format!("delete:{side}"),
+        bytes_affected,
+    })
 }
 
 #[cfg(test)]
@@ -438,10 +641,55 @@ mod tests {
 
     #[test]
     fn error_paths_on_missing_dirs_and_sessions() {
-        assert!(folder_compare(String::new(), "/b".to_string()).is_err());
-        assert!(folder_compare("/a".to_string(), String::new()).is_err());
+        assert!(
+            folder_compare(
+                String::new(),
+                "/b".to_string(),
+                None,
+                None,
+                None,
+                None,
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            folder_compare(
+                "/a".to_string(),
+                String::new(),
+                None,
+                None,
+                None,
+                None,
+                None
+            )
+            .is_err()
+        );
         let missing = "/definitely/not/here-wave1a-left".to_string();
-        assert!(folder_compare(missing, "/definitely/not/here-wave1a-right".to_string()).is_err());
+        assert!(
+            folder_compare(
+                missing,
+                "/definitely/not/here-wave1a-right".to_string(),
+                None,
+                None,
+                None,
+                None,
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            folder_compare(
+                "/definitely/not/here-wave1a-left".to_string(),
+                "/definitely/not/here-wave1a-right".to_string(),
+                Some("*.ts".to_string()),
+                None,
+                None,
+                None,
+                None
+            )
+            .is_err()
+        );
         assert!(folder_get_tree("no-such-session".to_string(), 0, 10, "all".to_string()).is_err());
         assert!(
             folder_get_tree("no-such-session".to_string(), 0, 10, "bogus".to_string()).is_err()
@@ -452,5 +700,300 @@ mod tests {
     fn cancel_unknown_session_reports_false() {
         let receipt = folder_cancel("no-such-session-wave1a".to_string());
         assert_eq!(receipt.map(|r| r.cancelled), Ok(false));
+    }
+
+    fn mask_fixture_roots(tag: &str) -> (String, String, String) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let base = std::env::temp_dir().join(format!(
+            "autocompare-folder-masks-{}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed),
+            tag
+        ));
+        let left = base.join("left");
+        let right = base.join("right");
+        for name in ["a.ts", "b.js", "app.min.js"] {
+            for root in [&left, &right] {
+                std::fs::create_dir_all(root).unwrap_or(());
+                let path = root.join(name);
+                std::fs::write(&path, "shared\n").unwrap_or(());
+                // Pin both sides to the same mtime so verdicts are `Same`
+                // and the status-filter composition check is deterministic.
+                if let Ok(file) = std::fs::File::options().write(true).open(&path) {
+                    let stamp = std::time::UNIX_EPOCH
+                        .checked_add(std::time::Duration::from_secs(1_700_000_000))
+                        .unwrap_or(std::time::UNIX_EPOCH);
+                    let _ = file.set_times(std::fs::FileTimes::new().set_modified(stamp));
+                }
+            }
+        }
+        (
+            base.display().to_string(),
+            left.display().to_string(),
+            right.display().to_string(),
+        )
+    }
+
+    fn tree_paths(session: &str) -> Result<Vec<String>, String> {
+        let page = folder_get_tree(session.to_string(), 0, 500, "all".to_string())
+            .map_err(|e| format!("tree fetch must succeed for {session}: {e}"))?;
+        Ok(page.entries.iter().map(|e| e.rel_path.clone()).collect())
+    }
+
+    #[test]
+    fn masks_param_filters_before_status_filter() -> Result<(), String> {
+        // No masks: everything is listed (backward compatible).
+        let (base_none, left, right) = mask_fixture_roots("none");
+        let dto = folder_compare(left.clone(), right.clone(), None, None, None, None, None)
+            .map_err(|e| format!("compare without masks must succeed: {e}"))?;
+        assert_eq!(dto.total, 3);
+        assert_eq!(
+            tree_paths(&dto.session).map_err(|e| format!("tree fetch must succeed: {e}"))?,
+            vec!["a.ts", "app.min.js", "b.js"]
+        );
+        folder_cancel(dto.session).map_err(|e| format!("cancel must succeed: {e}"))?;
+        std::fs::remove_dir_all(&base_none).unwrap_or(());
+
+        // Include-only: only *.ts survives.
+        let (base_inc, left, right) = mask_fixture_roots("inc");
+        let dto = folder_compare(
+            left,
+            right,
+            Some("*.ts".to_string()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .map_err(|e| format!("compare with masks must succeed: {e}"))?;
+        assert_eq!(dto.total, 1);
+        assert_eq!(
+            tree_paths(&dto.session).map_err(|e| format!("tree fetch must succeed: {e}"))?,
+            vec!["a.ts"]
+        );
+        // Status filter composes on the masked snapshot.
+        let changed = folder_get_tree(dto.session.clone(), 0, 500, "changed".to_string())
+            .map_err(|e| format!("filtered fetch must succeed: {e}"))?;
+        assert!(changed.entries.is_empty());
+        folder_cancel(dto.session).map_err(|e| format!("cancel must succeed: {e}"))?;
+        std::fs::remove_dir_all(&base_inc).unwrap_or(());
+
+        // Exclude-only: the minified bundle is hidden.
+        let (base_exc, left, right) = mask_fixture_roots("exc");
+        let dto = folder_compare(
+            left,
+            right,
+            Some("-*.min.js".to_string()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .map_err(|e| format!("compare with masks must succeed: {e}"))?;
+        assert_eq!(dto.total, 2);
+        assert_eq!(
+            tree_paths(&dto.session).map_err(|e| format!("tree fetch must succeed: {e}"))?,
+            vec!["a.ts", "b.js"]
+        );
+        folder_cancel(dto.session).map_err(|e| format!("cancel must succeed: {e}"))?;
+        std::fs::remove_dir_all(&base_exc).unwrap_or(());
+
+        // Mixed: include *.js but still drop the minified bundle.
+        let (base_mix, left, right) = mask_fixture_roots("mix");
+        let dto = folder_compare(
+            left,
+            right,
+            Some("*.js;-*.min.js".to_string()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .map_err(|e| format!("compare with masks must succeed: {e}"))?;
+        assert_eq!(dto.total, 1);
+        assert_eq!(
+            tree_paths(&dto.session).map_err(|e| format!("tree fetch must succeed: {e}"))?,
+            vec!["b.js"]
+        );
+        folder_cancel(dto.session).map_err(|e| format!("cancel must succeed: {e}"))?;
+        std::fs::remove_dir_all(&base_mix).unwrap_or(());
+
+        // Empty masks string behaves like None.
+        let (base_empty, left, right) = mask_fixture_roots("empty");
+        let dto = folder_compare(left, right, Some("  ".to_string()), None, None, None, None)
+            .map_err(|e| format!("compare with empty masks must succeed: {e}"))?;
+        assert_eq!(dto.total, 3);
+        folder_cancel(dto.session).map_err(|e| format!("cancel must succeed: {e}"))?;
+        std::fs::remove_dir_all(&base_empty).unwrap_or(());
+        Ok(())
+    }
+
+    #[test]
+    fn content_compare_flag_byte_compares_same_size_files() -> Result<(), String> {
+        // Same size + same mtime + different bytes: fast path reports
+        // `Same`, content path reports `Different`.
+        let base = std::env::temp_dir().join(format!(
+            "autocompare-folder-content-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let left = base.join("left");
+        let right = base.join("right");
+        std::fs::create_dir_all(&left).unwrap_or(());
+        std::fs::create_dir_all(&right).unwrap_or(());
+        std::fs::write(left.join("same.bin"), b"aaaa").unwrap_or(());
+        std::fs::write(right.join("same.bin"), b"bbbb").unwrap_or(());
+        let stamp = std::time::UNIX_EPOCH
+            .checked_add(std::time::Duration::from_secs(1_700_000_000))
+            .unwrap_or(std::time::UNIX_EPOCH);
+        for root in [&left, &right] {
+            if let Ok(file) = std::fs::File::options()
+                .write(true)
+                .open(root.join("same.bin"))
+            {
+                let _ = file.set_times(std::fs::FileTimes::new().set_modified(stamp));
+            }
+        }
+        let l = left.display().to_string();
+        let r = right.display().to_string();
+        // Fast path (default): mtime equal => Same.
+        let dto = folder_compare(l.clone(), r.clone(), None, None, None, None, None)
+            .map_err(|e| format!("fast compare must succeed: {e}"))?;
+        assert_eq!(dto.total, 1);
+        let page = folder_get_tree(dto.session.clone(), 0, 500, "all".to_string())
+            .map_err(|e| format!("tree fetch must succeed: {e}"))?;
+        assert_eq!(page.entries.len(), 1);
+        let first = page
+            .entries
+            .first()
+            .ok_or_else(|| "empty page".to_string())?;
+        assert_eq!(first.status, FolderStatusDto::Same);
+        folder_cancel(dto.session).map_err(|e| format!("cancel must succeed: {e}"))?;
+        // Content path (camelCase spelling): bytes differ => Different.
+        let dto = folder_compare(l.clone(), r.clone(), None, Some(true), None, None, None)
+            .map_err(|e| format!("content compare must succeed: {e}"))?;
+        let page = folder_get_tree(dto.session.clone(), 0, 500, "all".to_string())
+            .map_err(|e| format!("tree fetch must succeed: {e}"))?;
+        assert_eq!(page.entries.len(), 1);
+        let first = page
+            .entries
+            .first()
+            .ok_or_else(|| "empty page".to_string())?;
+        assert_eq!(first.status, FolderStatusDto::Different);
+        folder_cancel(dto.session).map_err(|e| format!("cancel must succeed: {e}"))?;
+        // Quick alias (quick=true => fast path => Same again).
+        let dto = folder_compare(l, r, None, None, None, Some(true), None)
+            .map_err(|e| format!("quick compare must succeed: {e}"))?;
+        let page = folder_get_tree(dto.session.clone(), 0, 500, "all".to_string())
+            .map_err(|e| format!("tree fetch must succeed: {e}"))?;
+        assert_eq!(page.entries.len(), 1);
+        let first = page
+            .entries
+            .first()
+            .ok_or_else(|| "empty page".to_string())?;
+        assert_eq!(first.status, FolderStatusDto::Same);
+        folder_cancel(dto.session).map_err(|e| format!("cancel must succeed: {e}"))?;
+        std::fs::remove_dir_all(&base).unwrap_or(());
+        Ok(())
+    }
+
+    #[test]
+    fn copy_and_delete_entry_work_and_block_traversal() -> Result<(), String> {
+        let (base, left, right) = mask_fixture_roots("copy-del");
+        let extra = PathBuf::from(&left).join("only_left.txt");
+        let _ = std::fs::write(&extra, "hello world");
+        let dto = folder_compare(left.clone(), right.clone(), None, None, None, None, None)
+            .map_err(|e| format!("compare must succeed: {e}"))?;
+        assert!(
+            folder_copy_entry(
+                dto.session.clone(),
+                "../escape.txt".to_string(),
+                "leftToRight".to_string()
+            )
+            .is_err()
+        );
+        let copied = folder_copy_entry(
+            dto.session.clone(),
+            "only_left.txt".to_string(),
+            "leftToRight".to_string(),
+        );
+        assert!(copied.is_ok());
+        assert!(PathBuf::from(&right).join("only_left.txt").exists());
+        let deleted = folder_delete_entry(
+            dto.session.clone(),
+            "only_left.txt".to_string(),
+            "right".to_string(),
+        );
+        assert!(deleted.is_ok());
+        assert!(!PathBuf::from(&right).join("only_left.txt").exists());
+        let _ = folder_cancel(dto.session);
+        let _ = std::fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[test]
+    fn folder_compare_supports_zip_archives() -> Result<(), String> {
+        let (base, _left, right) = mask_fixture_roots("zip-vfs");
+        let _ = std::fs::write(
+            PathBuf::from(&right).join("only_in_right.txt"),
+            "new file\n",
+        );
+        let left_zip = PathBuf::from(&base).join("left.zip");
+        let right_zip = PathBuf::from(&base).join("right.zip");
+        let p_a =
+            autocompare_vfs::VfsPath::new("a.ts").map_err(|e| format!("valid vfs path: {e}"))?;
+        let p_only = autocompare_vfs::VfsPath::new("only_in_right.txt")
+            .map_err(|e| format!("valid vfs path: {e}"))?;
+        let z1 = autocompare_vfs::create_zip_archive(&[(&p_a, b"shared\n" as &[u8])])
+            .map_err(|e| format!("zip1: {e}"))?;
+        let z2 = autocompare_vfs::create_zip_archive(&[
+            (&p_a, b"shared\n" as &[u8]),
+            (&p_only, b"new file\n" as &[u8]),
+        ])
+        .map_err(|e| format!("zip2: {e}"))?;
+        std::fs::write(&left_zip, z1).map_err(|e| format!("write left zip: {e}"))?;
+        std::fs::write(&right_zip, z2).map_err(|e| format!("write right zip: {e}"))?;
+
+        // Zip-vs-Zip comparison
+        let dto = folder_compare(
+            left_zip.display().to_string(),
+            right_zip.display().to_string(),
+            None,
+            Some(true),
+            None,
+            None,
+            None,
+        )
+        .map_err(|e| format!("zip-vs-zip compare must succeed: {e}"))?;
+        assert_eq!(dto.total, 2);
+        let changed = folder_get_tree(dto.session.clone(), 0, 500, "rightOnly".to_string())
+            .map_err(|e| format!("tree fetch must succeed: {e}"))?;
+        assert!(
+            changed
+                .entries
+                .iter()
+                .any(|e| e.rel_path == "only_in_right.txt")
+        );
+        let _ = folder_cancel(dto.session);
+
+        // Zip-vs-LocalFolder comparison
+        let mixed = folder_compare(
+            left_zip.display().to_string(),
+            right,
+            None,
+            Some(true),
+            None,
+            None,
+            None,
+        )
+        .map_err(|e| format!("zip-vs-dir compare must succeed: {e}"))?;
+        assert!(mixed.total >= 2);
+        let _ = folder_cancel(mixed.session);
+        let _ = std::fs::remove_dir_all(&base);
+        Ok(())
     }
 }

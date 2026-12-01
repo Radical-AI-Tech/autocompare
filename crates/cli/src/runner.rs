@@ -37,6 +37,7 @@ pub fn run(cli: &Cli, color: bool, report: Option<&ReportSpec>) -> Result<Outcom
             let opts = autocompare_compare::TextOptions {
                 ignore_case: *ignore_case,
                 ignore_space_change: *ignore_space_change,
+                ..Default::default()
             };
             let cmp =
                 autocompare_compare::compare_text_files(Path::new(left), Path::new(right), &opts)?;
@@ -72,6 +73,7 @@ pub fn run(cli: &Cli, color: bool, report: Option<&ReportSpec>) -> Result<Outcom
                 case_insensitive: *ignore_case,
                 include: include.clone(),
                 exclude: exclude.clone(),
+                ..Default::default()
             };
             let cmp =
                 autocompare_compare::compare_folders(Path::new(left), Path::new(right), &opts)?;
@@ -333,6 +335,23 @@ pub fn run(cli: &Cli, color: bool, report: Option<&ReportSpec>) -> Result<Outcom
             save_tab(cli.save_session.as_deref(), "session", path, path, is_ro)?;
             Ok(outcome.to_mode(mode))
         }
+        Command::Web {
+            port,
+            dist,
+            no_open: _,
+        } => {
+            let cfg = autocompare_server::ServerConfig {
+                host: "127.0.0.1".to_string(),
+                port: *port,
+                dist_dir: dist.as_deref().map(PathBuf::from),
+                token: autocompare_server::generate_token(),
+            };
+            autocompare_server::serve_blocking(cfg).map_err(|source| CliError::Io {
+                path: format!("127.0.0.1:{port}"),
+                source,
+            })?;
+            Ok(Outcome::for_diff(false, mode))
+        }
     }
 }
 
@@ -442,6 +461,8 @@ mod tests {
             session: None,
             save_session: None,
             exit_code_mode: ExitCodeMode::Diff,
+            exit_code: false,
+            junit: None,
             bc_exit_code: false,
             report_title: None,
             solo: false,
