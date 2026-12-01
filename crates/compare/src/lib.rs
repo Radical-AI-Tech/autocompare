@@ -9,6 +9,7 @@
 mod binary;
 mod folder;
 mod folder_merge;
+pub mod format_converter;
 pub mod jobs;
 mod media;
 mod picture;
@@ -20,6 +21,10 @@ mod vfs_compare;
 pub use autocompare_diff::hex::HexAlignment;
 pub use folder::{FolderCompare, compare_folders_cancellable};
 pub use folder_merge::FolderMerge;
+pub use format_converter::{
+    FormatConvertError, FormatConverterRegistry, FormatRule, FormatTransform,
+    MAX_CONVERTER_OUTPUT_BYTES,
+};
 pub use jobs::{JobHandle, JobProgress, JobRunner};
 pub use media::{AudioTolerance, compare_audio_files_with_tolerance};
 pub use sync::{
@@ -75,13 +80,25 @@ impl std::error::Error for Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// Options that tune how text comparison decides equality.
-#[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TextOptions {
     /// Ignore differences in letter case.
     pub ignore_case: bool,
     /// Ignore whitespace differences inside lines: leading, trailing
     /// and repeated internal spaces or tabs.
     pub ignore_space_change: bool,
+    /// Treat unimportant/minor differences (comments, minor edits) as minor.
+    #[serde(default)]
+    pub minor_unimportant: bool,
+    /// Optional line indices to suppress / mark ignored (row flag, not deletion).
+    #[serde(default)]
+    pub suppressed_lines: Vec<u64>,
+    /// Optional encoding name (e.g. "utf-8", "windows-1252").
+    #[serde(default)]
+    pub encoding: Option<String>,
+    /// Optional line ending override (e.g. "crlf", "lf").
+    #[serde(default)]
+    pub eol: Option<String>,
 }
 
 /// Loads a text file for comparison: reads the bytes, decodes UTF-8
@@ -226,6 +243,15 @@ pub struct FolderOptions {
     pub include: Option<String>,
     /// Exclude names matching this simple glob ('*' and '?').
     pub exclude: Option<String>,
+    /// BC-Rules style file masks: a semicolon-separated list where each
+    /// item is a simple glob ('*' and '?') matched against the file name
+    /// and the '/'-separated relative path. Items prefixed with '-'
+    /// are excludes, the rest are includes: excludes win, and when any
+    /// include is present a file must match at least one. Directories
+    /// always pass so masked trees stay walkable. `None` (or an empty
+    /// string) disables mask filtering for backward compatibility.
+    #[serde(default)]
+    pub masks: Option<String>,
 }
 
 impl Default for FolderOptions {
@@ -236,6 +262,7 @@ impl Default for FolderOptions {
             case_insensitive: false,
             include: None,
             exclude: None,
+            masks: None,
         }
     }
 }

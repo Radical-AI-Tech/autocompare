@@ -13,8 +13,8 @@
 use std::path::{Path, PathBuf};
 
 use autocompare_compare::{
-    FolderOptions, FolderStatus, TableOptions, TextOptions, compare_folders,
-    compare_table_files, compare_text_files,
+    FolderOptions, FolderStatus, TableOptions, TextOptions, compare_folders, compare_table_files,
+    compare_text_files,
 };
 use autocompare_desktop_lib::commands::folder::{FolderEntryDto, FolderStatusDto, NodeInfoDto};
 use autocompare_desktop_lib::commands::text::build_rows;
@@ -41,7 +41,8 @@ fn write_file(path: &Path, content: &str) {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).unwrap_or_else(|e| fail(&format!("mkdir: {e}")));
     }
-    std::fs::write(path, content).unwrap_or_else(|e| fail(&format!("write {}: {e}", path.display())));
+    std::fs::write(path, content)
+        .unwrap_or_else(|e| fail(&format!("write {}: {e}", path.display())));
 }
 
 // ---- text: 640 left lines, right drops 4 (leftOnly run), inserts 4
@@ -89,7 +90,11 @@ fn dump_text(root: &Path) -> Vec<serde_json::Value> {
 
     let compared = compare_text_files(&lpath, &rpath, &TextOptions::default())
         .unwrap_or_else(|e| fail(&format!("text compare: {e}")));
-    let rows = build_rows(&compared.left_lines, &compared.right_lines, &compared.script);
+    let rows = build_rows(
+        &compared.left_lines,
+        &compared.right_lines,
+        &compared.script,
+    );
     if rows.len() < MIN_TEXT_ROWS {
         fail(&format!("text rows {} < {MIN_TEXT_ROWS}", rows.len()));
     }
@@ -100,11 +105,7 @@ fn dump_text(root: &Path) -> Vec<serde_json::Value> {
             fail(&format!("text rows miss kind {need}: {kinds:?}"));
         }
     }
-    eprintln!(
-        "dump_fixtures: text rows={} kinds={:?}",
-        rows.len(),
-        kinds
-    );
+    eprintln!("dump_fixtures: text rows={} kinds={:?}", rows.len(), kinds);
     rows.iter()
         .map(|r| serde_json::to_value(r).unwrap_or(serde_json::Value::Null))
         .collect()
@@ -117,7 +118,10 @@ fn dump_folder(root: &Path) -> Vec<serde_json::Value> {
     let rroot = root.join("folder_right");
     for d in 0..20 {
         for f in 0..27 {
-            let body = format!("content of d{d:02}/f{f:02} {}", "x".repeat(40 + ((d * 27 + f) % 90)));
+            let body = format!(
+                "content of d{d:02}/f{f:02} {}",
+                "x".repeat(40 + ((d * 27 + f) % 90))
+            );
             write_file(&lroot.join(format!("d{d:02}/f{f:02}.txt")), &body);
         }
     }
@@ -183,8 +187,7 @@ fn copy_dir(src: &Path, dst: &Path) {
                 stack.push(item);
             } else {
                 let rel = item.strip_prefix(src).unwrap_or(item.as_path());
-                std::fs::copy(&item, dst.join(rel))
-                    .unwrap_or_else(|e| fail(&format!("copy: {e}")));
+                std::fs::copy(&item, dst.join(rel)).unwrap_or_else(|e| fail(&format!("copy: {e}")));
             }
         }
     }
@@ -250,7 +253,10 @@ fn dump_table(root: &Path) -> serde_json::Value {
     let lpath = root.join("table_left.csv");
     let rpath = root.join("table_right.csv");
     write_file(&lpath, &(header.to_string() + "\n" + &left_rows.join("\n")));
-    write_file(&rpath, &(header.to_string() + "\n" + &right_rows.join("\n")));
+    write_file(
+        &rpath,
+        &(header.to_string() + "\n" + &right_rows.join("\n")),
+    );
 
     let compared = compare_table_files(&lpath, &rpath, &TableOptions::default())
         .unwrap_or_else(|e| fail(&format!("table compare: {e}")));

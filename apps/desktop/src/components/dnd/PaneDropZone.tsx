@@ -1,15 +1,19 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
+  coercePickedPath,
   dedupTauriDropPaths,
   extractDroppedPath,
   extractDroppedPaths,
   firstTauriDropPath,
   hasTauriDropBridge,
   hoveredPaneHalf,
+  isFolderViewActive,
   isTauriDropOnPathBar,
   markDropRecompare,
+  resolveStripSideFromRect,
   resolveTauriDropCssSide,
 } from "./dropPaths";
+import { pickOpenDialog } from "../session/useSession";
 
 /**
  * Wave-117: per-pane file-drop zone (Tauri BC parity, verify-first).
@@ -31,10 +35,15 @@ import {
  * the caller's className, and the affordance halves are
  * `pointer-events-none` absolute overlays (outline only, `outline` never
  * shifts layout). Halves carry `data-panedrop` so synthetic test drops on a
- * half resolve the side even with `clientX: 0`.
+ * half resolve the side even with `clientX: 0`; Wave-225 promotes them to
+ * named sections (`panedrop/section-left|right`, `data-overlay` so the
+ * shared `assertNoOverlap` helper skips them) for BC two-pane parity.
  */
 
 export type PaneSide = "left" | "right";
+
+/** Wave-159: honest busy note for drops attempted while comparing. */
+export const PANE_BUSY_NOTE = "busy — compare running, drop paused";
 
 export interface PaneDropZoneProps {
   /** Fired with the resolved side + path for every accepted drop. */
@@ -49,6 +58,10 @@ export interface PaneDropZoneProps {
   readonly enabled: boolean;
   readonly className?: string;
   readonly children: React.ReactNode;
+  /** Wave-159: busy guard during comparison run */
+  readonly isComparing?: boolean;
+  readonly comparing?: boolean;
+  readonly onBusyDrop?: () => void;
 }
 
 function resolveSide(target: EventTarget | null, clientX: number, root: HTMLElement): PaneSide {
@@ -58,24 +71,58 @@ function resolveSide(target: EventTarget | null, clientX: number, root: HTMLElem
       const side = sided.getAttribute("data-panedrop");
       if (side === "left" || side === "right") return side;
     }
+    const pane = target.closest("[data-pane]");
+    if (pane instanceof HTMLElement) {
+      const p = pane.getAttribute("data-pane");
+      if (p === "left" || p === "right") return p;
+    }
   }
-  if (clientX > 0) {
-    const rect = root.getBoundingClientRect();
-    return clientX >= rect.left + rect.width / 2 ? "right" : "left";
+  // Wave-G2: same bar-rect helper the PathBar strip uses (one midpoint
+  // rule, hovered-half fallback when the event carries no position) —
+  // synthetic clientX:0 drops fall back to the armed half, else left.
+  try {
+    return resolveStripSideFromRect(clientX, root.getBoundingClientRect(), hoveredPaneHalf() ?? "left");
+  } catch {
+    return hoveredPaneHalf() ?? "left";
   }
-  return "left";
 }
 
 const ACTIVE_OUTLINE = "2px dashed var(--ac-accent)";
 const ACTIVE_FILL = "rgba(59, 130, 246, 0.08)";
 
-export function PaneDropZone({ onDropPath, onDropPaths, enabled, className = "", children }: PaneDropZoneProps): React.JSX.Element {
+export function PaneDropZone({
+  onDropPath,
+  onDropPaths,
+  enabled,
+  className = "",
+  children,
+  isComparing,
+  comparing,
+  onBusyDrop,
+}: PaneDropZoneProps): React.JSX.Element {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const [hoverSide, setHoverSide] = useState<PaneSide | null>(null);
+
+  const isBusyNow = useCallback((): boolean => {
+    return Boolean(
+      isComparing ||
+        comparing ||
+        (typeof document !== "undefined" &&
+          document.querySelector(
+            '[data-comparing="true"], [aria-busy="true"], [data-testid="pathbar"][aria-busy="true"], [data-testid="toolbar/action-compare"][aria-busy="true"]',
+          )),
+    );
+  }, [isComparing, comparing]);
 
   const handleDragOver = useCallback(
     (e: React.DragEvent<HTMLDivElement>) => {
       if (!enabled) return;
+      if (isBusyNow()) {
+        e.preventDefault();
+        e.stopPropagation();
+        setHoverSide(null);
+        return;
+      }
       e.preventDefault();
       e.stopPropagation();
       try {
@@ -86,7 +133,7 @@ export function PaneDropZone({ onDropPath, onDropPaths, enabled, className = "",
       const root = rootRef.current;
       if (root) setHoverSide(resolveSide(e.target, e.clientX, root));
     },
-    [enabled],
+    [enabled, isBusyNow],
   );
 
   const handleDragLeave = useCallback((e: React.DragEvent<HTMLDivElement>) => {
@@ -97,6 +144,18 @@ export function PaneDropZone({ onDropPath, onDropPaths, enabled, className = "",
   const handleDrop = useCallback(
     (e: React.DragEvent<HTMLDivElement>) => {
       if (!enabled) return;
+      if (isBusyNow()) {
+        e.preventDefault();
+        e.stopPropagation();
+        setHoverSide(null);
+        onBusyDrop?.();
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(
+            new CustomEvent("autocompare:drop-busy", { detail: { note: PANE_BUSY_NOTE } }),
+          );
+        }
+        return;
+      }
       e.preventDefault();
       e.stopPropagation();
       const root = rootRef.current;
@@ -122,7 +181,46 @@ export function PaneDropZone({ onDropPath, onDropPaths, enabled, className = "",
       const path = extractDroppedPath(e.dataTransfer);
       if (path) onDropPath(side, path);
     },
-    [enabled, onDropPath, onDropPaths],
+    [enabled, isBusyNow, onBusyDrop, onDropPath, onDropPaths],
+  );
+
+  // Wave-173: click-to-browse per pane half (BC Browse parity). The
+  // picked path rides the SAME `onDropPath` as a drop (so single-side
+  // stages honestly + kind-switch apply, no new IPC). Buttons are
+  // `hidden` until root hover (zero chrome at rest, zero layout shift —
+  // absolute overlay, no stacked rows) and carry `data-panedrop` so a
+  // mid-hover drop landing on them still resolves the half. Mock without
+  // a stub parks them unrendered (no native dialog, FolderView twin).
+  const canBrowse =
+    typeof window !== "undefined" &&
+    (typeof (window as unknown as Record<string, unknown>).__MOCK_DIALOG_OPEN__ === "function" ||
+      (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ !== undefined);
+
+  const handleBrowseSide = useCallback(
+    (side: PaneSide): void => {
+      if (!enabled) return;
+      if (isBusyNow()) {
+        onBusyDrop?.();
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(
+            new CustomEvent("autocompare:drop-busy", { detail: { note: PANE_BUSY_NOTE } }),
+          );
+        }
+        return;
+      }
+      void (async () => {
+        const picked = await pickOpenDialog({
+          directory: isFolderViewActive(),
+          multiple: false,
+          title: `Select ${side} path`,
+        });
+        const path = coercePickedPath(picked as string | readonly string[] | null);
+        if (!path) return;
+        markDropRecompare();
+        onDropPath(side, path);
+      })();
+    },
+    [enabled, isBusyNow, onBusyDrop, onDropPath],
   );
 
   return (
@@ -132,14 +230,61 @@ export function PaneDropZone({ onDropPath, onDropPaths, enabled, className = "",
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
-      className={className}
+      className={`${className} group/panedrop`}
       style={{ position: "relative" }}
     >
       {children}
-      {/* Affordance halves intentionally carry NO data-testid: the shared
-          `assertNoOverlap` helper selects every `[data-testid]` box, and
-          these pointer-events-none overlays legitimately cover the panes
-          they highlight. Specs reach them via `[data-panedrop]` instead. */}
+      {/* Wave-225: sections ARE testid-addressable (`panedrop/section-*`
+          below); `data-overlay` keeps the shared `assertNoOverlap`
+          helper honest for these pane-covering overlays. `[data-panedrop]`
+          selectors keep working exactly as before. */}
+      {enabled && canBrowse && (
+        <>
+          {(["left", "right"] as const).map((side) => (
+            <button
+              key={`browse-${side}`}
+              type="button"
+              data-testid={`panedrop/browse-${side}`}
+              data-panedrop={side}
+              aria-label={`Browse for ${side} path`}
+              title={`Browse for ${side} path`}
+              onClick={(e) => {
+                e.stopPropagation();
+                handleBrowseSide(side);
+              }}
+              className="hidden group-hover/panedrop:block"
+              style={{
+                position: "absolute",
+                top: "3.25rem",
+                left: side === "left" ? "25%" : "75%",
+                transform: "translateX(-50%)",
+                zIndex: 5,
+                fontSize: "11px",
+                fontWeight: 600,
+                padding: "2px 10px",
+                borderRadius: "9999px",
+                border: "1px solid var(--ac-border)",
+                backgroundColor: "var(--ac-bg-raised)",
+                color: "var(--ac-fg)",
+                whiteSpace: "nowrap",
+                cursor: "pointer",
+              }}
+            >
+              {`Browse ${side}`}
+            </button>
+          ))}
+        </>
+      )}
+      {/* Wave-225: the halves ARE the two per-side drop sections
+          (BC two-pane parity) — `panedrop/section-left|right` with the
+          same `data-panedrop` side identity, so a drop dispatched on a
+          section resolves via `closest` even with `clientX: 0`, while a
+          real positioned drop resolves by half exactly as before.
+          `data-overlay` keeps the shared `assertNoOverlap` helper
+          honest (overlays cover panes by design); `pointer-events`
+          stays none so clicks/drags pass through to the panes and the
+          root keeps owning every drop/dragover (busy/bubble intact).
+          `panedrop/root` stays as the compat wrapper. */}
       {enabled && (
         <>
           {(["left", "right"] as const).map((side) => {
@@ -147,8 +292,10 @@ export function PaneDropZone({ onDropPath, onDropPaths, enabled, className = "",
             return (
               <div
                 key={side}
+                data-testid={`panedrop/section-${side}`}
                 data-panedrop={side}
                 data-active={active ? "true" : "false"}
+                data-overlay="true"
                 aria-hidden="true"
                 style={{
                   position: "absolute",
@@ -249,10 +396,25 @@ export function useTauriPaneDrop(
             // Wave-140: y-gated strip (input+gap+label) owns its band;
             // unknown position stays pane-owned — single compare guaranteed.
             if (isTauriDropOnPathBar(payload.position)) return;
+            // Wave-159: reject drops attempted while comparing
+            if (
+              typeof document !== "undefined" &&
+              document.querySelector(
+                '[data-comparing="true"], [data-testid="pathbar"][aria-busy="true"], [data-testid="toolbar/action-compare"][aria-busy="true"]',
+              )
+            ) {
+              window.dispatchEvent(
+                new CustomEvent("autocompare:drop-busy", { detail: { note: PANE_BUSY_NOTE } }),
+              );
+              return;
+            }
             markDropRecompare();
             // Wave-132: x vs half-width, hovered-half fallback when the
             // shell gives no position. Wave-143: physical-px -> CSS-px
-            // first (Retina DPR 2 drops misrouted before this).
+            // first (Retina DPR 2 drops misrouted before this). Wave-G2:
+            // unknown position stays pane-owned by design (single owner:
+            // `isTauriDropOnPathBar` is false without y, so the PathBar
+            // hook skips and exactly one hook compares).
             const side: PaneSide = resolveTauriDropCssSide(
               payload.position,
               window.innerWidth,
@@ -297,6 +459,9 @@ export function useTauriPaneDrop(
  * Position maps to the field side (x vs half-width, hovered-half
  * fallback): single-file stages that side via `onDropPath`, 2-file
  * dual stages Item0 -> left, Item1 -> right via `onDropPaths`.
+ * Wave-G2: single-owner rule — unknown position is pane-owned
+ * (`isTauriDropOnPathBar` false without y), so this hook skips it and
+ * exactly one hook compares.
  */
 export function useTauriPathBarDrop(
   enabled: boolean,
@@ -335,6 +500,18 @@ export function useTauriPathBarDrop(
             if (!isTauriDropOnPathBar(payload.position)) return;
             const paths = dedupTauriDropPaths(payload.paths);
             if (paths.length === 0) return;
+            // Wave-159: reject drops attempted while comparing
+            if (
+              typeof document !== "undefined" &&
+              document.querySelector(
+                '[data-comparing="true"], [data-testid="pathbar"][aria-busy="true"], [data-testid="toolbar/action-compare"][aria-busy="true"]',
+              )
+            ) {
+              window.dispatchEvent(
+                new CustomEvent("autocompare:drop-busy", { detail: { note: PANE_BUSY_NOTE } }),
+              );
+              return;
+            }
             markDropRecompare();
             // Wave-143: DPR-aware side (physical -> CSS, Retina-safe).
             const side: PaneSide = resolveTauriDropCssSide(

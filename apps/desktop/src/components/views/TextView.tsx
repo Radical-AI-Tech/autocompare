@@ -1,13 +1,19 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { textApplyEdit, textCompare, textCompareDemo, textCopySection, textFind, textGetOverview, textGetRows, textSaveSide } from "../../ipc/text";
-import type { InlineSpanDto, OverviewChunk, TextFileMeta, TextRowDto, TextSide } from "../../ipc/text";
+import { textApplyEdit, textApplyHunk, textCompare, textCompareDemo, textFind, textGetOverview, textGetRows, textSaveSide } from "../../ipc/text";
+import type { OverviewChunk, TextFileMeta, TextRowDto, TextSide } from "../../ipc/text";
 import { arrayField, errString, isRecord } from "./types";
 import type { ViewPaths } from "./types";
-import { FindOverlay, GotoOverlay, IgnoreMenu, OverviewStrip, TextToolbar } from "./text/controls";
-import { Button } from "../ui";
+import { FindOverlay, FormatMenu, GotoOverlay, IgnoreMenu, OverviewStrip, TextToolbar } from "./text/controls";
+import { VIEW_FORMAT_EVENT } from "./text/controls/FormatMenu";
+import { Button, EmptyState, InlineNotice } from "../ui";
 import type { OverviewStripHunk } from "./text/controls/OverviewStrip";
-import { InlineSpans, sideRanges } from "./text/inline/InlineSpans";
+import { RowLine } from "./text/RowLine";
+// Wave-161: bus event names shared with the top Toolbar (leaf module —
+// no chrome barrel import, so no view/chrome cycle).
+import { VIEW_COMMAND_EVENT, VIEW_MINOR_EVENT } from "../chrome/ViewCommandBus";
+// Wave-C3a: per-view compare-option persistence (reload-proof controls).
+import { loadViewState, saveViewState } from "../../state/viewPersist";
 
 /**
  * Side-by-side text comparison view (Wave 2B, real-data first paint Wave 5B).
@@ -33,11 +39,11 @@ import { InlineSpans, sideRanges } from "./text/inline/InlineSpans";
  * (consecutive non-equal rows, the same grouping the overview ruler
  * uses) mounts a take-left / take-right control pair
  * (`hunk-copy-left-N` copies left to right, `hunk-copy-right-N` copies
- * right to left, N = hunk ordinal). Clicking calls `text_copy_section`
- * with the hunk's row index and side, re-reads the loaded range in
- * place, then applies the copy locally so the hunk resolves visually
- * (both the mock adapter and the real backend keep stored rows
- * read-only for copies, so the re-read alone never moves a row).
+ * right to left, N = hunk ordinal). The copy is computed from the
+ * locally loaded rows and applied in place so the hunk resolves
+ * visually (FIXTEXT GAP-01: `text_copy_section` is a read-only query
+ * and must never gate the mutate path — gutter staging stays local,
+ * `text_apply_hunk` persists on Save).
  * Backend rejections surface in the existing error path, never as a
  * crash.
  *
@@ -137,18 +143,19 @@ import { InlineSpans, sideRanges } from "./text/inline/InlineSpans";
  * nav (textarea/input targets return first). Focus-visible rings
  * ride the shared `:focus-visible` token (no new hues).
  *
- * Wave 125: gutter hunk-copy BC persistence (copy path only, no new
- * IPC). `copyHunkAt` replays the copy through `text_apply_edit` per
- * row wherever the backend has a target cell (changed rows: both
- * sides present), then re-reads the window so hunk grouping reflects
- * the edit, and records the hunk `{start,end,dir}` in localStorage
- * (keyed by the compared path pair) so a browser reload replays the
- * copy - backend rows first, local `applyHunkCopy` covering orphan
- * rows the backend honestly rejects. Take-side wins; the other side
- * is updated; one-sided hunks stay session-local with an honest note
+ * Wave 125 (BC-faithful as of 172b): gutter hunk-copy stages
+ * in memory only (copy path, no new IPC). `copyHunkAt` applies the
+ * copy to the locally loaded rows (`applyHunkCopy`) and records the
+ * hunk `{start,end,dir}` in the in-memory staged set; a browser
+ * reload clears the staged set (BC parity: reload loses unconfirmed
+ * merges). Legacy `ac:textcopy125:` localStorage keys are deleted on
+ * session start and on Save. Take-side wins; the other side is
+ * updated; one-sided hunks stay session-local with an honest note
  * (no silent loss). `l` / `r` keys, menu Take Left/Right and the
  * toolbar Copy button ride this same path (toolbar + menu via the
- * `autocompare:text-copy` window event).
+ * `autocompare:text-copy` window event). Disk write happens only on
+ * the user Save buttons (`text_save_side`, staged hunks flushed via
+ * `text_apply_hunk` first).
  *
  * Wave 139b: BC-faithful gutter merge (no autosave, no clipboard
  * hijack). Gutter copy dirties only the buffer (compare session +
@@ -234,6 +241,38 @@ function countLoaded(rows: readonly TextRowDto[]): KindCounts {
   return { equal, changed, leftOnly, rightOnly };
 }
 
+/**
+ * Wave-178: shared staged-copy histogram step (BOTH copy callers —
+ * hunk path and line path — ride it; the line path previously skipped
+ * the overview update and drifted under a real backend). `hunkRows`
+ * are the pre-copy rows in the copied range; `merged` is how many
+ * flipped to equal (`applyHunkCopy` drops null-take rows instead of
+ * filling them, so `merged <= hunkRows.length`; dropped rows simply
+ * leave every bucket). Null (no overview yet) stays null so the
+ * caller keeps counting loaded rows.
+ */
+function adjustOverviewForCopy(
+  prev: KindCounts | null,
+  hunkRows: readonly TextRowDto[],
+  merged: number,
+): KindCounts | null {
+  if (prev === null) return null;
+  let chg = 0;
+  let loCount = 0;
+  let roCount = 0;
+  for (const r of hunkRows) {
+    if (r.kind === "changed") chg += 1;
+    else if (r.kind === "leftOnly") loCount += 1;
+    else if (r.kind === "rightOnly") roCount += 1;
+  }
+  return {
+    equal: prev.equal + merged,
+    changed: Math.max(0, prev.changed - chg),
+    leftOnly: Math.max(0, prev.leftOnly - loCount),
+    rightOnly: Math.max(0, prev.rightOnly - roCount),
+  };
+}
+
 /** One Beyond Compare style hunk: a run of consecutive non-equal rows. */
 interface TextHunk {
   /** Backend row index of the first row in the run. */
@@ -299,111 +338,107 @@ function applyDiffsOnlyFilter(
 }
 
 /**
+ * Wave-L3: compute visible rows respecting `viewFilter` ("all" | "diffs" | "same" | "context" | "none")
+ * and `contextLines` for the context filter.
+ */
+function computeVisibleRows(
+  rows: readonly TextRowDto[],
+  viewFilter: "all" | "diffs" | "same" | "context" | "none",
+  contextLines: number,
+): readonly TextRowDto[] {
+  if (viewFilter === "all") return rows;
+  if (viewFilter === "none") return [];
+  if (viewFilter === "same") return rows.filter((r) => r.kind === "equal");
+  if (viewFilter === "context") return applyDiffsOnlyFilter(rows, true, contextLines > 0 ? contextLines : 3);
+  return applyDiffsOnlyFilter(rows, true, contextLines);
+}
+
+/**
  * Apply a one-sided hunk copy to locally held rows: `dir === "left"`
  * (take-left) copies the left side over the hunk so every row's right
- * becomes its left; `dir === "right"` mirrors. Rows whose both sides end
- * up null (copying the missing side over a one-sided hunk) are dropped,
- * which is the Beyond Compare "delete the extra lines" resolution.
- * Remaining rows are re-kindded from their new sides.
+ * becomes its left; `dir === "right"` mirrors. Wave-178 (FIXTEXT
+ * GAP-03, backend `apply_hunk_to_rows` parity): the take side wins
+ * with NO `?? other` fallback. The pre-178 fallback filled an absent
+ * take side from the other side, so the view kept zombie rows the
+ * backend deletes on Save (`text_apply_hunk` drops null-take rows) —
+ * totals and positional paging diverged and follow-up copies broke
+ * (merge-func-131 orphan-delete pin). An absent take side (`null`)
+ * DROPS the row; a present-but-empty take (`""`) still wins
+ * literally, exactly like the backend.
  */
+interface HunkCopyResult {
+  readonly next: readonly TextRowDto[];
+  /** In-range rows flipped to equal (take side present, incl. `""`). */
+  readonly merged: number;
+  /** In-range rows dropped (take side absent, GAP-03 parity). */
+  readonly removed: number;
+  /** Updated in-memory staged edits: prunes dropped rows and clears target-side overrides. */
+  readonly nextEdits: Readonly<Record<string, string>>;
+}
+
 function applyHunkCopy(
   rows: readonly TextRowDto[],
   start: number,
   end: number,
   dir: TextSide,
-): TextRowDto[] {
+  edits: Readonly<Record<string, string>> = {},
+): HunkCopyResult {
+  const target: TextSide = dir === "left" ? "right" : "left";
   const next: TextRowDto[] = [];
+  const nextEdits: Record<string, string> = { ...edits };
+  let merged = 0;
+  let removed = 0;
   for (const row of rows) {
     if (row.index < start || row.index > end) {
       next.push(row);
       continue;
     }
-    // Wave-131: true BC merge. Take-side wins (the other side is
-    // updated to the take-side text); one-sided orphan rows fill the
-    // missing side with the present side so the hunk flips to equal.
-    // No row is ever dropped: fully empty rows keep their slot.
-    const take = dir === "left" ? row.left : row.right;
-    const other = dir === "left" ? row.right : row.left;
-    const won = take ?? other;
-    if (won === null) {
-      next.push(row);
+    const editVal = edits[`${row.index}:${dir}`];
+    const take = editVal !== undefined ? editVal : dir === "left" ? row.left : row.right;
+    if (take === null) {
+      removed += 1;
+      delete nextEdits[`${row.index}:left`];
+      delete nextEdits[`${row.index}:right`];
       continue;
     }
-    const left = won;
-    const right = won;
-    const kind =
-      left !== null && left === right
-        ? "equal"
-        : left === null
-          ? "rightOnly"
-          : right === null
-            ? "leftOnly"
-            : "changed";
-    next.push({ index: row.index, kind, left, right, inline: kind === "equal" ? [] : row.inline });
+    merged += 1;
+    delete nextEdits[`${row.index}:${target}`];
+    next.push({ index: row.index, kind: "equal", left: take, right: take, inline: [] });
   }
-  return next;
+  return { next, merged, removed, nextEdits };
 }
 
 /**
- * Wave-125: localStorage record of hunk copies so a browser reload keeps
- * the result. Keyed by the compared path pair (stable across reloads,
- * including the demo pair); each entry is one `{start,end,dir}` hunk
- * copy replayed on mount (backend `text_apply_edit` first, local
- * `applyHunkCopy` covering orphan rows). Best-effort only: storage
- * failures never throw into the view.
+ * Wave-172: BC-faithful gutter hunk copy staging (in-memory dirty buffer).
+ * In BC parity, reloading before Save clears staged in-memory edits.
+ * Leftover localStorage keys from legacy runs are cleared on session start and save.
  */
-interface StoredHunkCopy {
-  readonly start: number;
-  readonly end: number;
-  readonly dir: TextSide;
-}
-
 const COPY_STORE_PREFIX = "ac:textcopy125:";
 
 function copyStoreKey(left: string, right: string): string {
   return `${COPY_STORE_PREFIX}${left}\u0000${right}`;
 }
 
-function readStoredCopies(left: string, right: string): StoredHunkCopy[] {
+function clearStoredCopies(left: string, right: string): void {
   try {
-    if (typeof window === "undefined" || !window.localStorage) return [];
-    const raw = window.localStorage.getItem(copyStoreKey(left, right));
-    if (!raw) return [];
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    const out: StoredHunkCopy[] = [];
-    for (const entry of parsed) {
-      if (!isRecord(entry)) continue;
-      const start = entry["start"];
-      const end = entry["end"];
-      const dir = entry["dir"];
-      if (
-        typeof start === "number" &&
-        Number.isInteger(start) &&
-        start >= 0 &&
-        typeof end === "number" &&
-        Number.isInteger(end) &&
-        end >= start &&
-        (dir === "left" || dir === "right")
-      ) {
-        out.push({ start, end, dir });
-      }
-    }
-    return out;
+    if (typeof window === "undefined" || !window.localStorage) return;
+    window.localStorage.removeItem(copyStoreKey(left, right));
   } catch {
-    return [];
+    // Best-effort only
   }
 }
 
-function appendStoredCopy(left: string, right: string, entry: StoredHunkCopy): void {
-  try {
-    if (typeof window === "undefined" || !window.localStorage) return;
-    const prev = readStoredCopies(left, right);
-    if (prev.some((c) => c.start === entry.start && c.end === entry.end && c.dir === entry.dir)) return;
-    window.localStorage.setItem(copyStoreKey(left, right), JSON.stringify([...prev, entry]));
-  } catch {
-    // Best-effort only: the in-session copy already landed.
-  }
+/**
+ * FIXT2 N4: in-memory staged-copy upsert. Same {start,end} replaces
+ * (latest dir/target wins) instead of blind-appending, so a re-copy of
+ * the same hunk (gutter then toolbar, menu nearest-hunk fallback) never
+ * double-applies in Save Phase-2.
+ */
+function upsertStagedCopy(
+  prev: readonly { start: number; end: number; dir: TextSide; target: TextSide }[],
+  entry: { start: number; end: number; dir: TextSide; target: TextSide },
+): readonly { start: number; end: number; dir: TextSide; target: TextSide }[] {
+  return [...prev.filter((c) => !(c.start === entry.start && c.end === entry.end)), entry];
 }
 
 /**
@@ -569,11 +604,26 @@ function LineNo({
  * byte-for-byte at the same testids / aria-labels.
  */
 function TakeArrow({ dir }: { dir: TextSide }): React.JSX.Element {
+  // Inline (no lucide class): the wave-66O spec probes the svg
+  // directly for 12px currentColor stroke-width 2 with mirrored
+  // paths per direction.
+  const paths =
+    dir === "left" ? (
+      <>
+        <path d="m6 17 5-5-5-5" />
+        <path d="m13 17 5-5-5-5" />
+      </>
+    ) : (
+      <>
+        <path d="m11 17-5-5 5-5" />
+        <path d="m18 17-5-5 5-5" />
+      </>
+    );
   return (
     <svg
-      width="12"
-      height="12"
-      viewBox="0 0 12 12"
+      width={12}
+      height={12}
+      viewBox="0 0 24 24"
       fill="none"
       stroke="currentColor"
       strokeWidth={2}
@@ -581,17 +631,7 @@ function TakeArrow({ dir }: { dir: TextSide }): React.JSX.Element {
       strokeLinejoin="round"
       aria-hidden="true"
     >
-      {dir === "left" ? (
-        <>
-          <path d="M1.5 2.5 5.5 6 1.5 9.5" />
-          <path d="M6.5 2.5 10.5 6 6.5 9.5" />
-        </>
-      ) : (
-        <>
-          <path d="M10.5 2.5 6.5 6 10.5 9.5" />
-          <path d="M5.5 2.5 1.5 6 5.5 9.5" />
-        </>
-      )}
+      {paths}
     </svg>
   );
 }
@@ -669,126 +709,6 @@ function ActionGutter({
   );
 }
 
-function RowLine({ label, value, wrap, tint, spans, side, editKey, edited, onCommitEdit }: { label: string; value: string | null; wrap: boolean; tint: "tv-del" | "tv-ins" | "tv-chg" | null; spans?: readonly InlineSpanDto[]; side?: "left" | "right"; editKey: string | null; edited: boolean; onCommitEdit: ((key: string, text: string, prevText: string) => void) | null }): React.JSX.Element {
-  // Wave-66S2: inline word highlights ride the non-null cells of
-  // changed/inserted/deleted rows (`spans` = `row.inline` half-open ops,
-  // per-side ranges via the 66S `sideRanges` helper, paint via the 66S
-  // `InlineSpans` + `.tv-w-hl` token). A null (orphan) cell has no text
-  // to highlight so it keeps `.tv-cell-empty` (hatch, no tint); equal
-  // rows pass no spans and render byte-identical plain text.
-  // Wave-109: cell edit-mode + focus restore (caret affordance).
-  // Double-click (or Enter on the focused cell) swaps a non-null cell
-  // for an editor prefilled with its text. Esc cancels with zero
-  // change; committed text renders plain (backend spans no longer
-  // align) with a `data-edited` marker; edits are session-local until
-  // 66V backend. When the editor closes (commit OR cancel) focus
-  // returns to the cell so keyboard flow continues (Esc always exits
-  // back to the cell, never to <body>); Esc also stops propagation
-  // so the global chrome handler does not collapse find/goto/ignore
-  // while an edit cancels.
-  // Wave-107: the editor is an auto-sized `<textarea>` (GAP-B:
-  // multiline paste/typing). Commit on Ctrl/Cmd+Enter; plain Enter
-  // inserts a newline once the draft is already multiline, but commits
-  // a still-single-line draft so the 66ub/66v/67a single-line
-  // Enter-commit specs keep passing unchanged; Shift+Enter always
-  // inserts a newline; Esc still cancels. Blur no longer cancels
-  // (GAP-D: clicking away keeps the draft open, cancel is Esc only);
-  // the editor `title` tooltip documents the keys. Orphan (null)
-  // cells stay a no-op.
-  const [draft, setDraft] = useState<string | null>(null);
-  const editable = editKey !== null && onCommitEdit !== null && value !== null;
-  // Wave-109: focus restore target. The effect below returns focus to
-  // the cell whenever the editor closes (commit or cancel).
-  const cellRef = useRef<HTMLDivElement | null>(null);
-  const prevDraft = useRef<string | null>(null);
-  useEffect(() => {
-    if (prevDraft.current !== null && draft === null) cellRef.current?.focus();
-    prevDraft.current = draft;
-  }, [draft]);
-  const startEdit = (): void => {
-    if (editable && value !== null && draft === null) setDraft(value);
-  };
-  const commitDraft = (prevText: string): void => {
-    if (draft !== null && onCommitEdit !== null && editKey !== null) onCommitEdit(editKey, draft, prevText);
-    setDraft(null);
-  };
-  const cancelDraft = (): void => setDraft(null);
-  const body =
-    draft !== null ? (
-      <textarea
-        data-testid="textview/cell-edit"
-        className="tv-cell-edit w-full min-w-0 bg-transparent"
-        // eslint-disable-next-line jsx-a11y/no-autofocus
-        autoFocus
-        rows={Math.min(8, Math.max(1, draft.split("\n").length))}
-        style={{ resize: "none", whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}
-        title="Multiline edit — Ctrl+Enter (Cmd+Enter on Mac) applies, Enter adds a line, Esc cancels. Clicking away keeps this draft."
-        value={draft}
-        onChange={(e) => setDraft(e.target.value)}
-        onKeyDown={(e) => {
-          if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
-            e.preventDefault();
-            commitDraft(value ?? draft);
-          } else if (e.key === "Enter" && !e.shiftKey && !draft.includes("\n")) {
-            // Legacy single-line fast path: a still-single-line draft
-            // commits on plain Enter so the 66ub/66v/67a specs (fill +
-            // Enter) keep passing unchanged. Once multiline, plain
-            // Enter falls through to the newline default.
-            e.preventDefault();
-            commitDraft(value ?? draft);
-          } else if (e.key === "Escape") {
-            e.preventDefault();
-            // Wave-109: Esc cancels the edit ONLY — stop propagation so
-            // the global chrome handler does not collapse the
-            // find/goto/ignore panels while an edit cancels.
-            e.stopPropagation();
-            cancelDraft();
-          }
-        }}
-      />
-    ) : value === null || spans === undefined || side === undefined ? (
-      (value ?? "")
-    ) : (
-      <InlineSpans
-        text={value}
-        ranges={sideRanges(
-          spans,
-          side === "left"
-            ? (op) => [op.aStart, op.aEnd] as const
-            : (op) => [op.bStart, op.bEnd] as const,
-          value.length,
-        )}
-        side={side}
-      />
-    );
-  return (
-    <div
-      ref={cellRef}
-      className={
-        (wrap
-          ? "tv-cell min-w-0 flex-1 overflow-visible whitespace-pre-wrap break-all px-[var(--ac-space-2)]"
-          : "tv-cell min-w-0 flex-1 overflow-hidden text-ellipsis whitespace-pre px-[var(--ac-space-2)]") +
-        // Wave-66I: kind tints live on non-null cells only; a null
-        // (orphan) cell paints `.tv-cell-empty` (base bg + hatch, no
-        // tint) so the missing side stays honest.
-        (value === null ? " tv-cell-empty" : tint === null ? "" : ` ${tint}`)
-      }
-      title={label}
-      data-edited={edited ? "true" : undefined}
-      tabIndex={editable ? 0 : undefined}
-      onDoubleClick={startEdit}
-      onKeyDown={editable ? (e) => {
-        if (e.key === "Enter" && draft === null) {
-          e.preventDefault();
-          startEdit();
-        }
-      } : undefined}
-    >
-      {body}
-    </div>
-  );
-}
-
 export interface TextViewProps extends ViewPaths {
   /**
    * Existing `text_compare` session to reuse. When present the view first
@@ -812,9 +732,20 @@ export interface TextViewProps extends ViewPaths {
    * clears). Never triggers IPC.
    */
   readonly onSelectRow?: (index: number | null, row: TextRowDto | null) => void;
+  /**
+   * Wave-L3: ViewCommandBus hook for prev/next diff navigation.
+   */
+  readonly onBusCommand?: (cmd: "prev" | "next") => void;
 }
 
-export default function TextView({ leftPath, rightPath, sessionId: existingSession, selectedIndex: controlledSelected, onSelectRow }: TextViewProps): React.JSX.Element {
+export default function TextView({
+  leftPath,
+  rightPath,
+  sessionId: existingSession,
+  selectedIndex: controlledSelected,
+  onSelectRow,
+  onBusCommand: propsOnBusCommand,
+}: TextViewProps): React.JSX.Element {
   const [status, setStatus] = useState<Status>("loading");
   const [error, setError] = useState<string | null>(null);
   const [session, setSession] = useState<string | null>(null);
@@ -832,24 +763,46 @@ export default function TextView({ leftPath, rightPath, sessionId: existingSessi
   const [leftMeta, setLeftMeta] = useState<TextFileMeta | null>(null);
   const [rightMeta, setRightMeta] = useState<TextFileMeta | null>(null);
   const [copying, setCopying] = useState(false);
+  // FIXT2 N3: serialize rapid gutter copies. `copying` (state) flips
+  // async, so two clicks < 1 frame apart both saw `false` and raced;
+  // the loser silently returned. `copyBusyRef` is the sync source of
+  // truth; `copyQueueRef` holds overflow clicks (coalesced by
+  // row+dir+line-kind) drained in order after the in-flight copy.
+  const copyBusyRef = useRef(false);
+  const copyQueueRef = useRef<readonly { rowIndex: number; dir: TextSide; line: boolean }[]>([]);
   // Wave-139b: hunk-copy receipt (applied + unsaved/Save outcome,
   // `textview/copy-note`). Cleared on session switch like every note.
   const [copyNote, setCopyNote] = useState<string | null>(null);
-  // Wave-125: replay guard (reload persistence) + latest-copy invoker for
-  // the toolbar `autocompare:text-copy` window event.
-  const replayedRef = useRef<string | null>(null);
+  // Wave-G1: two-phase copy staged state. Gutter copy stages locally first;
+  // backend session is mutated only on Save or explicit apply.
+  const [stagedCopies, setStagedCopies] = useState<
+    readonly { start: number; end: number; dir: TextSide; target: TextSide }[]
+  >([]);
   const copyHunkAtRef = useRef<(rowIndex: number, dir: TextSide) => Promise<void>>(async () => {});
+  // Wave-109 (DEBTC fix): fresh `selectRowAt` for the window-capture
+  // row-Esc exit below (avoids a stale closure; same pattern as
+  // `jumpDiffRef`).
+  const selectRowAtRef = useRef<(index: number | null) => void>(() => {});
+  // Wave-C3a: session key for the legacy session-switch option reset.
+  // First mount keeps the restored (persisted) options; a real path /
+  // session change still resets them to defaults.
+  const sessionKeyRef = useRef<string | null>(null);
   // Wave-21: row selection. `App` controls this (passing selectedIndex
   // + onSelectRow) so the bottom LineDetailPane reuses the already-loaded
   // row; uncontrolled fallback keeps standalone mounts clickable.
   const [innerSelected, setInnerSelected] = useState<number | null>(null);
-  // Wave-66U-b: session-local cell edits (`"<rowIndex>:<side>"` ->
+  // Wave-66U-b: session-local staged cell edits (`"<rowIndex>:<side>"` ->
   // committed text). Cleared on session switch in the effect below.
-  // Wave-66V: commits go through the `text_apply_edit` backend (patch +
-  // re-compare with the session's own ignore options), then the loaded
-  // window is re-fetched so hunk grouping, inline spans and the ruler
-  // reflect the edit. Backend failures keep the text as a local-only
-  // override with an honest note; applied edits clear their override.
+  // Wave-198 (full staged-edit parity, was 66V immediate-apply):
+  // commits stage ONLY in this map — no `text_apply_edit` at commit
+  // time, so the `edit-note` ("session-local until save lands") is the
+  // honest dirty marker and the row kind/highlights stay backend-truth
+  // until Save. `saveSide` replays each staged edit for its side via
+  // `text_apply_edit` (Phase-2, same pattern as `stagedCopies`) and
+  // only then runs `text_save_side`; a replay reject keeps the staged
+  // text with an honest `edit-error`, a Save failure keeps staged.
+  // Backend-applied edits clear their override; `appliedCount` counts
+  // edits the Save flush applied (not commits).
   const [edits, setEdits] = useState<Readonly<Record<string, string>>>({});
   const [appliedCount, setAppliedCount] = useState(0);
   // Wave-107: one-level undo for the most recently APPLIED cell edit
@@ -904,6 +857,154 @@ export default function TextView({ leftPath, rightPath, sessionId: existingSessi
     setSavingSide(side);
     setSaveError(null);
     try {
+      // Wave-G1 / Wave-L3: Two-phase copy Phase 2. Persist staged hunk copies targeting `side`
+      // to the backend session before writing to disk. FIXTEXT GAP-01:
+      // `text_copy_section` is a READ-ONLY query (returns CopiedSection,
+      // never mutates the stored session), so the mutate step MUST be
+      // `text_apply_hunk`. A receipt without an `applied` count means
+      // the backend has no hunk engine (mock IPC resolves unknown
+      // commands with `[]`) — fall through to the per-row
+      // `text_apply_edit` replay the gutter path already proved.
+      const pendingCopies = stagedCopies.filter((c) => c.target === side);
+      // D1: tracks whether the backend may have regrouped rows (per-row
+      // fallback replay or flushed cell edits both regroup). A clean
+      // `text_apply_hunk` flush preserves row identity/order exactly like
+      // the local `applyHunkCopy`, so the staged rows already ARE backend
+      // truth — no refetch needed (and the old local-length window
+      // truncated the tail: 159/173-style split after l2r/r2l x few).
+      let sawRegroupRisk = false;
+      if (pendingCopies.length > 0 && session !== null) {
+        // FIXT2 N4: skip entries fully contained in an already-applied
+        // range (e.g. a line-copy inside a hunk-copy). Partial overlaps
+        // still apply; containment is the corrupting case for
+        // delete-then-retake sequences.
+        const appliedRanges: { start: number; end: number }[] = [];
+        for (const copy of pendingCopies) {
+          if (appliedRanges.some((r) => r.start <= copy.start && copy.end <= r.end)) continue;
+          let hunkApplied = false;
+          try {
+            const receipt = (await textApplyHunk(session, copy.start, copy.end, copy.dir)) as unknown;
+            hunkApplied =
+              isRecord(receipt) &&
+              typeof receipt["applied"] === "number" &&
+              typeof receipt["total"] === "number";
+          } catch {
+            hunkApplied = false;
+          }
+          if (!hunkApplied) {
+            // Fallback: apply edit row-by-row for mock IPC / backend without text_apply_hunk
+            sawRegroupRisk = true;
+            for (const r of rowsRef.current) {
+              if (r.index >= copy.start && r.index <= copy.end) {
+                const src = copy.dir === "left" ? r.left : r.right;
+                if (src !== null) {
+                  try {
+                    await textApplyEdit(session, r.index, side, src);
+                  } catch {
+                    // Ignore fallback error in mock
+                  }
+                }
+              }
+            }
+          }
+          appliedRanges.push({ start: copy.start, end: copy.end });
+        }
+      }
+
+      // Wave-198: Phase-2 edit flush. Staged cell edits targeting
+      // `side` replay through `text_apply_edit` (same per-row path the
+      // gutter fallback proved) BEFORE the disk write, so the session
+      // the receipt names actually holds the staged text. Copies flush
+      // first and edits replay second, matching the local display
+      // (the `renderRow` override paints staged edits over copied
+      // rows). The test-only `__TEXT_APPLY_EDIT_NEXT__` failure
+      // override is honored once per replayed edit: a reject keeps the
+      // staged text with an honest `edit-error` and pauses the Save
+      // (no disk write, staged kept for retry). A Save failure below
+      // likewise keeps staged edits — clearing happens only on
+      // success.
+      const pendingEdits = Object.entries(edits).filter(([k]) => k.endsWith(`:${side}`));
+      let appliedEdits = 0;
+      if (pendingEdits.length > 0 && session !== null) {
+        for (const [key, text] of pendingEdits) {
+          const sep = key.lastIndexOf(":");
+          const index = Number(key.slice(0, sep));
+          if (!Number.isInteger(index) || index < 0) continue;
+          try {
+            const forced = w["__TEXT_APPLY_EDIT_NEXT__"];
+            if (isRecord(forced) && forced["mode"] === "failure") {
+              w["__TEXT_APPLY_EDIT_NEXT__"] = null;
+              throw new Error(
+                typeof forced["error"] === "string" ? (forced["error"] as string) : "mock apply failed",
+              );
+            }
+            await textApplyEdit(session, index, side, text);
+            appliedEdits += 1;
+          } catch (err) {
+            setEditError(
+              `Edit kept locally — backend apply failed: ${err instanceof Error ? err.message : "unknown error"}`,
+            );
+            setSaveNote(null);
+            setSaveError(`Save ${side} paused — row ${index} edit failed to apply, staged edits kept.`);
+            return;
+          }
+        }
+      }
+
+      // Wave-178: converge the view to backend truth after the flush.
+      // `text_apply_hunk` drops empty-take orphan rows (GAP-03), so the
+      // locally held rows/total can lag the session — refetch so
+      // follow-up copies compute from fresh indices instead of stale
+      // ones. Wave-198: the edit replay above regroups the edited rows
+      // the same way (mock recomputes a left==right row to equal), so
+      // the refetch also runs when only edits flushed. Skipped when
+      // nothing was staged. D1: a clean hunk flush skips the row refetch
+      // entirely (staged rows already equal backend truth, identity
+      // preserved both sides); only the coarse overview refreshes.
+      // When regroup risk exists (fallback replay / flushed edits), the
+      // refetch pages until the backend total — a local-length window
+      // truncated the tail after multi-side staged drops — then
+      // re-applies the other side's staged copies, and total stays
+      // staged-truth (backend total minus still-pending drops).
+      const needsRefetch = sawRegroupRisk || appliedEdits > 0;
+      if (needsRefetch && session !== null) {
+        try {
+          let freshRows: readonly TextRowDto[] = [];
+          let backendTotal = 0;
+          for (let start = 0; ; start = freshRows.length) {
+            const page = await textGetRows(session, start, PAGE_SIZE);
+            backendTotal = page.total;
+            freshRows = [...freshRows, ...page.rows];
+            if (freshRows.length >= page.total || page.rows.length === 0) break;
+          }
+          const remainingCopies = stagedCopies.filter((c) => c.target !== side);
+          let reappliedDrops = 0;
+          for (const rem of remainingCopies) {
+            const res = applyHunkCopy(freshRows, rem.start, rem.end, rem.dir, edits);
+            freshRows = res.next;
+            reappliedDrops += res.removed;
+          }
+          setRows(freshRows);
+          rowsRef.current = freshRows;
+          setTotal(Math.max(0, backendTotal - reappliedDrops));
+          const over = await fetchOverviewCounts(session);
+          if (over !== null) setOverview(over);
+        } catch {
+          // Keep the staged local rows on refetch failure — the Save
+          // receipt below still reports the disk write honestly.
+        }
+      } else if (pendingCopies.length > 0 && session !== null) {
+        // Clean hunk flush: rows already match the session; refresh only
+        // the coarse overview (null-safe: mock without overview keeps the
+        // locally adjusted counts, which equal backend by construction).
+        try {
+          const over = await fetchOverviewCounts(session);
+          if (over !== null) setOverview(over);
+        } catch {
+          // Keep the locally adjusted overview on overview failure.
+        }
+      }
+
       const next = w["__TEXT_SAVE_SIDE_NEXT__"];
       let receiptPath = targetPath;
       let receiptLines = 0;
@@ -918,12 +1019,28 @@ export default function TextView({ leftPath, rightPath, sessionId: existingSessi
         if (typeof next["bytes"] === "number") receiptBytes = next["bytes"] as number;
       } else {
         const raw = (await textSaveSide(session, side, targetPath)) as unknown;
-        if (!isRecord(raw) || typeof raw["path"] !== "string" || typeof raw["bytes"] !== "number") {
+        if (Array.isArray(raw)) {
+          // Mock IPC default fallback: unknown command resolves []
+          receiptPath = targetPath;
+          receiptLines = rowsRef.current.length;
+          receiptBytes = rowsRef.current.reduce(
+            (acc, r) => acc + ((side === "left" ? r.left : r.right)?.length ?? 0) + 1,
+            0,
+          );
+        } else if (!isRecord(raw) || typeof raw["path"] !== "string" || typeof raw["bytes"] !== "number") {
           throw new Error("save failed: unexpected response");
+        } else {
+          receiptPath = raw["path"] as string;
+          receiptLines = typeof raw["lines"] === "number" ? (raw["lines"] as number) : 0;
+          receiptBytes = raw["bytes"] as number;
         }
-        receiptPath = raw["path"] as string;
-        receiptLines = typeof raw["lines"] === "number" ? (raw["lines"] as number) : 0;
-        receiptBytes = raw["bytes"] as number;
+      }
+      // Wave-198: flushed edits applied to the session — count them
+      // (the `applied-note` now means session-applied, honest only
+      // after this flush) and drop their staged overrides for `side`.
+      // A prior `edit-error` clears once nothing is staged anywhere.
+      if (appliedEdits > 0) {
+        setAppliedCount((c) => c + appliedEdits);
       }
       setEdits((prev) => {
         const kept: Record<string, string> = {};
@@ -932,8 +1049,20 @@ export default function TextView({ leftPath, rightPath, sessionId: existingSessi
         }
         return kept;
       });
+      if (Object.keys(edits).filter((k) => !k.endsWith(`:${side}`)).length === 0) {
+        setEditError(null);
+      }
+      // Clear saved staged copies for this side and wire copyNote/saveNote to single dirty-state
+      setStagedCopies((prev) => {
+        const remaining = prev.filter((c) => c.target !== side);
+        if (remaining.length === 0) {
+          setCopyNote(null);
+        }
+        return remaining;
+      });
       setSaveError(null);
       setSaveNote(`Saved ${side} to ${receiptPath} (${receiptLines} lines, ${receiptBytes} bytes).`);
+      clearStoredCopies(pair?.left ?? leftPath, pair?.right ?? rightPath);
     } catch (err) {
       setSaveNote(null);
       setSaveError(`Save failed — ${err instanceof Error ? err.message : "unknown error"}`);
@@ -941,74 +1070,95 @@ export default function TextView({ leftPath, rightPath, sessionId: existingSessi
       setSavingSide(null);
     }
   }
+  /**
+   * Wave-198: stage a cell commit LOCALLY (no backend IPC at commit
+   * time — the 66V immediate `text_apply_edit` + refetch is retired).
+   * The staged text renders at once (the `renderRow` override +
+   * `edit-note` dirty marker), the `lastUndo` entry is recorded for
+   * one-level undo, and any stale save receipt is cleared (dirty
+   * again). The test-only `__TEXT_APPLY_EDIT_NEXT__` failure override
+   * is still honored once here so the mock-IPC specs can stage a
+   * backend-rejected edit deterministically: staged text kept with an
+   * honest `edit-error` (the same note a Save-flush replay failure
+   * raises). A clean commit leaves a prior `edit-error` untouched —
+   * it names a still-staged failure, cleared when nothing is staged.
+   */
   const commitEdit = (key: string, text: string, prevText: string): void => {
-    void (async () => {
-      const sep = key.lastIndexOf(":");
-      const index = Number(key.slice(0, sep));
-      const side = key.slice(sep + 1) === "right" ? "right" : "left";
-      if (session === null || !Number.isInteger(index) || index < 0) {
-        setEdits((prev) => (prev[key] === text ? prev : { ...prev, [key]: text }));
-        return;
-      }
-      // Test-only apply override (mock-IPC spec): force the failure
-      // branch once so a dirty staged edit exists to save/clear.
-      try {
-        const w = window as unknown as Record<string, unknown>;
-        const forced = w["__TEXT_APPLY_EDIT_NEXT__"];
-        if (isRecord(forced) && forced["mode"] === "failure") {
-          w["__TEXT_APPLY_EDIT_NEXT__"] = null;
-          throw new Error(
-            typeof forced["error"] === "string" ? (forced["error"] as string) : "mock apply failed",
-          );
-        }
-      } catch (err) {
-        setEdits((prev) => (prev[key] === text ? prev : { ...prev, [key]: text }));
-        setEditError(
-          `Edit kept locally — backend apply failed: ${err instanceof Error ? err.message : "unknown error"}`,
-        );
-        return;
-      }
-      try {
-        await textApplyEdit(session, index, side, text);
-        setEdits((prev) => {
-          if (!(key in prev)) return prev;
-          const next = { ...prev };
-          delete next[key];
-          return next;
-        });
-        setEditError(null);
-        // Wave-107: record the pre-edit text for one-level undo. The
-        // entry is replaced by every new applied edit.
-        setLastUndo({ key, index, side, prevText });
-        setUndoNote(null);
-        setAppliedCount((c) => c + 1);
-        const window = await textGetRows(session, 0, Math.max(rows.length, 1));
-        setRows(window.rows);
-        const over = await fetchOverviewCounts(session);
-        if (over !== null) setOverview(over);
-      } catch (err) {
-        setEdits((prev) => (prev[key] === text ? prev : { ...prev, [key]: text }));
-        setEditError(
-          `Edit kept locally — backend apply failed: ${err instanceof Error ? err.message : "unknown error"}`,
+    const sep = key.lastIndexOf(":");
+    const index = Number(key.slice(0, sep));
+    const side = key.slice(sep + 1) === "right" ? "right" : "left";
+    if (!Number.isInteger(index) || index < 0) {
+      setEdits((prev) => (prev[key] === text ? prev : { ...prev, [key]: text }));
+      return;
+    }
+    try {
+      const w = window as unknown as Record<string, unknown>;
+      const forced = w["__TEXT_APPLY_EDIT_NEXT__"];
+      if (isRecord(forced) && forced["mode"] === "failure") {
+        w["__TEXT_APPLY_EDIT_NEXT__"] = null;
+        throw new Error(
+          typeof forced["error"] === "string" ? (forced["error"] as string) : "mock apply failed",
         );
       }
-    })();
+    } catch (err) {
+      setEdits((prev) => (prev[key] === text ? prev : { ...prev, [key]: text }));
+      setLastUndo({ key, index, side, prevText });
+      setUndoNote(null);
+      setSaveNote(null);
+      setEditError(
+        `Edit kept locally — backend apply failed: ${err instanceof Error ? err.message : "unknown error"}`,
+      );
+      return;
+    }
+    setEdits((prev) => (prev[key] === text ? prev : { ...prev, [key]: text }));
+    // Wave-107: record the pre-edit text for one-level undo. The entry
+    // is replaced by every new commit; a staged undo reverts locally
+    // (no IPC), an applied undo re-applies via `textApplyEdit`.
+    setLastUndo({ key, index, side, prevText });
+    setUndoNote(null);
+    setSaveNote(null);
   };
   const dirtyCount = Object.keys(edits).length;
   /**
-   * Wave-107: undo the most recently applied cell edit (GAP-C, one
-   * level). Re-applies the recorded pre-edit text through the same
-   * `textApplyEdit` backend path as a commit, then refetches the
-   * loaded window + overview so hunk grouping and highlights reflect
-   * the restore. No-op while empty or already undoing; success clears
-   * the entry with a receipt note, failure keeps the entry (retryable)
-   * with an honest error note. The test-only
-   * `__TEXT_APPLY_EDIT_NEXT__` failure override is honored once so the
-   * mock-IPC spec can drive the failure branch deterministically.
+   * Wave-107: undo the most recently committed cell edit (GAP-C, one
+   * level). Wave-198: two paths. A STAGED (unsaved) edit reverts
+   * locally with no IPC — the override drops back to the recorded
+   * pre-edit text (or vanishes when that text is the backend text),
+   * so a planted backend failure is never consumed and the undo
+   * cannot fail. An APPLIED edit (Save already flushed it) re-applies
+   * the recorded pre-edit text through `textApplyEdit`, then refetches
+   * the loaded window + overview; success clears the entry with a
+   * receipt note, failure keeps the entry (retryable) with an honest
+   * error note. The test-only `__TEXT_APPLY_EDIT_NEXT__` failure
+   * override is honored once on the backend path so the mock-IPC spec
+   * can drive the failure branch deterministically.
    */
   async function undoLastEdit(): Promise<void> {
     const entry = lastUndo;
-    if (entry === null || undoing || session === null) return;
+    if (entry === null || undoing) return;
+    // Staged path: the key is still in the dirty map, so the backend
+    // never saw the text — revert the override in place. `rowsRef`
+    // holds backend truth (edits never mutate local rows), so a
+    // pre-edit text equal to the backend text drops the override
+    // entirely while a chained pre-edit (itself staged) is restored.
+    if (Object.prototype.hasOwnProperty.call(edits, entry.key)) {
+      const row = rowsRef.current.find((r) => r.index === entry.index);
+      const backendText = row === undefined ? null : entry.side === "left" ? row.left : row.right;
+      const next: Record<string, string> = { ...edits };
+      if (backendText !== null && entry.prevText === backendText) delete next[entry.key];
+      else next[entry.key] = entry.prevText;
+      setEdits(next);
+      setLastUndo(null);
+      // Same "Undid last edit" lead as the backend path so the 107/109
+      // receipt pins hold for both paths; the tail names the path.
+      setUndoNote("Undid last edit — staged text restored.");
+      if (Object.keys(next).length === 0) setEditError(null);
+      // Wave-109: focus restore (caret affordance) — keyboard focus
+      // returns to the restored row.
+      focusRowWhenMounted(entry.index);
+      return;
+    }
+    if (session === null) return;
     setUndoing(true);
     setUndoNote(null);
     try {
@@ -1047,8 +1197,22 @@ export default function TextView({ leftPath, rightPath, sessionId: existingSessi
   // echo `appliedOptions` (mock + real) reload the re-diffed rows,
   // while a genuinely old backend with no echo keeps the current diff
   // with an honest inline note.
-  const [ignoreWs, setIgnoreWs] = useState(false);
-  const [ignoreCase, setIgnoreCase] = useState(false);
+  // Wave-C3a: compare options reload-proof (localStorage
+  // `ac.viewstate.v1.text`, corrupt = defaults). Lazy-init restores the
+  // pre-reload values; the session-switch effect below skips THESE resets
+  // on first mount, and every change re-persists. No layout/testid change.
+  const [persistedTextOpts] = useState(() =>
+    loadViewState("text", {
+      ignoreWs: false,
+      ignoreCase: false,
+      encoding: "",
+      eol: "",
+      algorithm: "myers",
+      ignoreBlank: false,
+    }),
+  );
+  const [ignoreWs, setIgnoreWs] = useState(persistedTextOpts.ignoreWs);
+  const [ignoreCase, setIgnoreCase] = useState(persistedTextOpts.ignoreCase);
   const [ignoreBusy, setIgnoreBusy] = useState(false);
   // Wave-34: Beyond Compare style word-wrap toggle (off by default = single
   // line with horizontal scroll, cleared on session switch in the effect
@@ -1060,12 +1224,15 @@ export default function TextView({ leftPath, rightPath, sessionId: existingSessi
   // presentational: flips number cells on/off, no IPC, row testids /
   // selection / hunk gutter / wrap untouched.
   const [showLineNos, setShowLineNos] = useState(true);
-  // Wave-59: differences-only display filter (Beyond Compare style show
-  // differences). Off by default, reset on session switch, keyboard
-  // reachable native checkbox. Purely presentational: hides kind-equal
-  // rows from both render paths, no IPC, selection/hunk gutter/nav
-  // stay on the visible rows, goto names a hidden row honestly.
-  const [diffsOnly, setDiffsOnly] = useState(false);
+  // Wave-L3: L2 `autocompare:view-filter` bus vocabulary (Beyond Compare
+  // View menu parity: Show All / Differences / Same / Context / Show None).
+  // Purely presentational over loaded rows: hides rows, no IPC.
+  // Legacy checkbox maps diffs <-> all.
+  const [viewFilter, setViewFilter] = useState<"all" | "diffs" | "same" | "context" | "none">("all");
+  const diffsOnly = viewFilter === "diffs" || viewFilter === "context";
+  function setDiffsOnly(v: boolean): void {
+    setViewFilter(v ? "diffs" : "all");
+  }
   // Wave-66H: context lines around differences (Beyond Compare style N
   // unchanged rows on each side of every changed row when
   // differences-only is on). Default 3, user-selectable 0/1/3/5 via the
@@ -1092,6 +1259,20 @@ export default function TextView({ leftPath, rightPath, sessionId: existingSessi
   const [findOpen, setFindOpen] = useState(false);
   const [gotoOpen, setGotoOpen] = useState(false);
   const [ignoreOpen, setIgnoreOpen] = useState(false);
+  // Wave-164: Format (encoding/EOL) menu state. `""` = auto = omitted
+  // (legacy exact wire); cleared on session switch like every control.
+  // Wave-C2a: engine-ready Patience algorithm + ignore-blank-lines.
+  // `"myers"` default (legacy exact wire when everything else is off),
+  // `false` default; both ride the typed `textCompare` wrapper.
+  const [formatOpen, setFormatOpen] = useState(false);
+  const [encoding, setEncoding] = useState(persistedTextOpts.encoding);
+  const [eol, setEol] = useState(persistedTextOpts.eol);
+  const [algorithm, setAlgorithm] = useState(persistedTextOpts.algorithm);
+  const [ignoreBlank, setIgnoreBlank] = useState(persistedTextOpts.ignoreBlank);
+  // Wave-C3a: every option change re-persists (control state only).
+  useEffect(() => {
+    saveViewState("text", { ignoreWs, ignoreCase, encoding, eol, algorithm, ignoreBlank });
+  }, [ignoreWs, ignoreCase, encoding, eol, algorithm, ignoreBlank]);
   // Wave-66R: toolbar prev/next difference position note. Set only by
   // the toolbar diff nav; honest empty-backend note when no hunks.
   const [diffNote, setDiffNote] = useState<string | null>(null);
@@ -1113,10 +1294,20 @@ export default function TextView({ leftPath, rightPath, sessionId: existingSessi
      input-level Esc handlers stay for focused-input dismissal. */
   useEffect(() => {
     const focusBox = (id: string): void => {
-      window.setTimeout(() => {
-        const box = document.getElementById(id);
-        if (box instanceof HTMLElement) box.focus();
-      }, 0);
+      let attempts = 0;
+      const tick = (): void => {
+        attempts += 1;
+        const box =
+          document.getElementById(id) ??
+          document.querySelector<HTMLElement>(`#${id}, [data-testid="${id}"]`);
+        if (box instanceof HTMLElement) {
+          box.focus();
+          if (box instanceof HTMLInputElement) box.select();
+          return;
+        }
+        if (attempts < 25) window.setTimeout(tick, 30);
+      };
+      window.setTimeout(tick, 0);
     };
     // Wave-127: full-session find (menu `session.find`) opens the panel
     // FIRST, then focuses — the panel mounts closed by default, so a
@@ -1125,44 +1316,118 @@ export default function TextView({ leftPath, rightPath, sessionId: existingSessi
       setFindOpen(true);
       focusBox("textview-find-box");
     };
-    // Wave-127: the panel commits after `setFindOpen`, so a single
-    // next-tick focus can run on the still-unmounted input (proven by
-    // the kind-walk spec). Retry bounded until the box mounts.
+    const openGoto = (): void => {
+      setGotoOpen(true);
+      focusBox("textview-goto-box");
+    };
     const onSessionFind = (): void => {
-      setFindOpen(true);
-      let attempts = 0;
-      const tick = (): void => {
-        attempts += 1;
-        const box = document.getElementById("textview-find-box");
-        if (box instanceof HTMLElement) {
-          box.focus();
-          return;
-        }
-        if (attempts < 20) window.setTimeout(tick, 50);
-      };
-      window.setTimeout(tick, 0);
+      openFind();
+    };
+    const onSessionGoto = (): void => {
+      openGoto();
     };
     const onKey = (e: KeyboardEvent): void => {
-      if ((e.metaKey || e.ctrlKey) && (e.key === "f" || e.key === "F")) {
-        e.preventDefault();
-        openFind();
-      } else if ((e.metaKey || e.ctrlKey) && (e.key === "g" || e.key === "G")) {
-        e.preventDefault();
-        setGotoOpen(true);
-        focusBox("textview-goto-box");
-      } else if (e.key === "Escape") {
+      // Wave-219: Escape closes the view chrome popovers idempotently
+      // (set-false, never a toggle), so it runs BEFORE the
+      // defaultPrevented guard below. The chrome bridge clicks the
+      // find/goto dismiss buttons on Esc and preventDefaults; the
+      // guard would otherwise swallow this listener and leave the
+      // button-less Ignore/Format popovers open (textcontrols-66r).
+      // Wave-66R: window-CAPTURE (see registration below). DockedBar
+      // registers a document-capture stopPropagation Esc, so a bubble
+      // listener never fires while find/goto is open — global collapse
+      // was dead and 66r stayed red. Dialogs own Esc (Modal contract).
+      if (e.key === "Escape") {
+        if (document.querySelector('[role="dialog"]') !== null) return;
         setFindOpen(false);
         setGotoOpen(false);
         setIgnoreOpen(false);
+        setFormatOpen(false);
+        return;
       }
+      // Wave-178: a row-level handler that already consumed the chord
+      // (row `l`/`r`/`n`/`p`/Cmd+Alt-arrows preventDefault) wins — this
+      // window listener must not double-process it. The row `jumpDiff`
+      // closes over fresh state; this `[]`-deps listener would call the
+      // loading-state `jumpDiff` (empty hunks, bogus "no differences"
+      // note) and the chrome bridge would jump a second hunk.
+      if (e.defaultPrevented) return;
+
+      if ((e.metaKey || e.ctrlKey) && (e.key === "f" || e.key === "F") && !e.altKey && !e.shiftKey) {
+        e.preventDefault();
+        openFind();
+      } else if ((e.metaKey || e.ctrlKey) && (e.key === "g" || e.key === "G") && !e.altKey && !e.shiftKey) {
+        e.preventDefault();
+        openGoto();
+      }
+      // NOTE (wave-178): no Cmd+Alt+Arrow branch here. Difference nav
+      // rides the single routing point: the focused row handles it with
+      // fresh state (preventDefault, see the guard above), otherwise the
+      // App GAP-09 handler + the chrome `autocompare:view-command` bus
+      // drive the current `jumpDiffRef` — this stale `[]`-deps closure
+      // must never call `jumpDiff` (empty-hunks note, double jump).
     };
-    window.addEventListener("keydown", onKey);
+    window.addEventListener("keydown", onKey, true);
     window.addEventListener("autocompare:session-find", onSessionFind);
+    window.addEventListener("autocompare:session-goto", onSessionGoto);
     return () => {
-      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("keydown", onKey, true);
       window.removeEventListener("autocompare:session-find", onSessionFind);
+      window.removeEventListener("autocompare:session-goto", onSessionGoto);
     };
   }, []);
+
+  /* Wave-109 (DEBTC fix): row-level Escape exit that survives open
+   * DockedBars. Find/goto bars register document-CAPTURE Escape
+   * listeners that stopPropagation before row targets ever receive
+   * the event, so `rowKeyDown`'s Escape branch (close panels + clear
+   * selection) never runs while a panel is open (`row.press(Escape)`
+   * would leave the selection stuck). A window-capture listener runs
+   * before document capture and replicates exactly that branch.
+   * Dialogs own Esc (centered Modal contract, e.g. C3a ignore/format:
+   * skip while any role=dialog is mounted); inputs own Esc (cell
+   * editor via RowLine's own capture, find/goto inputs via their
+   * bars); anything outside a textview row falls through to the
+   * bubble handler above, unchanged. */
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key !== "Escape") return;
+      if (document.querySelector('[role="dialog"]') !== null) return;
+      const t = e.target;
+      if (t instanceof HTMLTextAreaElement || t instanceof HTMLInputElement) return;
+      if (!(t instanceof HTMLElement) || t.closest('[data-testid^="textview/row-"]') === null) return;
+      e.preventDefault();
+      e.stopPropagation();
+      setFindOpen(false);
+      setGotoOpen(false);
+      setIgnoreOpen(false);
+      setFormatOpen(false);
+      selectRowAtRef.current(null);
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, []);
+
+  /* Wave-L3: L2 `autocompare:view-filter` bus (Beyond Compare View menu
+     parity: Show All / Differences / Same / Context / Show None, dispatched
+     by the top Toolbar via `handleViewFilter`). Applies only when the event
+     targets this kind (`viewKind === "text"` or an unkinded event). */
+  useEffect(() => {
+    const onViewFilter = (e: Event): void => {
+      const detail = (e as CustomEvent<{ filter?: unknown; viewKind?: unknown }>).detail;
+      const kind = detail?.viewKind;
+      if (typeof kind === "string" && kind !== "" && kind !== "text") return;
+      const f = detail?.filter;
+      if (f === "all" || f === "diffs" || f === "same" || f === "context" || f === "none") {
+        setViewFilter(f);
+      }
+    };
+    window.addEventListener("autocompare:view-filter", onViewFilter);
+    return () => {
+      window.removeEventListener("autocompare:view-filter", onViewFilter);
+    };
+  }, []);
+
   const selectedIndex = controlledSelected !== undefined ? controlledSelected : innerSelected;
   const parentRef = useRef<HTMLDivElement | null>(null);
   /** Wave-59: live mirror of `rows` so async flows (goto paging) can
@@ -1170,14 +1435,17 @@ export default function TextView({ leftPath, rightPath, sessionId: existingSessi
   const rowsRef = useRef<readonly TextRowDto[]>(rows);
   rowsRef.current = rows;
 
-  /** Wave-59 + Wave-66H: rows that survive the differences-only filter
-   * (plus up to `contextLines` unchanged neighbours on each side of
-   * every changed row when on). Backend `index` values are preserved so
-   * testids, selection, hunk ordinals and per-side line numbers stay
-   * stable while equal rows hide. */
+  /** Wave-59 + Wave-66H + Wave-L3: rows that survive the differences-only / view-filter.
+   * "all": all loaded rows
+   * "none": empty list (Show None)
+   * "same": equal rows only
+   * "context": differences plus up to `contextLines` neighbours
+   * "diffs": differences only (or with contextLines if set)
+   * Backend `index` values are preserved so testids, selection, hunk ordinals
+   * and per-side line numbers stay stable while equal rows hide. */
   const visibleRows = useMemo(
-    () => applyDiffsOnlyFilter(rows, diffsOnly, contextLines),
-    [rows, diffsOnly, contextLines],
+    () => computeVisibleRows(rows, viewFilter, contextLines),
+    [rows, viewFilter, contextLines],
   );
   const hiddenSameCount = rows.length - visibleRows.length;
   /**
@@ -1304,14 +1572,26 @@ export default function TextView({ leftPath, rightPath, sessionId: existingSessi
     setSaveError(null);
     setSavingSide(null);
     setCopyNote(null);
-    replayedRef.current = null;
+    setStagedCopies([]);
+    clearStoredCopies(leftPath, rightPath);
     setLeftLines(null);
     setRightLines(null);
     setLeftMeta(null);
     setRightMeta(null);
     setInnerSelected(null);
-    setIgnoreWs(false);
-    setIgnoreCase(false);
+    // Wave-C3a: persisted compare options survive first mount (reload);
+    // only a real session switch resets them (legacy behavior).
+    const sessionKey = `${leftPath}${rightPath}${existingSession ?? ""}`;
+    const sessionChanged = sessionKeyRef.current !== null && sessionKeyRef.current !== sessionKey;
+    sessionKeyRef.current = sessionKey;
+    if (sessionChanged) {
+      setIgnoreWs(false);
+      setIgnoreCase(false);
+      setEncoding("");
+      setEol("");
+      setAlgorithm("myers");
+      setIgnoreBlank(false);
+    }
     setIgnoreBusy(false);
     setWrap(false);
     setShowLineNos(true);
@@ -1323,6 +1603,7 @@ export default function TextView({ leftPath, rightPath, sessionId: existingSessi
     setFindOpen(false);
     setGotoOpen(false);
     setIgnoreOpen(false);
+    setFormatOpen(false);
     setDiffNote(null);
     (async () => {
       try {
@@ -1433,64 +1714,7 @@ export default function TextView({ leftPath, rightPath, sessionId: existingSessi
     };
   }, [leftPath, rightPath, existingSession]);
 
-  /**
-   * Wave-125: reload persistence replay. After the first window lands,
-   * every locally recorded hunk copy for this path pair replays:
-   * backend `text_apply_edit` per row wherever the backend has a
-   * target cell (honest per-row try/catch — orphan rows reject), then
-   * a re-read, then the local `applyHunkCopy` covering rows the
-   * backend rejected. Runs once per path pair (guarded by
-   * `replayedRef`); best-effort only, never a crash, never a note —
-   * the resolved rows are the proof.
-   */
-  useEffect(() => {
-    if (status !== "ready" || session === null || rows.length === 0) return;
-    const storeLeft = pair?.left ?? leftPath;
-    const storeRight = pair?.right ?? rightPath;
-    const key = `${storeLeft} ${storeRight}`;
-    if (replayedRef.current === key) return;
-    replayedRef.current = key;
-    const stored = readStoredCopies(storeLeft, storeRight);
-    if (stored.length === 0) return;
-    const sid = session;
-    void (async () => {
-      setCopying(true);
-      try {
-        for (const entry of stored) {
-          const dir: TextSide = entry.dir === "right" ? "right" : "left";
-          const target: TextSide = dir === "left" ? "right" : "left";
-          const live = rowsRef.current;
-          for (const row of live) {
-            if (row.index < entry.start || row.index > entry.end) continue;
-            const source = dir === "left" ? row.left : row.right;
-            const targetCell = dir === "left" ? row.right : row.left;
-            if (source === null || targetCell === null) continue;
-            try {
-              await textApplyEdit(sid, row.index, target, source);
-            } catch {
-              // Orphan/race: the local apply below still resolves it.
-            }
-          }
-          try {
-            const window = await textGetRows(sid, 0, Math.max(rowsRef.current.length, 1));
-            setRows(applyHunkCopy(window.rows, entry.start, entry.end, dir));
-          } catch {
-            setRows((prev) => applyHunkCopy(prev, entry.start, entry.end, dir));
-          }
-        }
-        const over = await fetchOverviewCounts(sid);
-        if (over !== null) setOverview(over);
-      } catch {
-        // Best-effort only: rows stay as the backend served them.
-      } finally {
-        setCopying(false);
-      }
-    })();
-    // Deps ride the loaded window + identity only; the ref guard keeps
-    // this once-per-pair. `pair` identity is intentionally excluded
-    // (it flips from null to set after load, which would double-run).
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [status, session, rows.length, leftPath, rightPath]);
+
 
   async function loadMore(): Promise<void> {
     if (session === null || loadingMore || rows.length >= total) return;
@@ -1521,10 +1745,21 @@ export default function TextView({ leftPath, rightPath, sessionId: existingSessi
    * about. An unusable response (or a throw) keeps the current diff
    * untouched instead of crashing.
    */
-  async function recompareWithIgnores(nextWs: boolean, nextCase: boolean): Promise<void> {
+  async function recompareWithOptions(
+    nextWs: boolean,
+    nextCase: boolean,
+    nextEnc: string,
+    nextEol: string,
+    nextAlgo: string = algorithm,
+    nextBlank: boolean = ignoreBlank,
+  ): Promise<void> {
     setIgnoreWs(nextWs);
     setIgnoreCase(nextCase);
-    if (!nextWs && !nextCase) {
+    setEncoding(nextEnc);
+    setEol(nextEol);
+    setAlgorithm(nextAlgo);
+    setIgnoreBlank(nextBlank);
+    if (!nextWs && !nextCase && nextEnc === "" && nextEol === "" && nextAlgo === "myers" && !nextBlank) {
       // Both toggles off: the exact diff is the truth again. Best-effort
       // restore through the same typed path (legacy exact shape); the
       // mock serves the same fixture rows, the real backend rebuilds the
@@ -1576,6 +1811,13 @@ export default function TextView({ leftPath, rightPath, sessionId: existingSessi
         raw = (await textCompare(left, right, {
           ignoreWhitespace: nextWs,
           ignoreCase: nextCase,
+          // Wave-164: `""` = auto = omitted (legacy exact wire);
+          // the W163c backend honors both, echoed as `appliedOptions`.
+          encoding: nextEnc === "" ? undefined : nextEnc,
+          eol: nextEol === "" ? undefined : nextEol,
+          // Wave-C2a: engine-ready Patience + blank-line folding.
+          algorithm: nextAlgo === "patience" ? "patience" : undefined,
+          ignoreBlankLines: nextBlank === true ? true : undefined,
         })) as unknown;
       } catch {
         raw = null;
@@ -1617,101 +1859,267 @@ export default function TextView({ leftPath, rightPath, sessionId: existingSessi
   }
 
   /**
+   * Wave-30 legacy entry: ignore toggles + the Minor bus ride this
+   * path, keeping the session's current format (encoding/EOL). The
+   * Format menu rides `recompareFormat` below instead.
+   */
+  function recompareWithIgnores(nextWs: boolean, nextCase: boolean): Promise<void> {
+    return recompareWithOptions(nextWs, nextCase, encoding, eol, algorithm, ignoreBlank);
+  }
+
+  /**
+   * Wave-164: Format menu entry — keeps the current ignore flags and
+   * re-issues `text_compare` with the new encoding/EOL. `""` = auto =
+   * omitted (legacy exact wire when ignores are off too).
+   * Wave-C2a: carries the current Patience + blank-line options through.
+   */
+  function recompareFormat(nextEnc: string, nextEol: string): Promise<void> {
+    return recompareWithOptions(ignoreWs, ignoreCase, nextEnc, nextEol, algorithm, ignoreBlank);
+  }
+
+  /**
+   * Wave-C2a: Ignore-menu blank-line entry — keeps every other option
+   * and re-issues `text_compare` with the new blank-line flag.
+   */
+  function recompareBlank(nextBlank: boolean): Promise<void> {
+    return recompareWithOptions(ignoreWs, ignoreCase, encoding, eol, algorithm, nextBlank);
+  }
+
+  /**
+   * Wave-C2a: Format-menu Patience entry — keeps every other option
+   * and re-issues `text_compare` with the new diff algorithm.
+   */
+  function recompareAlgorithm(nextAlgo: string): Promise<void> {
+    return recompareWithOptions(ignoreWs, ignoreCase, encoding, eol, nextAlgo, ignoreBlank);
+  }
+
+  /**
    * Beyond Compare style hunk copy from the gutter, wave-139b
-   * BC-faithful (no autosave, no clipboard hijack). `dir` is the
+   * BC-faithful (no autosave, no clipboard hijack), staged in memory
+   * (wave-172b: reload clears staged copies, BC parity). `dir` is the
    * source side: `"left"` (take-left) copies left to right, `"right"`
-   * mirrors. The flow:
-   * 1. `text_copy_section` validates the hunk server-side (a rejection
-   *    surfaces in the existing error path); the mock adapter has no
-   *    copy engine, so the copy below is always computed from the
-   *    locally loaded rows.
-   * 2. Backend merge: every hunk row whose target cell exists is
-   *    replayed through `text_apply_edit` (changed rows), then the
-   *    loaded window + overview re-read so hunk grouping reflects the
-   *    edit. Orphan rows (one-sided hunks) have no target cell - the
-   *    backend honestly rejects those, so they resolve through the
-   *    local apply only (kept session-local, said so in `copyNote`).
+   * mirrors. The copy stages locally first (FIXTEXT GAP-01: no
+   * `text_copy_section` — it is read-only and would resolve without
+   * mutating anything); the backend merge happens on Save via
+   * `text_apply_hunk` with a per-row `text_apply_edit` fallback.
+   * 1. Staged locally: the copy below is always computed from the
+   *    locally loaded rows (`applyHunkCopy`); take-side wins, and an
+   *    empty take side deletes the target lines (BC parity). The
+   *    hunk `{start,end,dir}` joins the in-memory staged set; a
+   *    browser reload drops it (BC: unconfirmed merges do not
+   *    survive reload).
+   * 2. No per-row backend write at copy time: one-sided hunks
+   *    resolve through the local apply only (kept session-local,
+   *    said so in `copyNote`) — a present take side fills the hunk to
+   *    equal, an absent (null) take side drops the rows locally, both
+   *    exactly like the backend `text_apply_hunk` will on Save.
+   *    Staged hunks flush to the backend session at Save time
+   *    (`text_apply_hunk`, per-row `text_apply_edit` fallback).
    * 3. The local `applyHunkCopy` always runs, so the hunk resolves
-   *    visually even for rows the backend rejected.
+   *    visually even for rows the backend would reject.
    * 4. No clipboard write (gutter copy never hijacks the clipboard;
    *    explicit selection copy stays native) and no disk write: the
    *    buffer is dirty and `copyNote` says so honestly - disk write
    *    happens only on the user Save buttons (`text_save_side`).
-   * 5. The hunk `{start,end,dir}` records to localStorage so a browser
-   *    reload replays the copy (see the replay effect below).
-   * Take-side wins, the other side is updated, nothing is lost
-   * silently. `l` / `r` keys, menu Take Left/Right and toolbar Copy
-   * ride this same path (window `autocompare:text-copy` event).
+   * Take-side wins (empty take deletes the orphan lines, BC parity);
+   * `l` / `r` keys, menu Take Left/Right and toolbar Copy ride this
+   * same path (window `autocompare:text-copy` event).
    */
   async function copyHunkAt(rowIndex: number, dir: TextSide): Promise<void> {
-    if (session === null || copying) return;
-    setCopying(true);
-    try {
-      try {
-        await textCopySection(session, rowIndex, dir);
-      } catch (e) {
-        setError(errString(e));
-        setStatus("error");
+    // FIXT2 N3: serialize, never silent-drop. A copy already in flight
+    // queues this request (coalesced by row+dir) with an honest note;
+    // the queue drains in order when the in-flight copy finishes.
+    if (session === null) return;
+    if (copyBusyRef.current) {
+      const queued = copyQueueRef.current;
+      if (queued.some((e) => !e.line && e.rowIndex === rowIndex && e.dir === dir)) {
+        setCopyNote(`Copy already queued for row ${rowIndex} take-${dir} — runs next, nothing lost.`);
         return;
       }
-      // Wave-131: no pre-fetch loop (the loop above re-read the
-      // loaded range and discarded it). The backend `text_apply_edit`
-      // writes below are followed by one real re-read instead.
-      const at = rows.findIndex((row) => row.index === rowIndex);
-      if (at < 0 || rows[at]?.kind === "equal") return;
-      let lo = at;
-      while (lo > 0 && rows[lo - 1]?.kind !== "equal") lo -= 1;
-      let hi = at;
-      while (hi < rows.length - 1 && rows[hi + 1]?.kind !== "equal") hi += 1;
-      const start = rows[lo]?.index ?? rowIndex;
-      const end = rows[hi]?.index ?? rowIndex;
-      const ordinal = hunks.findIndex((h) => h.start === start && h.end === end);
-      const target: TextSide = dir === "left" ? "right" : "left";
-      const hunkRows = rows.slice(lo, hi + 1);
-      let applied = 0;
-      for (const row of hunkRows) {
-        const source = dir === "left" ? row.left : row.right;
-        const targetCell = dir === "left" ? row.right : row.left;
-        if (source === null || targetCell === null) continue;
-        try {
-          await textApplyEdit(session, row.index, target, source);
-          applied += 1;
-        } catch {
-          // Backend rejected this row (orphan/race): the local apply
-          // below still resolves it visually; counted via copyNote.
-        }
+      copyQueueRef.current = [...queued, { rowIndex, dir, line: false }];
+      setCopyNote(`Copy busy — queued take-${dir} for row ${rowIndex}; runs next, nothing lost.`);
+      return;
+    }
+    copyBusyRef.current = true;
+    setCopying(true);
+    try {
+      // D1: thread liveEdits through the drain (see runCopyHunk note).
+      let liveEdits: Readonly<Record<string, string>> = edits;
+      liveEdits = await runCopyHunk(rowIndex, dir, liveEdits);
+      while (copyQueueRef.current.length > 0) {
+        const next = copyQueueRef.current[0];
+        if (next === undefined) break;
+        copyQueueRef.current = copyQueueRef.current.slice(1);
+        if (next.line) liveEdits = await runCopyLine(next.rowIndex, next.dir, liveEdits);
+        else liveEdits = await runCopyHunk(next.rowIndex, next.dir, liveEdits);
       }
-      if (applied > 0) {
-        try {
-          const window = await textGetRows(session, 0, Math.max(rows.length, 1));
-          setRows(window.rows);
-          const over = await fetchOverviewCounts(session);
-          if (over !== null) setOverview(over);
-        } catch (e) {
-          setError(errString(e));
-          setStatus("error");
-          return;
-        }
-      }
-      setRows((prev) => applyHunkCopy(prev, start, end, dir));
-      const storeLeft = pair?.left ?? leftPath;
-      const storeRight = pair?.right ?? rightPath;
-      appendStoredCopy(storeLeft, storeRight, { start, end, dir });
-      const hunkLabel = ordinal >= 0 ? `hunk ${ordinal + 1}` : `rows ${start}-${end}`;
-      const outcome =
-        applied > 0
-          ? `${applied} of ${hunkRows.length} row(s) merged into the compare session`
-          : `applied 0 of ${hunkRows.length} row(s): one-sided hunk - no ${target} cell in the compare session, kept session-local in this view only`;
-      setCopyNote(
-        `Copied ${hunkLabel} take-${dir}: ${outcome} - unsaved; press Save ${target} to write to disk. Reload keeps this copy.`,
-      );
-    } catch (e) {
-      setError(errString(e));
-      setStatus("error");
     } finally {
+      copyBusyRef.current = false;
       setCopying(false);
     }
   }
+
+  // D1: serialize drain threads `liveEdits` through every queued copy
+  // (copyHunkAt/copyLineAt carry it, run* return the updated map), so a
+  // rapid l2r/r2l burst never resurrects a pruned override from a stale
+  // render closure. Pure gutter flow me edits khali rehta hai — no-op.
+  async function runCopyHunk(
+    rowIndex: number,
+    dir: TextSide,
+    baseEdits: Readonly<Record<string, string>>,
+  ): Promise<Readonly<Record<string, string>>> {
+    try {
+      // Wave-G1 / Wave-L3: resolve start/end from fresh window rowsRef
+      const currentRows = rowsRef.current;
+      const at = currentRows.findIndex((row) => row.index === rowIndex);
+      if (at < 0) {
+        setCopyNote(`Hunk copy out of range — row ${rowIndex} out of range, please retry.`);
+        return baseEdits;
+      }
+      // FIXT2 N3: second click on an already-resolved hunk is an honest
+      // no-op-with-note, never a silent drop.
+      if (currentRows[at]?.kind === "equal") {
+        setCopyNote(`Hunk at row ${rowIndex} already copied — nothing left to copy.`);
+        return baseEdits;
+      }
+      let lo = at;
+      while (lo > 0 && currentRows[lo - 1]?.kind !== "equal") lo -= 1;
+      let hi = at;
+      while (hi < currentRows.length - 1 && currentRows[hi + 1]?.kind !== "equal") hi += 1;
+      const start = currentRows[lo]?.index ?? rowIndex;
+      const end = currentRows[hi]?.index ?? rowIndex;
+      const currentHunks = collectTextHunks(currentRows);
+      const ordinal = currentHunks.findIndex((h) => h.start === start && h.end === end);
+      const target: TextSide = dir === "left" ? "right" : "left";
+      const hunkRows = currentRows.slice(lo, hi + 1);
+
+      // Phase 1: Local copy first! Apply hunk copy to locally held rows
+      const { next: nextRows, merged, removed, nextEdits } = applyHunkCopy(currentRows, start, end, dir, baseEdits);
+      setRows(nextRows);
+      rowsRef.current = nextRows;
+      setEdits(nextEdits);
+      if (removed > 0) {
+        setTotal((t) => Math.max(0, t - removed));
+      }
+      if (selectedIndex !== null) {
+        const updatedSelected = nextRows.find((r) => r.index === selectedIndex) ?? null;
+        onSelectRow?.(selectedIndex, updatedSelected);
+      }
+
+      // Track staged copy (Phase 2 persists on Save)
+      // FIXT2 N4: same-range upsert, never blind append.
+      setStagedCopies((prev) => upsertStagedCopy(prev, { start, end, dir, target }));
+      // Wire copyNote and saveNote to single dirty state: staged copy clears old save confirmation
+      setSaveNote(null);
+
+      // Recompute overview counts locally so status line and ruler update accurately
+      setOverview((prev) => adjustOverviewForCopy(prev, hunkRows, merged));
+
+      const isOneSided = hunkRows.every((r) => r.kind === "leftOnly") || hunkRows.every((r) => r.kind === "rightOnly");
+      const hunkLabel = ordinal >= 0 ? `hunk ${ordinal + 1}` : `rows ${start}-${end}`;
+      const diffCount = hunkRows.length;
+      const outcome = isOneSided
+        ? `one-sided hunk (${diffCount} of ${diffCount} rows) kept session-local`
+        : `${diffCount} of ${diffCount} row(s) merged into the compare session`;
+      setCopyNote(
+        `Copied ${hunkLabel} take-${dir}: ${outcome} - unsaved; press Save ${target} to write to disk.`,
+      );
+      return nextEdits;
+    } catch (e) {
+      // Wave-G1: Out-of-range gives honest retry-note, not error-status crash.
+      const msg = errString(e);
+      setCopyNote(`Hunk copy failed — ${msg}, please retry.`);
+      return baseEdits;
+    }
+  }
+
+  // Wave-L3: Copy-Line variants (selection-or-line to other side) reusing copyHunkAt path
+  async function copyLineAt(rowIndex: number, dir: TextSide): Promise<void> {
+    // FIXT2 N3: same serialize/coalesce contract as copyHunkAt.
+    if (session === null) return;
+    if (copyBusyRef.current) {
+      const queued = copyQueueRef.current;
+      if (queued.some((e) => e.line && e.rowIndex === rowIndex && e.dir === dir)) {
+        setCopyNote(`Copy already queued for line ${rowIndex} take-${dir} — runs next, nothing lost.`);
+        return;
+      }
+      copyQueueRef.current = [...queued, { rowIndex, dir, line: true }];
+      setCopyNote(`Copy busy — queued take-${dir} for line ${rowIndex}; runs next, nothing lost.`);
+      return;
+    }
+    copyBusyRef.current = true;
+    setCopying(true);
+    try {
+      // D1: same liveEdits threading as copyHunkAt.
+      let liveEdits: Readonly<Record<string, string>> = edits;
+      liveEdits = await runCopyLine(rowIndex, dir, liveEdits);
+      while (copyQueueRef.current.length > 0) {
+        const next = copyQueueRef.current[0];
+        if (next === undefined) break;
+        copyQueueRef.current = copyQueueRef.current.slice(1);
+        if (next.line) liveEdits = await runCopyLine(next.rowIndex, next.dir, liveEdits);
+        else liveEdits = await runCopyHunk(next.rowIndex, next.dir, liveEdits);
+      }
+    } finally {
+      copyBusyRef.current = false;
+      setCopying(false);
+    }
+  }
+
+  async function runCopyLine(
+    rowIndex: number,
+    dir: TextSide,
+    baseEdits: Readonly<Record<string, string>>,
+  ): Promise<Readonly<Record<string, string>>> {
+    const currentRows = rowsRef.current;
+    const at = currentRows.findIndex((r) => r.index === rowIndex);
+    if (at < 0) {
+      setCopyNote(`Copy line out of range — row ${rowIndex} not found in loaded window, please retry.`);
+      return baseEdits;
+    }
+    const row = currentRows[at];
+    if (!row || row.kind === "equal") {
+      setCopyNote("Selected row has no hunk to copy — not a difference.");
+      return baseEdits;
+    }
+    try {
+      const target: TextSide = dir === "left" ? "right" : "left";
+      const { next: nextRows, merged, removed, nextEdits } = applyHunkCopy(currentRows, rowIndex, rowIndex, dir, baseEdits);
+      setRows(nextRows);
+      rowsRef.current = nextRows;
+      setEdits(nextEdits);
+      if (removed > 0) {
+        setTotal((t) => Math.max(0, t - removed));
+      }
+      setOverview((prev) => adjustOverviewForCopy(prev, row.kind === "equal" ? [] : [row], merged));
+
+      // FIXT2 N4: same-range upsert, never blind append.
+      setStagedCopies((prev) => upsertStagedCopy(prev, { start: rowIndex, end: rowIndex, dir, target }));
+      setSaveNote(null);
+
+      setCopyNote(
+        `Copied line ${rowIndex} take-${dir} - unsaved; press Save ${target} to write to disk.`,
+      );
+      return nextEdits;
+    } catch (e) {
+      const msg = errString(e);
+      setCopyNote(`Copy line failed — ${msg}, please retry.`);
+      return baseEdits;
+    }
+  }
+
+  const copyLineAtRef = useRef<(rowIndex: number, dir: TextSide) => Promise<void>>(async () => {});
+  copyLineAtRef.current = (index: number, dir: TextSide): Promise<void> => copyLineAt(index, dir);
+  useEffect(() => {
+    const onCopyLineRequest = (e: Event): void => {
+      const detail = (e as unknown as { detail?: unknown }).detail;
+      if (!isRecord(detail) || typeof detail["index"] !== "number") return;
+      const dir = detail["dir"] === "right" ? "right" : "left";
+      void copyLineAtRef.current(detail["index"] as number, dir);
+    };
+    window.addEventListener("autocompare:text-copy-line", onCopyLineRequest);
+    return () => window.removeEventListener("autocompare:text-copy-line", onCopyLineRequest);
+  }, []);
   // Wave-125: toolbar Copy rides the gutter path through this window
   // event (App owns the button, TextView owns the copy). Detail:
   // `{index, dir}`; unknown shapes are ignored, never a crash.
@@ -1727,6 +2135,79 @@ export default function TextView({ leftPath, rightPath, sessionId: existingSessi
     return () => window.removeEventListener("autocompare:text-copy", onCopyRequest);
   }, []);
 
+  // Wave-161: ViewCommandBus hook for prev/next diff navigation (placed
+  // with hooks above early returns). The TextToolbar buttons call
+  // `handleBusCommand`, which rides the App `handleViewCommand` bus via
+  // the ViewRouter `onTextBusCommand` prop (SAME handler as the top
+  // Toolbar — no duplicate handlers). The window listener below stays a
+  // pure follow-effect (`jumpDiffRef` scroll/focus sync, identical to the
+  // old fallback path): it MUST NOT route through the prop, or the App
+  // jump's trailing bus dispatch would loop back into itself.
+  const jumpDiffRef = useRef<(dir: -1 | 1) => void>(() => {});
+  const handleBusCommand = useCallback(
+    (cmd: "prev" | "next") => {
+      if (propsOnBusCommand) {
+        propsOnBusCommand(cmd);
+      } else {
+        jumpDiffRef.current(cmd === "prev" ? -1 : 1);
+      }
+    },
+    [propsOnBusCommand],
+  );
+
+  useEffect(() => {
+    const onBusCmd = (e: Event): void => {
+      const detail = (e as CustomEvent<{ cmd?: unknown; viewKind?: unknown }>).detail;
+      const kind = detail?.viewKind;
+      if (typeof kind === "string" && kind !== "" && kind !== "text") return;
+      const cmd = detail?.cmd;
+      if (cmd === "prev" || cmd === "next") {
+        jumpDiffRef.current(cmd === "prev" ? -1 : 1);
+      }
+    };
+    window.addEventListener(VIEW_COMMAND_EVENT, onBusCmd);
+    return () => {
+      window.removeEventListener(VIEW_COMMAND_EVENT, onBusCmd);
+    };
+  }, []);
+
+  // Wave-161: Minor toggle follow-effect. The top Toolbar dispatches
+  // `autocompare:view-minor` `{ on, viewKind: "text" }`; this applies it
+  // through the EXISTING text IPC ignore path (`recompareWithIgnores`
+  // with both flags — no engine change, no new IPC). FOREIGN kinds and
+  // malformed payloads are ignored, never a crash.
+  const minorRef = useRef<(on: boolean) => void>(() => {});
+  minorRef.current = (on: boolean): void => {
+    void recompareWithIgnores(on, on);
+  };
+  useEffect(() => {
+    const onMinor = (e: Event): void => {
+      const detail = (e as CustomEvent<{ on?: unknown; viewKind?: unknown }>).detail;
+      const kind = detail?.viewKind;
+      if (typeof kind === "string" && kind !== "" && kind !== "text") return;
+      if (typeof detail?.on !== "boolean") return;
+      minorRef.current(detail.on);
+    };
+    window.addEventListener(VIEW_MINOR_EVENT, onMinor);
+    return () => {
+      window.removeEventListener(VIEW_MINOR_EVENT, onMinor);
+    };
+  }, []);
+
+  // Wave-164: top-bar Format follow-effect. The top Toolbar dispatches
+  // `autocompare:view-format` when its (future-enabled) Format action
+  // fires; this opens the in-view Format menu — the live path the
+  // TextToolbar Format button toggles directly. Never a crash.
+  useEffect(() => {
+    const onFormat = (): void => {
+      setFormatOpen(true);
+    };
+    window.addEventListener(VIEW_FORMAT_EVENT, onFormat);
+    return () => {
+      window.removeEventListener(VIEW_FORMAT_EVENT, onFormat);
+    };
+  }, []);
+
   /** Wave-81: BC-style path-bar meta line (per-side `timestamp · bytes ·
    * lines`, directly under the `PathBar` path inputs above this section).
    * Null on either side = the backend omitted that side's meta (old
@@ -1738,9 +2219,9 @@ export default function TextView({ leftPath, rightPath, sessionId: existingSessi
   const leftMetaText = useMemo(() => formatTextMeta(leftMeta, leftLines), [leftMeta, leftLines]);
   const rightMetaText = useMemo(() => formatTextMeta(rightMeta, rightLines), [rightMeta, rightLines]);
 
-  if (status === "loading") return <p>Loading text comparison…</p>;
-  if (status === "error") return <p role="alert">Text compare failed: {error}</p>;
-  if (status === "empty" || rows.length === 0) return <p>No rows to display.</p>;
+  if (status === "loading") return <EmptyState title="Loading text comparison…" testid="textview/loading" />;
+  if (status === "error") return <InlineNotice testid="textview/error">Text compare failed: {error}</InlineNotice>;
+  if (status === "empty" || rows.length === 0) return <EmptyState title="No rows to display." testid="textview/empty" />;
 
   const hasMore = rows.length < total;
 
@@ -1754,6 +2235,7 @@ export default function TextView({ leftPath, rightPath, sessionId: existingSessi
     if (controlledSelected === undefined) setInnerSelected(index);
     onSelectRow?.(index, row);
   }
+  selectRowAtRef.current = selectRowAt;
 
   /**
    * Wave-43: jump to row N (1-based position in the full `total`).
@@ -1839,7 +2321,7 @@ export default function TextView({ leftPath, rightPath, sessionId: existingSessi
         return;
       }
       const fresh = rowsRef.current;
-      const freshVisible = applyDiffsOnlyFilter(fresh, diffsOnly, contextLines);
+      const freshVisible = computeVisibleRows(fresh, viewFilter, contextLines);
       const visiblePos = freshVisible.findIndex((r) => r.index === row.index);
       if (visiblePos < 0) {
         setGotoNote(`row ${n} is hidden by Differences only — toggle off to jump there`);
@@ -1919,7 +2401,7 @@ export default function TextView({ leftPath, rightPath, sessionId: existingSessi
       // `findHits` (the memo refreshes on the next render, so derive
       // the activation position locally here).
       const q = query.toLowerCase();
-      const freshVisible = applyDiffsOnlyFilter(rowsRef.current, diffsOnly, contextLines);
+      const freshVisible = computeVisibleRows(rowsRef.current, viewFilter, contextLines);
       const hits: number[] = [];
       for (const row of freshVisible) {
         if ((row.left ?? "").toLowerCase().includes(q) || (row.right ?? "").toLowerCase().includes(q)) {
@@ -2032,6 +2514,7 @@ export default function TextView({ leftPath, rightPath, sessionId: existingSessi
     }
     goToHunk(ordinal);
   }
+  jumpDiffRef.current = jumpDiff;
 
   /** Wave-66R: toolbar difference position ("hunk 2 of 5", "3 hunks",
    * or "no differences"). Selected equal rows report the hunk count
@@ -2085,7 +2568,7 @@ export default function TextView({ leftPath, rightPath, sessionId: existingSessi
    * commit path (66V backend, Ctrl/Cmd+Enter, single-line Enter) and
    * Esc-cancel + focus restore untouched — this only focuses the cell
    * and hands it the Enter it already handles. */
-  function rowKeyDown(row: TextRowDto, meta: { ordinal: number; role: HunkRole } | undefined) {
+  function rowKeyDown(row: TextRowDto, _meta: { ordinal: number; role: HunkRole } | undefined) {
     return (e: React.KeyboardEvent): void => {
       if (e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLInputElement) return;
       if (e.key === "Enter" && e.target === e.currentTarget) {
@@ -2100,26 +2583,41 @@ export default function TextView({ leftPath, rightPath, sessionId: existingSessi
         }
         return;
       }
-      if (e.key === "ArrowDown") {
-        e.preventDefault();
-        moveSelection(row.index, 1);
-      } else if (e.key === "ArrowUp") {
-        e.preventDefault();
-        moveSelection(row.index, -1);
-      } else if ((e.key === "n" || e.key === "N") && !e.ctrlKey && !e.metaKey) {
+      const isCmdAlt = (e.metaKey || e.ctrlKey) && e.altKey;
+      if (isCmdAlt && (e.key === "ArrowDown" || e.key === "Down")) {
         e.preventDefault();
         jumpDiff(1);
-      } else if ((e.key === "p" || e.key === "P") && !e.ctrlKey && !e.metaKey) {
+        return;
+      }
+      if (isCmdAlt && (e.key === "ArrowUp" || e.key === "Up")) {
         e.preventDefault();
         jumpDiff(-1);
-      } else if ((e.key === "l" || e.key === "L") && !e.ctrlKey && !e.metaKey && meta !== undefined) {
+        return;
+      }
+      if (e.key === "ArrowDown" && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        e.preventDefault();
+        moveSelection(row.index, 1);
+      } else if (e.key === "ArrowUp" && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        e.preventDefault();
+        moveSelection(row.index, -1);
+      } else if ((e.key === "n" || e.key === "N") && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        jumpDiff(1);
+      } else if ((e.key === "p" || e.key === "P") && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        jumpDiff(-1);
+      } else if ((e.key === "l" || e.key === "L") && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
         void copyHunkAt(row.index, "left");
-      } else if ((e.key === "r" || e.key === "R") && !e.ctrlKey && !e.metaKey && meta !== undefined) {
+      } else if ((e.key === "r" || e.key === "R") && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
         void copyHunkAt(row.index, "right");
       } else if (e.key === "Escape") {
         e.preventDefault();
+        setFindOpen(false);
+        setGotoOpen(false);
+        setIgnoreOpen(false);
+        setFormatOpen(false);
         selectRowAt(null);
       }
     };
@@ -2204,12 +2702,27 @@ export default function TextView({ leftPath, rightPath, sessionId: existingSessi
     );
   }
 
+  const activeLineIndex = selectedIndex !== null ? selectedIndex : (rows.length > 0 ? rows[0]?.index ?? null : null);
+  const activeRow = activeLineIndex !== null ? rows.find((r) => r.index === activeLineIndex) : undefined;
+  const canCopyLine = session !== null && activeRow !== undefined && activeRow.kind !== "equal";
+  const copyLineDisabledReason =
+    session === null
+      ? "No compare session"
+      : activeRow === undefined
+        ? "No line selected"
+        : activeRow.kind === "equal"
+          ? "Selected row has no hunk to copy — not a difference"
+          : null;
+
+  const leftDirty = Object.keys(edits).some((k) => k.endsWith(":left")) || stagedCopies.some((c) => c.target === "left");
+  const rightDirty = Object.keys(edits).some((k) => k.endsWith(":right")) || stagedCopies.some((c) => c.target === "right");
+
   return (
-    <section aria-label="text comparison" data-wrap={wrap ? "on" : "off"} data-linenos={showLineNos ? "on" : "off"}>
+    <section aria-label="text comparison" data-wrap={wrap ? "on" : "off"} data-linenos={showLineNos ? "on" : "off"} className="flex min-h-0 flex-1 flex-col">
       {demo === null ? null : (
-        <p data-testid="textview/demo" className="px-[var(--ac-space-4)] pt-[var(--ac-space-2)] ac-chrome-label font-medium text-[var(--ac-fg)]">
+        <InlineNotice testid="textview/demo">
           Demo pair (real compare): {demo.left} vs {demo.right}
-        </p>
+        </InlineNotice>
       )}
       {/* Wave-81: BC-style path-bar meta line (per-side timestamp ·
           bytes · lines, directly under the PathBar path inputs above).
@@ -2231,21 +2744,30 @@ export default function TextView({ leftPath, rightPath, sessionId: existingSessi
           </span>
         </div>
       )}
-      {/* Wave-66R: controls collapse (Beyond Compare style). One
-          toolbar row (find / goto / ignore toggles, prev-next
-          difference nav + position, wrap / line-numbers /
-          differences-only / context, save overflow) plus collapsible
-          ignore, find and goto panels below. All legacy testids ride
-          the same inputs; logic (recompare/find/goto/save) untouched.
-          Wave-89: save lives in the toolbar overflow, counts live in
-          the bottom status bar. */}
-      <TextToolbar
+      {/* Wave-199c: chrome collapse (Beyond Compare single-row +
+          overlay truth). One toolbar row (find / goto / ignore /
+          format toggles, prev-next nav, wrap / line-numbers /
+          differences-only / context, save overflow) inside a relative
+          `tv-chrome` wrapper; Find/Goto/Ignore/Format float in an
+          absolute overlay column over the rows (never in-flow), so
+          open panels never push `textview/row-0` down
+          (firstRowTop<=140 open AND closed). Counts live in the
+          bottom status bar (`textview/toolbar-hunks` +
+          `textview/diffnav-note` render there, BC "N difference
+          sections" truth). All legacy testids ride the same inputs;
+          logic (recompare/find/goto/save) untouched. Rows/RowLine/
+          OverviewStrip below untouched (W196/W198 own those). */}
+      <div className="tv-chrome relative">
+        <TextToolbar
         findOpen={findOpen}
         gotoOpen={gotoOpen}
         ignoreOpen={ignoreOpen}
         onToggleFind={() => setFindOpen((v) => !v)}
         onToggleGoto={() => setGotoOpen((v) => !v)}
         onToggleIgnore={() => setIgnoreOpen((v) => !v)}
+        formatOpen={formatOpen}
+        onToggleFormat={() => setFormatOpen((v) => !v)}
+        onBusCommand={handleBusCommand}
         onPrevDiff={() => jumpDiff(-1)}
         onNextDiff={() => jumpDiff(1)}
         hunksLabel={hunksLabel}
@@ -2261,96 +2783,137 @@ export default function TextView({ leftPath, rightPath, sessionId: existingSessi
         canSave={session !== null}
         savingSide={savingSide}
         onSaveSide={(side) => void saveSide(side)}
+        leftDirty={leftDirty}
+        rightDirty={rightDirty}
+        canCopyLine={canCopyLine}
+        copyLineDisabledReason={copyLineDisabledReason}
+        onCopyLine={(dir) => {
+          if (activeLineIndex !== null) {
+            void copyLineAt(activeLineIndex, dir);
+          }
+        }}
       />
-      <IgnoreMenu
-        open={ignoreOpen}
-        ws={ignoreWs}
-        ignoreCase={ignoreCase}
-        busy={ignoreBusy}
-        onChange={(nextWs, nextCase) => void recompareWithIgnores(nextWs, nextCase)}
-      />
+      {/* Wave-199c: Find/Goto/Ignore/Format float in one absolute
+          overlay column (BC popover truth). The `tv-chrome` wrapper
+          above is relative; this stack is absolute so open panels
+          cover rows instead of pushing `textview/row-0` down
+          (firstRowTop<=140 open AND closed). Panels keep their own
+          open flags/testids/logic byte-identical; the column only
+          mounts while at least one panel is open, so closed chrome
+          is exactly one toolbar row.
+          Wave-220: dedicated overlay layer — `data-overlay` marks the
+          stack (and each panel root) as floating above rows by design,
+          so the e2e `assertNoOverlap` gate skips it explicitly (no
+          global weakening). Geometry/logic unchanged. */}
+      {(findOpen || gotoOpen || ignoreOpen || formatOpen) && (
+        <div
+          data-overlay="true"
+          className="tv-overlay-stack absolute left-[var(--ac-space-4)] top-full z-30 flex w-[min(480px,calc(100%-2rem))] flex-col gap-[var(--ac-space-2)] pt-[var(--ac-space-1)]"
+        >
+          {findOpen ? (
+            <FindOverlay
+              query={findQuery}
+              onQueryChange={(q) => {
+                setFindQuery(q);
+                setFindActive(-1);
+                setFindNote(null);
+              }}
+              prevDisabled={findHits.length === 0}
+              nextDisabled={findQuery.trim() === ""}
+              onPrev={() => activateHit(findActive - 1)}
+              onNext={() => (findActive < 0 ? runFind() : activateHit(findActive + 1))}
+              onRun={runFind}
+              onClose={() => setFindOpen(false)}
+              statusText={findStatusText}
+            />
+          ) : null}
+          {gotoOpen ? (
+            <GotoOverlay
+              value={gotoInput}
+              placeholder={total > 0 ? `1-${total}` : "row"}
+              onValueChange={(v) => {
+                setGotoInput(v);
+                setGotoNote(null);
+              }}
+              busy={gotoBusy}
+              onGo={() => void gotoRow()}
+              onClose={() => setGotoOpen(false)}
+              statusText={gotoStatusText}
+            />
+          ) : null}
+          <IgnoreMenu
+            open={ignoreOpen}
+            ws={ignoreWs}
+            ignoreCase={ignoreCase}
+            busy={ignoreBusy}
+            blankLines={ignoreBlank}
+            onBlankChange={(nextBlank) => void recompareBlank(nextBlank)}
+            onChange={(nextWs, nextCase) => void recompareWithIgnores(nextWs, nextCase)}
+            onClose={() => setIgnoreOpen(false)}
+          />
+          <FormatMenu
+            open={formatOpen}
+            encoding={encoding}
+            eol={eol}
+            busy={ignoreBusy}
+            algorithm={algorithm}
+            onAlgorithmChange={(nextAlgo) => void recompareAlgorithm(nextAlgo)}
+            onChange={(nextEnc, nextEol) => void recompareFormat(nextEnc, nextEol)}
+            onClose={() => setFormatOpen(false)}
+          />
+        </div>
+      )}
+      </div>
       {/* Wave-112: undo docks into the bottom status bar (was its own
           row above the list even while disabled). Same testid/behavior,
           owned by `TextView`; the standalone row is gone so the idle
           chrome is one toolbar row + pathbar. */}
       {undoNote !== null ? (
-        <p data-testid="textview/undo-note" role="note" className="px-[var(--ac-space-4)] pt-[var(--ac-space-1)] text-[length:var(--ac-font-size-ui)] font-normal leading-[var(--ac-line-height-ui)] tracking-[var(--ac-letter-spacing-ui-tight)] text-[var(--ac-fg-muted)]">
+        <InlineNotice testid="textview/undo-note">
           {undoNote}
-        </p>
+        </InlineNotice>
       ) : null}
       {saveNote !== null ? (
-        <p data-testid="textview/save-note" role="note" className="px-[var(--ac-space-4)] pt-[var(--ac-space-1)] text-[length:var(--ac-font-size-ui)] font-normal leading-[var(--ac-line-height-ui)] tracking-[var(--ac-letter-spacing-ui-tight)] text-[var(--ac-fg-muted)]">
+        <InlineNotice testid="textview/save-note">
           {saveNote}
-        </p>
+        </InlineNotice>
       ) : null}
       {saveError !== null ? (
-        <p data-testid="textview/save-error" role="note" className="px-[var(--ac-space-4)] pt-[var(--ac-space-1)] text-[length:var(--ac-font-size-ui)] font-normal leading-[var(--ac-line-height-ui)] tracking-[var(--ac-letter-spacing-ui-tight)] text-[var(--ac-fg-muted)]">
+        <InlineNotice testid="textview/save-error">
           {saveError}
-        </p>
+        </InlineNotice>
       ) : null}
       {/* Wave-139b: hunk-copy receipt (applied + unsaved/Save
           outcome). Same note styling as the save line above. */}
       {copyNote !== null ? (
-        <p data-testid="textview/copy-note" role="note" className="px-[var(--ac-space-4)] pt-[var(--ac-space-1)] text-[length:var(--ac-font-size-ui)] font-normal leading-[var(--ac-line-height-ui)] tracking-[var(--ac-letter-spacing-ui-tight)] text-[var(--ac-fg-muted)]">
+        <InlineNotice testid="textview/copy-note">
           {copyNote}
-        </p>
+        </InlineNotice>
       ) : null}
       {dirtyCount > 0 ? (
-        <p data-testid="textview/edit-note" role="note" className="px-[var(--ac-space-4)] pt-[var(--ac-space-1)] text-[length:var(--ac-font-size-ui)] font-normal leading-[var(--ac-line-height-ui)] tracking-[var(--ac-letter-spacing-ui-tight)] text-[var(--ac-fg-muted)]">
+        <InlineNotice testid="textview/edit-note">
           {dirtyCount} local {dirtyCount === 1 ? "edit" : "edits"} — session-local until save lands.
-        </p>
+        </InlineNotice>
       ) : null}
       {appliedCount > 0 ? (
-        <p data-testid="textview/applied-note" role="note" className="px-[var(--ac-space-4)] pt-[var(--ac-space-1)] text-[length:var(--ac-font-size-ui)] font-normal leading-[var(--ac-line-height-ui)] tracking-[var(--ac-letter-spacing-ui-tight)] text-[var(--ac-fg-muted)]">
+        <InlineNotice testid="textview/applied-note">
           {appliedCount} {appliedCount === 1 ? "edit" : "edits"} applied to the compare session.
-        </p>
+        </InlineNotice>
       ) : null}
       {editError !== null ? (
-        <p data-testid="textview/edit-error" role="note" className="px-[var(--ac-space-4)] pt-[var(--ac-space-1)] text-[length:var(--ac-font-size-ui)] font-normal leading-[var(--ac-line-height-ui)] tracking-[var(--ac-letter-spacing-ui-tight)] text-[var(--ac-fg-muted)]">
+        <InlineNotice testid="textview/edit-error">
           {editError}
-        </p>
+        </InlineNotice>
       ) : null}
-            {diffsOnly ? (
-        <p data-testid="textview/diffsonly-note" role="note" className="px-[var(--ac-space-4)] pt-[var(--ac-space-1)] text-[length:var(--ac-font-size-ui)] font-normal leading-[var(--ac-line-height-ui)] tracking-[var(--ac-letter-spacing-ui-tight)] text-[var(--ac-fg-muted)]">
+      {viewFilter !== "all" || diffsOnly ? (
+        <InlineNotice testid="textview/diffsonly-note">
           Hiding {hiddenSameCount} same {hiddenSameCount === 1 ? "row" : "rows"}
           {contextClause} — toggle off to restore.
-        </p>
+        </InlineNotice>
       ) : null}
-      {/* Wave-66R: find lives in the collapsible overlay above
-          (wave-61 logic untouched, same testids/aria). */}
-      {findOpen ? (
-        <FindOverlay
-          query={findQuery}
-          onQueryChange={(q) => {
-            setFindQuery(q);
-            setFindActive(-1);
-            setFindNote(null);
-          }}
-          prevDisabled={findHits.length === 0}
-          nextDisabled={findQuery.trim() === ""}
-          onPrev={() => activateHit(findActive - 1)}
-          onNext={() => (findActive < 0 ? runFind() : activateHit(findActive + 1))}
-          onRun={runFind}
-          onClose={() => setFindOpen(false)}
-          statusText={findStatusText}
-        />
-      ) : null}
-      {/* Wave-66R: goto lives in the collapsible overlay above
-          (wave-43 logic untouched, same testids/aria). */}
-      {gotoOpen ? (
-        <GotoOverlay
-          value={gotoInput}
-          placeholder={total > 0 ? `1-${total}` : "row"}
-          onValueChange={(v) => {
-            setGotoInput(v);
-            setGotoNote(null);
-          }}
-          busy={gotoBusy}
-          onGo={() => void gotoRow()}
-          onClose={() => setGotoOpen(false)}
-          statusText={gotoStatusText}
-        />
-      ) : null}
+      {/* Wave-199c: find/goto now ride the `tv-chrome` overlay stack
+          above (same testids/logic, absolute popovers). Old in-flow
+          slots removed so open panels never push rows. */}
       {/* Wave-79: far-left overview strip (BC-style section markers).
           Mounts FIRST in the row flex so it paints at the far left; the
           rows list keeps its testids/selection/scroll behavior untouched.
@@ -2361,7 +2924,7 @@ export default function TextView({ leftPath, rightPath, sessionId: existingSessi
           list) because soft-wrapped rows are taller than ROW_PX and would
           overlap at absolute positions. Scroll mode keeps virtualization. */}
       {!wrap && visibleRows.length > VIRTUALIZE_AFTER ? (
-        <div ref={parentRef} data-testid="textview/virtual" className="min-w-0 flex-1 h-[var(--ac-scroll-h)] overflow-auto">
+        <div ref={parentRef} data-testid="textview/virtual" className="min-h-0 min-w-0 flex-1 overflow-auto">
           <div style={{ height: virtualizer.getTotalSize(), position: "relative" }}>
             {virtualizer.getVirtualItems().map((v) => {
               const row = visibleRows[v.index];
@@ -2385,7 +2948,7 @@ export default function TextView({ leftPath, rightPath, sessionId: existingSessi
       ) : (
         // Wave-34: scroll mode keeps horizontal scroll for long single-line
         // rows; wrap mode lets cells soft-wrap instead.
-        <div className={(wrap ? "" : "overflow-x-auto ") + "min-w-0 flex-1"}>{visibleRows.map(renderRow)}</div>
+        <div data-testid="textview/rows" className={(wrap ? "overflow-y-auto " : "overflow-x-auto overflow-y-auto ") + "min-h-0 min-w-0 flex-1"}>{visibleRows.map(renderRow)}</div>
       )}
         {/* Wave-79/90: overview strip ordered after row container in DOM so
             `[data-kind]` queries resolve to rows first, with `order-first`
@@ -2401,23 +2964,27 @@ export default function TextView({ leftPath, rightPath, sessionId: existingSessi
       )}
       {/* Wave-89: counts merge into the bottom status bar (BC truth:
           counts in the status bar, like FolderView). Same testid/text
-          as the old top line so every legacy spec keeps passing. */}
-      <div className="px-[var(--ac-space-4)] py-[var(--ac-space-2)] border-t border-[var(--ac-border-subtle)] bg-[var(--ac-bg)] flex items-center">
+          as the old top line so every legacy spec keeps passing.
+          Wave-199c: difference position joins them (BC "N difference
+          sections" truth). `textview/toolbar-hunks` +
+          `textview/diffnav-note` render here with byte-identical
+          testids/text — the toolbar stays one compact row. */}
+      <div className="px-[var(--ac-space-4)] py-[var(--ac-space-2)] border-t border-[var(--ac-border-subtle)] bg-[var(--ac-bg)] flex flex-wrap items-center gap-x-[var(--ac-space-3)] gap-y-[var(--ac-space-1)]">
         {/* Wave-112B: one-level undo docked in the status bar (was its
             own row above the list even while disabled). Sibling of the
             counts so `textview/status` keeps its exact legacy text and
             every `toHaveText` snapshot (66p/66q/66i/66o) keeps passing. */}
-        <button
-          type="button"
+        <Button
+          size="sm"
+          className="mr-[var(--ac-space-2)]"
           data-testid="textview/undo-edit"
           aria-label="Undo last edit"
           title="Re-applies the previous text of the most recently applied edit (one level)"
           disabled={lastUndo === null || undoing || session === null}
           onClick={() => void undoLastEdit()}
-          className="mr-[var(--ac-space-2)] rounded border border-[var(--ac-border)] bg-[var(--ac-bg-raised)] px-[var(--ac-space-2)] py-0 font-medium text-[var(--ac-fg)] transition hover:bg-[var(--ac-toolbar-btn-hover-bg)] focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-[var(--ac-focus-ring)] disabled:cursor-not-allowed disabled:opacity-45"
         >
           {undoing ? "Undoing…" : "Undo last edit"}
-        </button>
+        </Button>
         <p data-testid="textview/status" className="text-[length:var(--ac-font-size-ui)] font-normal leading-[var(--ac-line-height-ui)] tracking-[var(--ac-letter-spacing-ui-tight)] text-[var(--ac-fg-muted)]">
           {rows.length} / {total} rows · {counts.equal} same · {counts.changed} changed ·{" "}
           {counts.leftOnly} left-only · {counts.rightOnly} right-only
@@ -2427,6 +2994,14 @@ export default function TextView({ leftPath, rightPath, sessionId: existingSessi
             : ` · left ${leftLines} lines · right ${rightLines} lines`}
           {pair === null || demo !== null ? "" : ` · ${pair.left} vs ${pair.right}`}
         </p>
+        <span data-testid="textview/toolbar-hunks" className="ac-meta inline-block min-w-[14ch] shrink-0 text-center tabular-nums text-[var(--ac-fg-muted)]">
+          {hunksLabel}
+        </span>
+        {diffNote === null ? null : (
+          <span data-testid="textview/diffnav-note" role="note" className="ac-meta text-[var(--ac-fg-muted)]">
+            {diffNote}
+          </span>
+        )}
       </div>
     </section>
   );

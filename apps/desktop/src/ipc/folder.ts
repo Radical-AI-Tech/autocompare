@@ -69,9 +69,49 @@ export interface FolderCancelDto {
   readonly cancelled: boolean;
 }
 
-/** Compare two folder trees; caches the result under a new snapshot id. */
-export function folderCompare(left: string, right: string): Promise<FolderCompareDto> {
-  return invoke<FolderCompareDto>("folder_compare", { left, right });
+/** Compare two folder trees; caches the result under a new snapshot id.
+ *
+ * `masks` is an optional BC-Rules style file-mask list (semicolon
+ * separated, `*`/`?` wildcards, `-` prefix excludes). `null`/omitted
+ * disables mask filtering; masks apply at compare time, before any
+ * `filter` used by `folderGetTree`.
+ *
+ * `contentCompare` maps to engine `FolderOptions.content_compare`
+ * (byte-compare same-size files; omitted/`false` = mtime/size fast
+ * path). `quickCompare` is the inverse alias (`true` = fast path);
+ * an explicit `contentCompare` wins. Both spellings ride the wire
+ * (camelCase + snake_case) like `textCompare`.
+ */
+export function folderCompare(
+  left: string,
+  right: string,
+  masks?: string | null,
+  contentCompare?: boolean | null,
+  quickCompare?: boolean | null,
+): Promise<FolderCompareDto> {
+  const hasContent =
+    contentCompare !== undefined && contentCompare !== null;
+  const hasQuick = quickCompare !== undefined && quickCompare !== null;
+  if (typeof window !== "undefined") {
+    (window as unknown as Record<string, unknown>)["__FOLDER_CONTENT_LAST__"] = {
+      contentCompare: hasContent ? contentCompare === true : false,
+      quickCompare: hasQuick ? quickCompare === true : false,
+    };
+  }
+  if (!hasContent && !hasQuick) {
+    return invoke<FolderCompareDto>("folder_compare", { left, right, masks: masks ?? null });
+  }
+  const cc = hasContent ? contentCompare === true : undefined;
+  const qq = hasQuick ? quickCompare === true : undefined;
+  return invoke<FolderCompareDto>("folder_compare", {
+    left,
+    right,
+    masks: masks ?? null,
+    contentCompare: cc,
+    content_compare: cc,
+    quickCompare: qq,
+    quick_compare: qq,
+  });
 }
 
 /** Fetch one `(start, limit)` window of snapshot entries. */
@@ -87,4 +127,38 @@ export function folderGetTree(
 /** Cancel an in-flight compare and/or evict its cached snapshot. */
 export function folderCancel(session: string): Promise<FolderCancelDto> {
   return invoke<FolderCancelDto>("folder_cancel", { session });
+}
+
+/** Rust mirror: `commands::folder::FolderActionReceipt`. */
+export interface FolderActionReceipt {
+  readonly session: string;
+  readonly relPath: string;
+  readonly action: string;
+  readonly bytesAffected: number;
+}
+
+/** Copies a single file or folder entry between sides (`"leftToRight"` | `"rightToLeft"`). */
+export function folderCopyEntry(
+  session: string,
+  relPath: string,
+  dir: "leftToRight" | "rightToLeft",
+): Promise<FolderActionReceipt> {
+  return invoke<FolderActionReceipt>("folder_copy_entry", {
+    session,
+    rel_path: relPath,
+    dir,
+  });
+}
+
+/** Deletes a single file or folder entry on `"left"` or `"right"`. */
+export function folderDeleteEntry(
+  session: string,
+  relPath: string,
+  side: "left" | "right",
+): Promise<FolderActionReceipt> {
+  return invoke<FolderActionReceipt>("folder_delete_entry", {
+    session,
+    rel_path: relPath,
+    side,
+  });
 }

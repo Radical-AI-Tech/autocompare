@@ -29,7 +29,8 @@ pub use grammar::{
     normalize_line, normalize_lines, strip_comments,
 };
 pub use image::{
-    PictureDiff, RgbaImage, decode_image, decode_png, diff_pictures, encode_png, picture_heatmap,
+    PictureDiff, PictureOptions, RgbaImage, decode_image, decode_png, diff_pictures,
+    diff_pictures_with_options, encode_png, picture_heatmap, picture_heatmap_with_options,
 };
 pub use table::{
     KeyRowDiff, Sheet, SheetDiff, SheetDiffStatus, Table, TableCompareOptions, TableKeyDiff,

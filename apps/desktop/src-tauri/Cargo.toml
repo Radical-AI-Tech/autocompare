@@ -22,6 +22,7 @@ autocompare-compare = { version = "0.5.0", path = "../../../crates/compare" }
 autocompare-diff = { version = "0.5.0", path = "../../../crates/diff" }
 autocompare-reports = { version = "0.5.0", path = "../../../crates/reports" }
 autocompare-sessions = { version = "0.5.0", path = "../../../crates/sessions" }
+autocompare-vfs = { version = "0.5.0", path = "../../../crates/vfs" }
 tauri = { version = "2", features = ["macos-private-api"] }
 tauri-plugin-dialog = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }

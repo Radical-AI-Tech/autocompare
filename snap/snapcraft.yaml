@@ -1,0 +1,23 @@
+name: autocompare
+version: '0.5.0'
+summary: Compare files and folders side by side
+description: AutoCompare desktop shell (Tauri v2) Linux snap wrapping the .deb bundle.
+grade: stable
+confinement: strict
+base: core24
+
+apps:
+  autocompare:
+    command: usr/bin/autocompare-desktop
+    extensions: [gnome]
+    plugs: [home, network, removable-media]
+
+parts:
+  autocompare:
+    plugin: nil
+    override-pull: |
+      craftctl default
+      dpkg-deb -x "${DEB_PATH:?set DEB_PATH to the locally built .deb}" "$CRAFT_PART_INSTALL/"
+    stage-packages:
+      - libwebkit2gtk-4.1-0
+      - libgtk-3-0
