@@ -977,14 +977,20 @@ impl GrammarRegistry {
             .map(GrammarPlugin::descriptor)
     }
 
-    /// Extracts the basename extension of `path` and resolves its [`GrammarPlugin`].
+    /// Extracts the basename extension of `path` (or its `#subpath` fragment) and resolves its [`GrammarPlugin`].
     #[must_use]
     pub fn plugin_for_path(&self, path: &str) -> Option<&dyn GrammarPlugin> {
         let clean = path.trim();
         if clean.is_empty() {
             return None;
         }
-        let base = clean.rsplit(['/', '\\']).next().unwrap_or(clean);
+        let logical = match clean.split_once('#') {
+            Some((_, frag)) if !frag.trim().trim_start_matches('/').is_empty() => {
+                frag.trim().trim_start_matches('/')
+            }
+            _ => clean,
+        };
+        let base = logical.rsplit(['/', '\\']).next().unwrap_or(logical);
         let (_, ext) = base.rsplit_once('.')?;
         self.plugin_for_extension(ext)
     }

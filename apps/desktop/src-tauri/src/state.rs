@@ -23,7 +23,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use autocompare_comparator_api::ComparatorRegistry;
-use autocompare_compare::{default_comparator_registry, default_format_plugin_registry};
+use autocompare_compare::default_comparator_registry;
 use autocompare_diff::default_grammar_registry;
 use autocompare_format_api::FormatPluginRegistry;
 use autocompare_grammar_api::GrammarRegistry;
@@ -119,7 +119,22 @@ impl AppState {
             comparators,
             grammars,
             default_vfs_plugin_registry(),
-            default_format_plugin_registry(),
+            crate::load_default_desktop_format_registry(),
+        )
+    }
+
+    /// Creates `AppState` auto-loading `autocompare.formats.toml` from `data_dir` (plus workspace/config).
+    #[must_use]
+    pub fn with_store_and_data_dir(
+        store: Box<dyn StorageBackend>,
+        data_dir: &std::path::Path,
+    ) -> Self {
+        Self::with_registries(
+            store,
+            default_comparator_registry(),
+            default_grammar_registry(),
+            default_vfs_plugin_registry(),
+            crate::load_desktop_format_registry(data_dir),
         )
     }
 
@@ -267,7 +282,38 @@ mod tests {
         );
         assert_eq!(state.vfs().len(), 4);
         assert!(state.vfs().supports("zip"));
-        assert_eq!(state.formats().len(), 1);
+        assert!(!state.formats().is_empty());
         assert!(state.formats().descriptor_for_path("app.json").is_some());
+    }
+
+    #[test]
+    fn app_state_auto_loads_formats_toml_from_data_dir() {
+        let dir =
+            std::env::temp_dir().join(format!("autocompare-appstate-fmt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let toml_path = dir.join(autocompare_compare::FORMATS_TOML_FILENAME);
+        assert!(
+            std::fs::write(
+                &toml_path,
+                "[[format]]\nname = \"Desktop INI\"\nextensions = [\"ini\"]\nkind = \"normalize_eol\"\nstrip_trailing_whitespace = true\n",
+            )
+            .is_ok()
+        );
+
+        let state = AppState::with_store_and_data_dir(Box::new(MemoryStore::new()), &dir);
+        assert!(
+            state
+                .formats()
+                .descriptor_for_path("settings.ini")
+                .is_some()
+        );
+        let out = state
+            .formats()
+            .convert("settings.ini", b"k = v   \r\n")
+            .ok()
+            .flatten();
+        assert_eq!(out, Some(b"k = v\n".to_vec()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

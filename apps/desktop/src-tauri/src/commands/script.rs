@@ -20,7 +20,7 @@ use std::time::Instant;
 
 use autocompare_compare::{
     FolderOptions, SyncDirection, SyncOptions, TextOptions, apply_sync,
-    compare_text_files_with_formats, plan_sync,
+    compare_text_uris_with_vfs_and_formats, plan_sync, vfs_uri_points_to_file,
 };
 use autocompare_format_api::FormatPluginRegistry;
 use autocompare_vfs_api::VfsPluginRegistry;
@@ -215,10 +215,13 @@ pub fn script_run_in(
                 };
                 let lp = Path::new(l);
                 let rp = Path::new(r);
-                if lp.is_dir()
-                    || rp.is_dir()
-                    || vfs_reg.is_virtual_or_scoped_uri(l)
-                    || vfs_reg.is_virtual_or_scoped_uri(r)
+                let both_vfs_files =
+                    vfs_uri_points_to_file(vfs_reg, l) && vfs_uri_points_to_file(vfs_reg, r);
+                if !both_vfs_files
+                    && (lp.is_dir()
+                        || rp.is_dir()
+                        || vfs_reg.is_virtual_or_scoped_uri(l)
+                        || vfs_reg.is_virtual_or_scoped_uri(r))
                 {
                     match folder_compare_in(
                         vfs_reg,
@@ -270,7 +273,8 @@ pub fn script_run_in(
                         convert_formats,
                         ..TextOptions::default()
                     };
-                    match compare_text_files_with_formats(lp, rp, &opts, formats_reg) {
+                    match compare_text_uris_with_vfs_and_formats(vfs_reg, formats_reg, l, r, &opts)
+                    {
                         Ok(res) => {
                             let diffs = res
                                 .script
@@ -439,12 +443,7 @@ pub fn script_run_in(
                     convert_formats,
                     ..TextOptions::default()
                 };
-                match compare_text_files_with_formats(
-                    Path::new(l),
-                    Path::new(r),
-                    &opts,
-                    formats_reg,
-                ) {
+                match compare_text_uris_with_vfs_and_formats(vfs_reg, formats_reg, l, r, &opts) {
                     Ok(res) => {
                         let mut body = format!(
                             "# Text Diff Report\n\n- Left: `{l}`\n- Right: `{r}`\n\n```diff\n"

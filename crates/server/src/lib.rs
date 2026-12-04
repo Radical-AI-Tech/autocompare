@@ -19,6 +19,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use autocompare_compare::{
+    FORMATS_TOML_FILENAME, FormatPluginRegistry, load_format_plugin_registry_from_paths,
+};
 use autocompare_store_api::{MemoryStore, StorageBackend};
 
 pub use http::{ServerConfig, SharedStore, handle_http_stream};
@@ -54,6 +57,44 @@ pub fn default_server_data_dir() -> PathBuf {
 #[must_use]
 pub fn default_server_store_path() -> PathBuf {
     default_server_data_dir().join("store.redb")
+}
+
+/// Collects candidate `autocompare.formats.toml` paths for `autocompare-server` in ascending
+/// precedence order: `<data_dir>/autocompare.formats.toml`, `<config_dir>/autocompare/autocompare.formats.toml`,
+/// `<cwd>/autocompare.formats.toml`, and `AUTOCOMPARE_FORMATS_CONFIG`.
+#[must_use]
+pub fn discover_server_format_config_paths(data_dir: &Path) -> Vec<PathBuf> {
+    let mut paths = vec![data_dir.join(FORMATS_TOML_FILENAME)];
+    if let Some(cfg_root) = dirs::config_dir() {
+        paths.push(cfg_root.join("autocompare").join(FORMATS_TOML_FILENAME));
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        paths.push(cwd.join(FORMATS_TOML_FILENAME));
+    }
+    if let Some(custom) = std::env::var_os("AUTOCOMPARE_FORMATS_CONFIG")
+        && !custom.is_empty()
+    {
+        paths.push(PathBuf::from(custom));
+    }
+    paths
+}
+
+/// Loads a [`FormatPluginRegistry`] seeded with built-ins plus any discovered `autocompare.formats.toml`
+/// rules under `data_dir`, OS app config dir, workspace cwd, or `AUTOCOMPARE_FORMATS_CONFIG`.
+#[must_use]
+pub fn load_server_format_registry(data_dir: &Path) -> FormatPluginRegistry {
+    let paths = discover_server_format_config_paths(data_dir);
+    let (reg, warnings) = load_format_plugin_registry_from_paths(&paths);
+    for warning in warnings {
+        eprintln!("server: format config warning: {warning}");
+    }
+    reg
+}
+
+/// Loads the default server [`FormatPluginRegistry`] using [`default_server_data_dir`].
+#[must_use]
+pub fn load_default_server_format_registry() -> FormatPluginRegistry {
+    load_server_format_registry(&default_server_data_dir())
 }
 
 /// Opens a persistent [`StorageBackend`] under `data_dir` (when `store-redb` is enabled)

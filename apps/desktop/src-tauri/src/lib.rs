@@ -15,7 +15,9 @@ pub mod state;
 use std::path::{Path, PathBuf};
 
 use autocompare_comparator_api::ComparatorRegistry;
-use autocompare_compare::{default_comparator_registry, default_format_plugin_registry};
+use autocompare_compare::{
+    FORMATS_TOML_FILENAME, default_comparator_registry, load_format_plugin_registry_from_paths,
+};
 use autocompare_diff::default_grammar_registry;
 use autocompare_format_api::FormatPluginRegistry;
 use autocompare_grammar_api::GrammarRegistry;
@@ -51,6 +53,44 @@ pub fn default_desktop_data_dir() -> PathBuf {
 #[must_use]
 pub fn default_desktop_store_path() -> PathBuf {
     default_desktop_data_dir().join("store.redb")
+}
+
+/// Collects candidate `autocompare.formats.toml` paths in ascending precedence order:
+/// `<data_dir>/autocompare.formats.toml`, `<config_dir>/autocompare/autocompare.formats.toml`,
+/// `<cwd>/autocompare.formats.toml`, and optional `AUTOCOMPARE_FORMATS_CONFIG`.
+#[must_use]
+pub fn discover_desktop_format_config_paths(data_dir: &Path) -> Vec<PathBuf> {
+    let mut paths = vec![data_dir.join(FORMATS_TOML_FILENAME)];
+    if let Some(cfg_root) = dirs::config_dir() {
+        paths.push(cfg_root.join("autocompare").join(FORMATS_TOML_FILENAME));
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        paths.push(cwd.join(FORMATS_TOML_FILENAME));
+    }
+    if let Some(custom) = std::env::var_os("AUTOCOMPARE_FORMATS_CONFIG")
+        && !custom.is_empty()
+    {
+        paths.push(PathBuf::from(custom));
+    }
+    paths
+}
+
+/// Loads the desktop [`FormatPluginRegistry`] seeded with built-ins plus any discovered
+/// `autocompare.formats.toml` rules under `data_dir`, app config dir, workspace cwd, or env.
+#[must_use]
+pub fn load_desktop_format_registry(data_dir: &Path) -> FormatPluginRegistry {
+    let paths = discover_desktop_format_config_paths(data_dir);
+    let (reg, warnings) = load_format_plugin_registry_from_paths(&paths);
+    for warning in warnings {
+        eprintln!("desktop: format config warning: {warning}");
+    }
+    reg
+}
+
+/// Loads the default desktop [`FormatPluginRegistry`] using [`default_desktop_data_dir`].
+#[must_use]
+pub fn load_default_desktop_format_registry() -> FormatPluginRegistry {
+    load_desktop_format_registry(&default_desktop_data_dir())
 }
 
 /// Opens a persistent [`StorageBackend`] under `data_dir` (when `store-redb` is enabled)
@@ -187,7 +227,7 @@ pub fn run() {
         default_comparator_registry(),
         default_grammar_registry(),
         default_vfs_plugin_registry(),
-        default_format_plugin_registry(),
+        load_default_desktop_format_registry(),
     );
 }
 
@@ -216,7 +256,7 @@ pub fn run_with_all_plugins(
         comparators,
         grammars,
         default_vfs_plugin_registry(),
-        default_format_plugin_registry(),
+        load_default_desktop_format_registry(),
     );
 }
 

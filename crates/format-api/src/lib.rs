@@ -183,9 +183,17 @@ impl FormatDescriptor {
     }
 
     /// Returns `true` if `path`'s extension matches one of this descriptor's extensions.
+    ///
+    /// Automatically inspects `#subpath` when `path` is a VFS archive URI (e.g. `zip:///a.zip#cfg.json`).
     #[must_use]
     pub fn matches_path(&self, path: &str) -> bool {
-        let Some(ext) = Path::new(path).extension().and_then(|e| e.to_str()) else {
+        let logical = match path.trim().split_once('#') {
+            Some((_, frag)) if !frag.trim().trim_start_matches('/').is_empty() => {
+                frag.trim().trim_start_matches('/')
+            }
+            _ => path.trim(),
+        };
+        let Some(ext) = Path::new(logical).extension().and_then(|e| e.to_str()) else {
             return false;
         };
         let norm = normalize_ext(ext);

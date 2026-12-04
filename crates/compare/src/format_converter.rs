@@ -191,6 +191,9 @@ pub fn builtin_format_plugins() -> Vec<Box<dyn FormatConverterPlugin>> {
     vec![Box::new(CanonicalJsonPlugin)]
 }
 
+/// Canonical declarative converter rules filename auto-discovered on startup.
+pub const FORMATS_TOML_FILENAME: &str = "autocompare.formats.toml";
+
 /// Constructs a [`FormatPluginRegistry`] pre-populated with all built-in [`FormatConverterPlugin`]s.
 #[must_use]
 pub fn default_format_plugin_registry() -> FormatPluginRegistry {
@@ -199,6 +202,77 @@ pub fn default_format_plugin_registry() -> FormatPluginRegistry {
         let _ = reg.register(plugin);
     }
     reg
+}
+
+/// Parses `toml_text` (`autocompare.formats.toml`) and merges all `[[format]]` rules into `reg`
+/// above `base_priority`, returning the number of rules registered.
+///
+/// # Errors
+///
+/// Returns [`FormatConvertError::InvalidConfig`] if `toml_text` contains invalid syntax.
+pub fn merge_formats_toml_into_registry(
+    reg: &mut FormatPluginRegistry,
+    toml_text: &str,
+    id_prefix: &str,
+    base_priority: i32,
+) -> Result<usize, FormatConvertError> {
+    let parsed = FormatConverterRegistry::from_toml(toml_text)?;
+    let total = i32::try_from(parsed.rules().len()).unwrap_or(100);
+    let clean_prefix = slugify_rule_id(id_prefix);
+    for (idx, rule) in parsed.rules().iter().enumerate() {
+        let offset = i32::try_from(idx).unwrap_or(0);
+        let prio = base_priority.saturating_add(total.saturating_sub(offset));
+        let id = format!(
+            "{clean_prefix}-{}-{}",
+            slugify_rule_id(&rule.name),
+            idx.saturating_add(1)
+        );
+        let _ = reg.register(Box::new(rule.clone().into_plugin(Some(id), prio)));
+    }
+    Ok(parsed.rules().len())
+}
+
+/// Builds a [`FormatPluginRegistry`] seeded with [`default_format_plugin_registry`] and overlays
+/// any existing `autocompare.formats.toml` files in `paths` in ascending precedence order
+/// (later paths receive higher priority so workspace/env configs override global app configs).
+///
+/// Missing files are silently skipped; unreadable or malformed files append a diagnostic warning
+/// without aborting host startup.
+#[must_use]
+pub fn load_format_plugin_registry_from_paths<P: AsRef<std::path::Path>>(
+    paths: &[P],
+) -> (FormatPluginRegistry, Vec<String>) {
+    let mut reg = default_format_plugin_registry();
+    let mut warnings = Vec::new();
+    let mut seen = Vec::new();
+    for (layer_idx, raw_path) in paths.iter().enumerate() {
+        let path = raw_path.as_ref();
+        if !path.is_file() {
+            continue;
+        }
+        let dedup_key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if seen.iter().any(|existing| existing == &dedup_key) {
+            continue;
+        }
+        seen.push(dedup_key);
+
+        match std::fs::read_to_string(path) {
+            Ok(toml_text) => {
+                let base_prio = 100_i32
+                    .saturating_add(i32::try_from(layer_idx).unwrap_or(0).saturating_mul(100));
+                let prefix = format!("cfg{}", layer_idx.saturating_add(1));
+                if let Err(err) =
+                    merge_formats_toml_into_registry(&mut reg, &toml_text, &prefix, base_prio)
+                {
+                    warnings.push(format!("{}: {err}", path.display()));
+                }
+            }
+            Err(err) => {
+                warnings.push(format!("reading '{}' failed: {err}", path.display()));
+            }
+        }
+    }
+    (reg, warnings)
 }
 
 /// Registry of declarative format conversion rules evaluated in registration order.
@@ -468,7 +542,13 @@ fn run_external_converter(
 }
 
 fn extract_extension(path: &str) -> Option<&str> {
-    let file_name = path.rsplit(['/', '\\']).next()?;
+    let logical = match path.trim().split_once('#') {
+        Some((_, frag)) if !frag.trim().trim_start_matches('/').is_empty() => {
+            frag.trim().trim_start_matches('/')
+        }
+        _ => path.trim(),
+    };
+    let file_name = logical.rsplit(['/', '\\']).next()?;
     let dot = file_name.rfind('.')?;
     if dot == 0 {
         return None;
@@ -705,5 +785,83 @@ mod tests {
         let reg = FormatConverterRegistry::with_builtins();
         let err = reg.convert("broken.json", b"{not valid}").unwrap_err();
         assert!(matches!(err, FormatConvertError::InvalidJson(_)));
+    }
+
+    #[test]
+    fn loads_and_layers_autocompare_formats_toml_from_multiple_paths() {
+        let dir = std::env::temp_dir().join(format!(
+            "autocompare-formats-autoload-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let global_cfg = dir.join("global").join(FORMATS_TOML_FILENAME);
+        let workspace_cfg = dir.join("workspace").join(FORMATS_TOML_FILENAME);
+        let malformed_cfg = dir.join("bad").join(FORMATS_TOML_FILENAME);
+        let missing_cfg = dir.join("missing").join(FORMATS_TOML_FILENAME);
+        std::fs::create_dir_all(global_cfg.parent().expect("p")).expect("mkdir global");
+        std::fs::create_dir_all(workspace_cfg.parent().expect("p")).expect("mkdir workspace");
+        std::fs::create_dir_all(malformed_cfg.parent().expect("p")).expect("mkdir bad");
+
+        std::fs::write(
+            &global_cfg,
+            r#"
+[[format]]
+name = "Global Config"
+extensions = ["cfg"]
+kind = "normalize_eol"
+strip_trailing_whitespace = false
+"#,
+        )
+        .expect("write global");
+
+        std::fs::write(
+            &workspace_cfg,
+            r#"
+[[format]]
+name = "Workspace Config"
+extensions = ["cfg"]
+kind = "normalize_eol"
+strip_trailing_whitespace = true
+
+[[format]]
+name = "Flutter ARB"
+extensions = ["arb"]
+kind = "canonical_json"
+grammar = "json"
+sort_keys = true
+"#,
+        )
+        .expect("write workspace");
+
+        std::fs::write(&malformed_cfg, "broken_line_without_header = true\n").expect("write bad");
+
+        let (reg, warnings) = load_format_plugin_registry_from_paths(&[
+            &missing_cfg,
+            &global_cfg,
+            &workspace_cfg,
+            &workspace_cfg,
+            &malformed_cfg,
+        ]);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("before [[format]] header"));
+
+        let cfg_out = reg
+            .convert("zip:///archive.zip#sub/app.cfg", b"key = 1   \r\n")
+            .expect("convert cfg")
+            .expect("matched cfg");
+        assert_eq!(cfg_out, b"key = 1\n");
+
+        let arb_out = reg
+            .convert("tar:///bundle.tar.gz#l10n/intl_en.arb", br#"{"z":1,"a":2}"#)
+            .expect("convert arb")
+            .expect("matched arb");
+        assert_eq!(
+            String::from_utf8_lossy(&arb_out),
+            "{\n  \"a\": 2,\n  \"z\": 1\n}\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

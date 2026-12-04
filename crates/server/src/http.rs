@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use autocompare_comparator_api::ComparatorRegistry;
-use autocompare_compare::{default_comparator_registry, default_format_plugin_registry};
+use autocompare_compare::default_comparator_registry;
 use autocompare_diff::default_grammar_registry;
 use autocompare_format_api::FormatPluginRegistry;
 use autocompare_grammar_api::GrammarRegistry;
@@ -91,7 +91,7 @@ impl ServerConfig {
             comparators: default_comparator_registry(),
             grammars: default_grammar_registry(),
             vfs: default_vfs_plugin_registry(),
-            formats: default_format_plugin_registry(),
+            formats: crate::load_default_server_format_registry(),
         }
     }
 

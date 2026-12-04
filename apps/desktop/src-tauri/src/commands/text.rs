@@ -29,13 +29,19 @@ use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use autocompare_compare::{TextOptions, compare_text_files_with_formats, compare_text_lines};
+use autocompare_compare::{
+    MAX_VFS_TEXT_FILE_BYTES, TextOptions, compare_text_lines,
+    compare_text_uris_with_vfs_and_formats, is_read_only_vfs_target, read_vfs_or_local_file_bytes,
+    stat_vfs_or_local_file,
+};
 use autocompare_diff::grammar::{CommentRule, CommentState, strip_comments_with_state};
 use autocompare_diff::text_diff::DiffAlgorithm;
 use autocompare_diff::{
     DiffScript, comment_rules_from_descriptor, default_grammar_registry, inline_diff,
 };
 use autocompare_format_api::FormatPluginRegistry;
+use autocompare_vfs::default_vfs_plugin_registry;
+use autocompare_vfs_api::VfsPluginRegistry;
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
@@ -178,17 +184,17 @@ pub struct FileMetaDto {
     pub mtime_unix: Option<u64>,
 }
 
+/// Reads per-side file metadata (bytes + mtime seconds since unix epoch) across local paths and VFS URIs.
+#[must_use]
+pub fn read_file_meta_with_vfs(vfs: &VfsPluginRegistry, path: &str) -> Option<FileMetaDto> {
+    let (bytes, mtime_unix) = stat_vfs_or_local_file(vfs, path)?;
+    Some(FileMetaDto { bytes, mtime_unix })
+}
+
 /// Reads per-side file metadata (bytes + mtime seconds since unix epoch).
 /// Never fails or panics: returns `None` on missing, unreadable, or error paths.
 pub fn read_file_meta(path: &str) -> Option<FileMetaDto> {
-    let meta = std::fs::metadata(path).ok()?;
-    let bytes = meta.len();
-    let mtime_unix = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs());
-    Some(FileMetaDto { bytes, mtime_unix })
+    read_file_meta_with_vfs(&default_vfs_plugin_registry(), path)
 }
 
 /// Summary returned by [`text_compare`]. Never carries file content.
@@ -930,17 +936,18 @@ fn decode_side_bytes(bytes: &[u8], encoding: Option<&str>) -> String {
     }
 }
 
-/// Loads one file with an explicit per-side encoding, EOL policy, and optional pre-converter.
+/// Loads one local or VFS file stream with an explicit per-side encoding, EOL policy, and optional pre-converter.
 fn load_side_lines(
+    vfs: &VfsPluginRegistry,
     path: &str,
     encoding: Option<&str>,
     eol: Option<&str>,
     formats: Option<&FormatPluginRegistry>,
 ) -> Result<Vec<String>, String> {
-    let raw = std::fs::read(std::path::Path::new(path))
-        .map_err(|e| format!("reading {path} failed: {e}"))?;
+    let (raw, logical_path, _) = read_vfs_or_local_file_bytes(vfs, path, MAX_VFS_TEXT_FILE_BYTES)
+        .map_err(|e| e.to_string())?;
     let effective = if let Some(fmt_reg) = formats {
-        match fmt_reg.convert(path, &raw) {
+        match fmt_reg.convert(&logical_path, &raw) {
             Ok(Some(converted)) => converted,
             Ok(None) => raw,
             Err(e) => return Err(format!("converting {path} failed: {e}")),
@@ -1019,10 +1026,11 @@ fn build_unaligned_rows(
     rows
 }
 
-/// Compares two text files using an explicitly injected [`FormatPluginRegistry`]
-/// when `convertFormat` / `convert_format` is enabled.
+/// Compares two text files or archive `#file` URIs using explicitly injected
+/// [`VfsPluginRegistry`] and [`FormatPluginRegistry`] handles.
 #[allow(non_snake_case, clippy::too_many_arguments)]
 pub fn text_compare_in(
+    vfs_reg: &VfsPluginRegistry,
     formats_reg: &FormatPluginRegistry,
     left: String,
     right: String,
@@ -1124,12 +1132,14 @@ pub fn text_compare_in(
     let mut compared = if has_per_side_enc {
         let fmt_opt = if convert_fmt { Some(formats_reg) } else { None };
         let l_lines = load_side_lines(
+            vfs_reg,
             &left,
             left_enc.as_deref().or(enc.as_deref()),
             line_ending.as_deref(),
             fmt_opt,
         )?;
         let r_lines = load_side_lines(
+            vfs_reg,
             &right,
             right_enc.as_deref().or(enc.as_deref()),
             line_ending.as_deref(),
@@ -1137,13 +1147,8 @@ pub fn text_compare_in(
         )?;
         compare_text_lines(&l_lines, &r_lines, &opts)
     } else {
-        compare_text_files_with_formats(
-            std::path::Path::new(&left),
-            std::path::Path::new(&right),
-            &opts,
-            formats_reg,
-        )
-        .map_err(|e| e.to_string())?
+        compare_text_uris_with_vfs_and_formats(vfs_reg, formats_reg, &left, &right, &opts)
+            .map_err(|e| e.to_string())?
     };
 
     let use_unaligned = align_mode_str == "unaligned" || skew_tol == 0;
@@ -1215,8 +1220,8 @@ pub fn text_compare_in(
             convert_format: convert_fmt,
             converted_format_id,
         },
-        left_meta: read_file_meta(&left),
-        right_meta: read_file_meta(&right),
+        left_meta: read_file_meta_with_vfs(vfs_reg, &left),
+        right_meta: read_file_meta_with_vfs(vfs_reg, &right),
     };
     let mut guard = lock_store()?;
     guard.insert(
@@ -1277,6 +1282,7 @@ pub fn text_compare(
     convert_format: Option<bool>,
 ) -> Result<TextCompareDto, String> {
     text_compare_in(
+        state.vfs(),
         state.formats(),
         left,
         right,
@@ -1638,21 +1644,27 @@ pub fn text_restore_rows(session: String, rows: Vec<TextRowDto>) -> Result<u64, 
     Ok(total)
 }
 
-/// Lightweight metadata stat for external file-change detection (used by the
-/// UI reload prompt). Returns `None` for missing/unreadable paths without
-/// failing the batch.
-#[tauri::command]
-pub fn stat_paths(paths: Vec<String>) -> Vec<Option<FileMetaDto>> {
+/// Core implementation of [`stat_paths`] backed by [`VfsPluginRegistry`].
+#[must_use]
+pub fn stat_paths_in(vfs_reg: &VfsPluginRegistry, paths: Vec<String>) -> Vec<Option<FileMetaDto>> {
     paths
         .iter()
         .map(|p| {
             if p.trim().is_empty() {
                 None
             } else {
-                read_file_meta(p)
+                read_file_meta_with_vfs(vfs_reg, p)
             }
         })
         .collect()
+}
+
+/// Lightweight metadata stat for external file-change detection (used by the
+/// UI reload prompt). Returns `None` for missing/unreadable paths without
+/// failing the batch.
+#[tauri::command]
+pub fn stat_paths(state: State<'_, AppState>, paths: Vec<String>) -> Vec<Option<FileMetaDto>> {
+    stat_paths_in(state.vfs(), paths)
 }
 
 /// Replaces all display lines on `side` (`"left"` / `"right"`) and re-runs
@@ -1794,12 +1806,37 @@ pub fn text_copy_section(
     copy_section_of(&session, &cached.rows, index, side)
 }
 
-/// Writes one cached side back to `path` and returns a receipt.
-#[tauri::command]
-pub fn text_save_side(session: String, side: String, path: String) -> Result<SavedSide, String> {
-    if path.is_empty() {
+/// Core implementation of [`text_save_side`] refusing read-only VFS targets.
+pub fn text_save_side_in(
+    vfs_reg: &VfsPluginRegistry,
+    session: String,
+    side: String,
+    path: String,
+) -> Result<SavedSide, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
         return Err("path must not be empty".to_string());
     }
+    if is_read_only_vfs_target(vfs_reg, trimmed) {
+        return Err(format!(
+            "cannot save directly to read-only VFS URI '{trimmed}'"
+        ));
+    }
+    let disk_target = if vfs_reg.is_virtual_or_scoped_uri(trimmed) {
+        let parsed = vfs_reg.parse_uri(trimmed).map_err(|e| e.to_string())?;
+        if parsed.scheme != "file" {
+            return Err(format!(
+                "cannot save directly to non-local VFS URI '{trimmed}'"
+            ));
+        }
+        if parsed.subpath.is_root() {
+            std::path::PathBuf::from(parsed.target)
+        } else {
+            std::path::Path::new(&parsed.target).join(parsed.subpath.as_str())
+        }
+    } else {
+        std::path::PathBuf::from(trimmed)
+    };
     let which = Side::parse(&side)?;
     let cached = stored(&session)?;
     let mut lines: Vec<&str> = Vec::new();
@@ -1820,8 +1857,7 @@ pub fn text_save_side(session: String, side: String, path: String) -> Result<Sav
         return Err("cached text session is inconsistent".to_string());
     }
     let content = lines.join("\n");
-    std::fs::write(std::path::Path::new(&path), &content)
-        .map_err(|e| format!("writing {path} failed: {e}"))?;
+    std::fs::write(&disk_target, &content).map_err(|e| format!("writing {path} failed: {e}"))?;
     Ok(SavedSide {
         session,
         side: which,
@@ -1829,6 +1865,17 @@ pub fn text_save_side(session: String, side: String, path: String) -> Result<Sav
         lines: lines.len() as u64,
         bytes: content.len() as u64,
     })
+}
+
+/// Writes one cached side back to `path` and returns a receipt.
+#[tauri::command]
+pub fn text_save_side(
+    state: State<'_, AppState>,
+    session: String,
+    side: String,
+    path: String,
+) -> Result<SavedSide, String> {
+    text_save_side_in(state.vfs(), session, side, path)
 }
 
 #[cfg(test)]
@@ -1870,8 +1917,10 @@ mod tests {
         blockCommentStart: Option<String>,
         blockCommentEnd: Option<String>,
     ) -> Result<TextCompareDto, String> {
+        let vfs = default_vfs_plugin_registry();
         let formats = default_format_plugin_registry();
         text_compare_in(
+            &vfs,
             &formats,
             left,
             right,
@@ -1906,6 +1955,10 @@ mod tests {
             None,
             None,
         )
+    }
+
+    fn text_save_side(session: String, side: String, path: String) -> Result<SavedSide, String> {
+        text_save_side_in(&default_vfs_plugin_registry(), session, side, path)
     }
 
     fn lines(values: &[&str]) -> Vec<String> {
@@ -3228,7 +3281,9 @@ mod tests {
         let raw_page = text_get_rows(raw_dto.session, 0, 20).map_err(|e| format!("rows: {e}"))?;
         assert!(raw_page.rows.iter().any(|r| r.kind != RowKind::Equal));
 
+        let vfs = default_vfs_plugin_registry();
         let conv_dto = text_compare_in(
+            &vfs,
             &formats,
             left_json.display().to_string(),
             right_json.display().to_string(),
@@ -3276,6 +3331,86 @@ mod tests {
 
         let _ = std::fs::remove_file(&left_json);
         let _ = std::fs::remove_file(&right_json);
+        Ok(())
+    }
+
+    #[test]
+    fn text_compare_streams_zip_and_tar_gz_subpath_uris_and_blocks_readonly_save()
+    -> Result<(), String> {
+        use autocompare_vfs::{VfsPath, create_tar_gz_archive, create_zip_archive};
+
+        let dir =
+            std::env::temp_dir().join(format!("desktop-text-vfs-stream-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir: {e}"))?;
+
+        let rs_vp = VfsPath::new("src/engine.rs").map_err(|e| e.to_string())?;
+        let zip_file = dir.join("left.zip");
+        let tar_file = dir.join("right.tar.gz");
+        let zip_bytes = create_zip_archive(&[(&rs_vp, b"pub fn version() -> u32 { 1 } // v1\n")])
+            .map_err(|e| e.to_string())?;
+        let tar_bytes =
+            create_tar_gz_archive(&[(&rs_vp, b"pub fn version() -> u32 { 1 } // v2\n")])
+                .map_err(|e| e.to_string())?;
+        std::fs::write(&zip_file, zip_bytes).map_err(|e| e.to_string())?;
+        std::fs::write(&tar_file, tar_bytes).map_err(|e| e.to_string())?;
+
+        let left_uri = format!("zip://{}#src/engine.rs", zip_file.display());
+        let right_uri = format!("tar://{}#src/engine.rs", tar_file.display());
+
+        let vfs = default_vfs_plugin_registry();
+        let formats = default_format_plugin_registry();
+        let dto = text_compare_in(
+            &vfs,
+            &formats,
+            left_uri.clone(),
+            right_uri.clone(),
+            None,
+            None,
+            None,
+            None,
+            Some(true),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )?;
+        assert!(dto.left_meta.is_some());
+        assert!(dto.right_meta.is_some());
+        assert_eq!(
+            dto.applied_options.line_comment_prefix.as_deref(),
+            Some("//")
+        );
+
+        let page = text_get_rows(dto.session.clone(), 0, 20)?;
+        assert_eq!(page.rows.len(), 1);
+        assert_eq!(page.rows.first().map(|r| r.kind), Some(RowKind::Equal));
+
+        let save_err = text_save_side_in(&vfs, dto.session, "left".to_string(), left_uri);
+        assert!(save_err.is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 }

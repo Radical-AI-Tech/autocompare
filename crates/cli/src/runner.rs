@@ -70,7 +70,7 @@ pub fn run(cli: &Cli, color: bool, report: Option<&ReportSpec>) -> Result<Outcom
                 }
                 None => (
                     *convert,
-                    autocompare_compare::default_format_plugin_registry(),
+                    autocompare_server::load_default_server_format_registry(),
                 ),
             };
             let opts = autocompare_compare::TextOptions {
@@ -81,11 +81,13 @@ pub fn run(cli: &Cli, color: bool, report: Option<&ReportSpec>) -> Result<Outcom
                 convert_formats: use_convert,
                 ..Default::default()
             };
-            let cmp = autocompare_compare::compare_text_files_with_formats(
-                Path::new(left),
-                Path::new(right),
-                &opts,
+            let vfs_reg = autocompare_vfs::default_vfs_plugin_registry();
+            let cmp = autocompare_compare::compare_text_uris_with_vfs_and_formats(
+                &vfs_reg,
                 &format_reg,
+                left,
+                right,
+                &opts,
             )?;
             if *unified {
                 render_text_unified::unified(&cmp, color);
@@ -393,7 +395,7 @@ pub fn run(cli: &Cli, color: bool, report: Option<&ReportSpec>) -> Result<Outcom
             let comparators = autocompare_compare::default_comparator_registry();
             let grammars = autocompare_diff::default_grammar_registry();
             let vfs = autocompare_vfs::default_vfs_plugin_registry();
-            let formats = autocompare_compare::default_format_plugin_registry();
+            let formats = autocompare_server::load_default_server_format_registry();
             let cfg = autocompare_server::ServerConfig::new(
                 "127.0.0.1",
                 *port,

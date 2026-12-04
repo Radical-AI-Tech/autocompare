@@ -9,7 +9,6 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, HashMap};
-use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -17,8 +16,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use autocompare_comparator_api::{ComparatorRegistry, CompareRequest, CompareVerdict};
 use autocompare_compare::{
     FolderOptions, SyncDirection, SyncOptions, TableOptions, TextOptions,
-    compare_folder_uris_with_vfs, compare_table_files, compare_text_files_with_formats,
-    default_comparator_registry, default_format_plugin_registry, plan_sync,
+    compare_folder_uris_with_vfs, compare_table_files, compare_text_uris_with_vfs_and_formats,
+    default_comparator_registry, plan_sync, read_vfs_or_local_file_bytes,
 };
 use autocompare_diff::{Op, default_grammar_registry};
 use autocompare_format_api::FormatPluginRegistry;
@@ -181,7 +180,7 @@ pub fn dispatch_rpc_with_all_plugins(
     grammars: &GrammarRegistry,
 ) -> Result<Value, String> {
     let vfs = default_vfs_plugin_registry();
-    let formats = default_format_plugin_registry();
+    let formats = crate::load_default_server_format_registry();
     dispatch_rpc_with_registries(method, params, store, comparators, grammars, &vfs, &formats)
 }
 
@@ -244,12 +243,11 @@ pub fn dispatch_rpc_with_registries(
         }
         "read_text_file" => {
             let path = req_str(params, "path")?;
-            let meta = fs::metadata(path).map_err(|e| format!("stat '{path}': {e}"))?;
-            if meta.len() > MAX_RPC_BODY_BYTES as u64 {
-                return Err(format!("file '{path}' exceeds 16 MiB read limit"));
-            }
-            let content = fs::read_to_string(path).map_err(|e| format!("read '{path}': {e}"))?;
-            Ok(json!({ "path": path, "content": content }))
+            let (bytes, logical_path, _) =
+                read_vfs_or_local_file_bytes(vfs, path, MAX_RPC_BODY_BYTES as u64)
+                    .map_err(|e| e.to_string())?;
+            let content = String::from_utf8_lossy(&bytes).into_owned();
+            Ok(json!({ "path": path, "logical_path": logical_path, "content": content }))
         }
         "format_list" => {
             let list: Vec<Value> = formats
@@ -313,9 +311,8 @@ pub fn dispatch_rpc_with_registries(
                     .unwrap_or(false),
                 ..Default::default()
             };
-            let cmp =
-                compare_text_files_with_formats(Path::new(left), Path::new(right), &opts, formats)
-                    .map_err(|e| e.to_string())?;
+            let cmp = compare_text_uris_with_vfs_and_formats(vfs, formats, left, right, &opts)
+                .map_err(|e| e.to_string())?;
             let equal = cmp
                 .script
                 .ops
@@ -740,6 +737,7 @@ fn apply_settings_patch_in(
 )]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn dispatches_compare_text_table_folder_and_plan_sync() {
@@ -937,5 +935,87 @@ mod tests {
                 .iter()
                 .any(|s| s.get("kind") == Some(&json!("comment")))
         );
+    }
+
+    #[test]
+    fn compare_text_and_read_text_file_stream_archive_uris_with_autoloaded_formats() {
+        use autocompare_vfs::{VfsPath, create_tar_gz_archive, create_zip_archive};
+
+        let dir =
+            std::env::temp_dir().join(format!("autocompare_rpc_vfs_fmt_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        // Auto-load a custom .arb canonical JSON rule from `data_dir/autocompare.formats.toml`
+        let formats_toml = dir.join(autocompare_compare::FORMATS_TOML_FILENAME);
+        fs::write(
+            &formats_toml,
+            "[[format]]\nname = \"ARB Bundle\"\nextensions = [\"arb\"]\nkind = \"canonical_json\"\ngrammar = \"json\"\nsort_keys = true\n",
+        )
+        .expect("write formats toml");
+        let formats = crate::load_server_format_registry(&dir);
+        let vfs = default_vfs_plugin_registry();
+        let store = MemoryStore::new();
+        let comparators = default_comparator_registry();
+        let grammars = default_grammar_registry();
+
+        let arb_vp = VfsPath::new("l10n/app_en.arb").expect("arb path");
+        let zip_file = dir.join("left.zip");
+        fs::write(
+            &zip_file,
+            create_zip_archive(&[(&arb_vp, br#"{"z": 9, "a": 1}"#)]).expect("zip"),
+        )
+        .expect("write zip");
+
+        let tar_file = dir.join("right.tar.gz");
+        fs::write(
+            &tar_file,
+            create_tar_gz_archive(&[(&arb_vp, b"{\n  \"a\": 1,\n  \"z\": 9\n}\n")]).expect("tar"),
+        )
+        .expect("write tar");
+
+        let left_uri = format!("zip://{}#l10n/app_en.arb", zip_file.display());
+        let right_uri = format!("tar://{}#l10n/app_en.arb", tar_file.display());
+
+        let read_res = dispatch_rpc_with_registries(
+            "read_text_file",
+            &json!({ "path": left_uri }),
+            &store,
+            &comparators,
+            &grammars,
+            &vfs,
+            &formats,
+        )
+        .expect("read_text_file from zip");
+        assert_eq!(
+            read_res.get("content"),
+            Some(&json!("{\"z\": 9, \"a\": 1}"))
+        );
+
+        let raw_cmp = dispatch_rpc_with_registries(
+            "compare_text",
+            &json!({ "left": left_uri, "right": right_uri, "convert_formats": false }),
+            &store,
+            &comparators,
+            &grammars,
+            &vfs,
+            &formats,
+        )
+        .expect("raw compare_text");
+        assert_eq!(raw_cmp.get("equal"), Some(&json!(false)));
+
+        let conv_cmp = dispatch_rpc_with_registries(
+            "compare_text",
+            &json!({ "left": left_uri, "right": right_uri, "convert_formats": true }),
+            &store,
+            &comparators,
+            &grammars,
+            &vfs,
+            &formats,
+        )
+        .expect("converted compare_text");
+        assert_eq!(conv_cmp.get("equal"), Some(&json!(true)));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -23,10 +23,11 @@ pub use autocompare_diff::hex::HexAlignment;
 pub use folder::{FolderCompare, compare_folders_cancellable};
 pub use folder_merge::FolderMerge;
 pub use format_converter::{
-    CanonicalJsonPlugin, FormatConvertError, FormatConverterPlugin, FormatConverterRegistry,
-    FormatDescriptor, FormatPluginRegistry, FormatRule, FormatTransform, FormatTransformKind,
-    MAX_CONVERTER_OUTPUT_BYTES, RuleConverterPlugin, builtin_format_plugins,
-    default_format_plugin_registry,
+    CanonicalJsonPlugin, FORMATS_TOML_FILENAME, FormatConvertError, FormatConverterPlugin,
+    FormatConverterRegistry, FormatDescriptor, FormatPluginRegistry, FormatRule, FormatTransform,
+    FormatTransformKind, MAX_CONVERTER_OUTPUT_BYTES, RuleConverterPlugin, builtin_format_plugins,
+    default_format_plugin_registry, load_format_plugin_registry_from_paths,
+    merge_formats_toml_into_registry,
 };
 pub use jobs::{JobHandle, JobProgress, JobRunner};
 pub use media::{AudioTolerance, compare_audio_files_with_tolerance};
@@ -40,6 +41,11 @@ pub use sync::{
     gui_sync_options, is_sync_conflict_reason, sync_conflict_next, sync_conflict_prev,
 };
 pub use table::{TableKeyFileComparison, TableKeyOptions};
+pub use text::{
+    MAX_VFS_TEXT_FILE_BYTES, compare_text_uris_with_vfs_and_formats, effective_logical_file_path,
+    is_read_only_vfs_target, read_vfs_or_local_file_bytes, stat_vfs_or_local_file,
+    vfs_uri_points_to_file,
+};
 pub use vfs_compare::{
     compare_folder_uris, compare_folder_uris_with_vfs, compare_vfs_folders,
     compare_vfs_folders_cancellable,
