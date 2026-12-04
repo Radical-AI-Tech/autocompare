@@ -1,83 +1,22 @@
-//! Declarative file format converters for structural and normalized diffing.
+//! Declarative file format converters and [`FormatConverterPlugin`] implementations.
 //!
-//! Inspired by Beyond Compare's file-format conversion pipeline and declarative
-//! harness configuration: users can normalize files before diffing using built-in
-//! pure-Rust transforms (`canonical_json`, `normalize_eol`) or sandboxed
-//! read-only stdin→stdout external converters configured in
-//! `autocompare.formats.toml`.
+//! Bridges declarative `autocompare.formats.toml` rules (`canonical_json`,
+//! `normalize_eol`, `external`) with the Layer 0 [`autocompare_format_api`]
+//! compile-time plugin socket so L3 host shells can inject [`FormatPluginRegistry`]
+//! alongside custom pure-Rust converter plugins.
 
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
-use std::fmt;
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 
+pub use autocompare_format_api::{
+    FormatConvertError, FormatConverterPlugin, FormatDescriptor, FormatPluginRegistry,
+    FormatTransformKind, MAX_CONVERTER_OUTPUT_BYTES,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-
-/// Hard upper bound (16 MiB) on output produced by an external converter process.
-pub const MAX_CONVERTER_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
-
-/// Errors returned while parsing converter config or transforming file bytes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FormatConvertError {
-    /// Input bytes were not valid JSON for a JSON canonicalization rule.
-    InvalidJson(String),
-    /// Failed to spawn or write to an external converter executable.
-    ProcessSpawn {
-        /// Program name that failed to start.
-        program: String,
-        /// Underlying OS error message.
-        message: String,
-    },
-    /// External converter exited with a non-zero exit status.
-    ProcessFailed {
-        /// Program name that failed.
-        program: String,
-        /// Exit code, if available.
-        code: Option<i32>,
-        /// Captured stderr snippet.
-        stderr: String,
-    },
-    /// External converter output exceeded the configured byte cap.
-    OutputTooLarge {
-        /// Configured cap in bytes.
-        limit: usize,
-        /// Observed byte count.
-        actual: usize,
-    },
-    /// Declarative TOML config contained an invalid or incomplete rule.
-    InvalidConfig(String),
-}
-
-impl fmt::Display for FormatConvertError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidJson(msg) => write!(f, "invalid JSON input: {msg}"),
-            Self::ProcessSpawn { program, message } => {
-                write!(f, "failed to run converter '{program}': {message}")
-            }
-            Self::ProcessFailed {
-                program,
-                code,
-                stderr,
-            } => write!(
-                f,
-                "converter '{program}' exited with status {:?}: {}",
-                code,
-                stderr.trim()
-            ),
-            Self::OutputTooLarge { limit, actual } => write!(
-                f,
-                "converter output exceeded {limit} byte cap (read {actual} bytes)"
-            ),
-            Self::InvalidConfig(msg) => write!(f, "invalid format converter config: {msg}"),
-        }
-    }
-}
-
-impl std::error::Error for FormatConvertError {}
 
 /// Transformation strategy applied to matching file bytes prior to diffing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,6 +45,18 @@ pub enum FormatTransform {
     },
 }
 
+impl FormatTransform {
+    /// Returns the corresponding [`FormatTransformKind`] plugin tag.
+    #[must_use]
+    pub const fn plugin_kind(&self) -> FormatTransformKind {
+        match self {
+            Self::CanonicalJson { .. } => FormatTransformKind::CanonicalJson,
+            Self::NormalizeEol { .. } => FormatTransformKind::NormalizeEol,
+            Self::ExternalCommand { .. } => FormatTransformKind::ExternalCommand,
+        }
+    }
+}
+
 /// A single declarative format rule mapping file extensions to a [`FormatTransform`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FormatRule {
@@ -115,6 +66,12 @@ pub struct FormatRule {
     pub extensions: Vec<String>,
     /// Transform applied to matching files.
     pub transform: FormatTransform,
+    /// Optional linked `GrammarPlugin` preset identifier (e.g. `"json"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grammar_preset: Option<String>,
+    /// Whether converted views disable direct inline saving.
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 impl FormatRule {
@@ -128,6 +85,120 @@ impl FormatRule {
             .iter()
             .any(|candidate| candidate.eq_ignore_ascii_case(ext))
     }
+
+    /// Converts this declarative rule into a [`FormatConverterPlugin`] adapter.
+    #[must_use]
+    pub fn into_plugin(self, id_override: Option<String>, priority: i32) -> RuleConverterPlugin {
+        let id = id_override.unwrap_or_else(|| slugify_rule_id(&self.name));
+        RuleConverterPlugin {
+            id,
+            rule: self,
+            priority,
+        }
+    }
+}
+
+fn slugify_rule_id(name: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in name.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    if slug.is_empty() {
+        "custom-format".to_string()
+    } else {
+        slug
+    }
+}
+
+/// [`FormatConverterPlugin`] adapter wrapping a declarative [`FormatRule`].
+#[derive(Debug, Clone)]
+pub struct RuleConverterPlugin {
+    id: String,
+    rule: FormatRule,
+    priority: i32,
+}
+
+impl RuleConverterPlugin {
+    /// Wraps a [`FormatRule`] with an explicit plugin `id` and `priority`.
+    #[must_use]
+    pub fn new(id: impl Into<String>, rule: FormatRule, priority: i32) -> Self {
+        Self {
+            id: id.into(),
+            rule,
+            priority,
+        }
+    }
+
+    /// Borrows the underlying [`FormatRule`].
+    #[must_use]
+    pub const fn rule(&self) -> &FormatRule {
+        &self.rule
+    }
+}
+
+impl FormatConverterPlugin for RuleConverterPlugin {
+    fn descriptor(&self) -> FormatDescriptor {
+        let mut desc =
+            FormatDescriptor::new(&self.id, &self.rule.name, self.rule.transform.plugin_kind())
+                .with_extensions(&self.rule.extensions)
+                .with_read_only(self.rule.read_only)
+                .with_priority(self.priority);
+        if let Some(grammar) = &self.rule.grammar_preset {
+            desc = desc.with_grammar_preset(grammar);
+        }
+        desc
+    }
+
+    fn convert(&self, _path: &str, input: &[u8]) -> Result<Vec<u8>, FormatConvertError> {
+        apply_rule(&self.rule, input)
+    }
+}
+
+/// Built-in canonical JSON [`FormatConverterPlugin`] (`id = "canonical-json"`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct CanonicalJsonPlugin;
+
+impl FormatConverterPlugin for CanonicalJsonPlugin {
+    fn descriptor(&self) -> FormatDescriptor {
+        FormatDescriptor::new(
+            "canonical-json",
+            "Canonical JSON",
+            FormatTransformKind::CanonicalJson,
+        )
+        .with_extensions(["json"])
+        .with_grammar_preset("json")
+        .with_priority(20)
+    }
+
+    fn convert(&self, _path: &str, input: &[u8]) -> Result<Vec<u8>, FormatConvertError> {
+        canonicalize_json(input, true)
+    }
+}
+
+/// Returns boxed instances of all built-in [`FormatConverterPlugin`] implementations.
+#[must_use]
+pub fn builtin_format_plugins() -> Vec<Box<dyn FormatConverterPlugin>> {
+    vec![Box::new(CanonicalJsonPlugin)]
+}
+
+/// Constructs a [`FormatPluginRegistry`] pre-populated with all built-in [`FormatConverterPlugin`]s.
+#[must_use]
+pub fn default_format_plugin_registry() -> FormatPluginRegistry {
+    let mut reg = FormatPluginRegistry::new();
+    for plugin in builtin_format_plugins() {
+        let _ = reg.register(plugin);
+    }
+    reg
 }
 
 /// Registry of declarative format conversion rules evaluated in registration order.
@@ -151,6 +222,8 @@ impl FormatConverterRegistry {
             name: "Canonical JSON".to_string(),
             extensions: vec!["json".to_string()],
             transform: FormatTransform::CanonicalJson { sort_keys: true },
+            grammar_preset: Some("json".to_string()),
+            read_only: false,
         });
         reg
     }
@@ -164,6 +237,20 @@ impl FormatConverterRegistry {
     #[must_use]
     pub fn rules(&self) -> &[FormatRule] {
         &self.rules
+    }
+
+    /// Converts all registered rules into a [`FormatPluginRegistry`] preserving rule priority order.
+    #[must_use]
+    pub fn to_plugin_registry(&self) -> FormatPluginRegistry {
+        let mut reg = FormatPluginRegistry::new();
+        let total = i32::try_from(self.rules.len()).unwrap_or(100);
+        for (idx, rule) in self.rules.iter().enumerate() {
+            let offset = i32::try_from(idx).unwrap_or(0);
+            let prio = total.saturating_sub(offset).saturating_add(10);
+            let id = format!("{}-{}", slugify_rule_id(&rule.name), idx.saturating_add(1));
+            let _ = reg.register(Box::new(rule.clone().into_plugin(Some(id), prio)));
+        }
+        reg
     }
 
     /// Finds the first rule matching `path`'s extension.
@@ -192,6 +279,8 @@ impl FormatConverterRegistry {
     /// - `name = "..."`
     /// - `extensions = ["json", "arb"]`
     /// - `kind = "canonical_json" | "normalize_eol" | "external"`
+    /// - `grammar = "json"` (optional linked `GrammarPlugin` preset id)
+    /// - `read_only = true | false` (optional)
     /// - `sort_keys = true | false` (for `canonical_json`)
     /// - `strip_trailing_whitespace = true | false` (for `normalize_eol`)
     /// - `program = "..."`, `args = ["..."]`, `max_output_bytes = 1048576` (for `external`)
@@ -466,6 +555,20 @@ fn build_rule_from_kv(kv: &BTreeMap<String, String>) -> Result<FormatRule, Forma
         .ok_or_else(|| FormatConvertError::InvalidConfig("missing 'kind'".to_string()))
         .and_then(|v| parse_toml_string(v))?;
 
+    let grammar_preset = match kv.get("grammar") {
+        Some(v) => {
+            let parsed = parse_toml_string(v)?;
+            let clean = parsed.trim().to_ascii_lowercase();
+            if clean.is_empty() { None } else { Some(clean) }
+        }
+        None => None,
+    };
+
+    let read_only = match kv.get("read_only") {
+        Some(v) => parse_toml_bool(v)?,
+        None => false,
+    };
+
     let transform = match kind.as_str() {
         "canonical_json" => {
             let sort_keys = match kv.get("sort_keys") {
@@ -519,6 +622,8 @@ fn build_rule_from_kv(kv: &BTreeMap<String, String>) -> Result<FormatRule, Forma
         name,
         extensions,
         transform,
+        grammar_preset,
+        read_only,
     })
 }
 
@@ -549,6 +654,13 @@ mod tests {
 
         assert_eq!(out_l, out_r);
         assert!(reg.convert("README.md", b"hello").expect("ok").is_none());
+
+        let plugin_reg = default_format_plugin_registry();
+        let plugin_out = plugin_reg
+            .convert("config/app.json", left)
+            .expect("plugin convert")
+            .expect("plugin matched");
+        assert_eq!(plugin_out, out_l);
     }
 
     #[test]
@@ -559,6 +671,7 @@ mod tests {
             name = "Sorted JSON"
             extensions = ["json", "arb"]
             kind = "canonical_json"
+            grammar = "json"
             sort_keys = true
 
             [[format]]
@@ -570,12 +683,21 @@ mod tests {
 
         let reg = FormatConverterRegistry::from_toml(toml).expect("parse toml");
         assert_eq!(reg.rules().len(), 2);
+        assert_eq!(reg.rules()[0].grammar_preset.as_deref(), Some("json"));
 
         let cleaned = reg
             .convert("notes.cfg", b"alpha   \r\nbeta\t\r\n")
             .expect("convert cfg")
             .expect("matched cfg");
         assert_eq!(String::from_utf8_lossy(&cleaned), "alpha\nbeta\n");
+
+        let plugin_reg = reg.to_plugin_registry();
+        assert_eq!(plugin_reg.len(), 2);
+        let plugin_cleaned = plugin_reg
+            .convert("notes.cfg", b"alpha   \r\nbeta\t\r\n")
+            .expect("plugin convert cfg")
+            .expect("matched cfg");
+        assert_eq!(plugin_cleaned, cleaned);
     }
 
     #[test]

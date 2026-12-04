@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 autocompare-evidence = { path = "../evidence" }
+autocompare-vfs-api = { path = "../vfs-api" }
 tar = "0.4"
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
 flate2 = "1.0"

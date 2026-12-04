@@ -16,9 +16,11 @@
 
 use std::path::Path;
 
-use autocompare_diff::diff_lines;
+use autocompare_diff::grammar::{CommentRule, CommentState, strip_comments_with_state};
+use autocompare_diff::{comment_rules_from_descriptor, default_grammar_registry, diff_lines};
+use autocompare_format_api::FormatPluginRegistry;
 
-use crate::{Error, Result, TextComparison, TextOptions};
+use crate::{Error, Result, TextComparison, TextOptions, default_format_plugin_registry};
 
 /// Decodes raw file bytes per an `encoding` name (case-insensitive,
 /// surrounding whitespace ignored):
@@ -116,11 +118,14 @@ pub(crate) fn load_lines(path: &Path) -> Result<Vec<String>> {
     Ok(split_lines(&text))
 }
 
-/// Reads one file and decodes it per `opts.encoding`, honouring the
-/// caller's declared encoding instead of assuming UTF-8. EOL
-/// normalisation per `opts.eol` applies before splitting.
-fn load_lines_with_opts(path: &Path, opts: &TextOptions) -> Result<Vec<String>> {
-    let bytes = match std::fs::read(path) {
+/// Reads one file, optionally transforms it through `formats` when
+/// `opts.convert_formats` is enabled, and decodes it per `opts.encoding`.
+fn load_lines_with_opts_and_formats(
+    path: &Path,
+    opts: &TextOptions,
+    formats: Option<&FormatPluginRegistry>,
+) -> Result<(Vec<String>, Option<String>)> {
+    let raw_bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err(Error::Missing {
@@ -134,8 +139,31 @@ fn load_lines_with_opts(path: &Path, opts: &TextOptions) -> Result<Vec<String>> 
             });
         }
     };
-    let text = decode_bytes(&bytes, opts.encoding.as_deref());
-    Ok(split_lines(&normalize_eol_text(&text, opts.eol.as_deref())))
+    let (effective_bytes, grammar_hint) = if opts.convert_formats
+        && let Some(fmt_reg) = formats
+    {
+        let path_str = path.to_string_lossy();
+        let hint = fmt_reg
+            .descriptor_for_path(&path_str)
+            .and_then(|d| d.grammar_preset);
+        match fmt_reg.convert(&path_str, &raw_bytes) {
+            Ok(Some(converted)) => (converted, hint),
+            Ok(None) => (raw_bytes, None),
+            Err(err) => {
+                return Err(Error::Io {
+                    path: path.display().to_string(),
+                    source: std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string()),
+                });
+            }
+        }
+    } else {
+        (raw_bytes, None)
+    };
+    let text = decode_bytes(&effective_bytes, opts.encoding.as_deref());
+    Ok((
+        split_lines(&normalize_eol_text(&text, opts.eol.as_deref())),
+        grammar_hint,
+    ))
 }
 
 /// Splits decoded text into display lines.
@@ -162,14 +190,124 @@ fn strip_cr(line: &str) -> String {
 /// `opts.encoding` and line endings normalised per `opts.eol`; see
 /// the module documentation. Display lines are the decoded display
 /// lines, never the comparison keys.
+fn resolve_comment_rules(
+    left: Option<&Path>,
+    right: Option<&Path>,
+    opts: &TextOptions,
+    converter_grammar_hint: Option<&str>,
+) -> Vec<CommentRule> {
+    if !opts.ignore_comments {
+        return Vec::new();
+    }
+    let reg = default_grammar_registry();
+    let explicit = opts
+        .grammar_preset
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+        .or(converter_grammar_hint);
+    let desc_opt = match explicit {
+        Some(id) => reg.descriptor_by_id(id).cloned(),
+        None => left
+            .and_then(|p| reg.resolve_for_path(&p.to_string_lossy()))
+            .or_else(|| right.and_then(|p| reg.resolve_for_path(&p.to_string_lossy()))),
+    };
+    match desc_opt {
+        Some(desc) => comment_rules_from_descriptor(&desc),
+        None => Vec::new(),
+    }
+}
+
+fn build_side_keys(
+    lines: &[String],
+    opts: &TextOptions,
+    comment_rules: &[CommentRule],
+) -> Vec<String> {
+    let eol = opts.eol.as_deref();
+    let mut comment_state = CommentState::default();
+    lines
+        .iter()
+        .map(|line| {
+            let norm = normalize_eol_line(line, eol);
+            if comment_rules.is_empty() {
+                comparison_key(norm, opts)
+            } else {
+                let stripped = strip_comments_with_state(norm, comment_rules, &mut comment_state);
+                let effective = if stripped.len() != norm.len() {
+                    stripped.trim_end_matches([' ', '\t'])
+                } else {
+                    stripped.as_str()
+                };
+                comparison_key(effective, opts)
+            }
+        })
+        .collect()
+}
+
+fn compare_text_lines_with_rules(
+    left_lines: &[String],
+    right_lines: &[String],
+    opts: &TextOptions,
+    comment_rules: &[CommentRule],
+) -> TextComparison {
+    let left_keys = build_side_keys(left_lines, opts, comment_rules);
+    let right_keys = build_side_keys(right_lines, opts, comment_rules);
+    let left_refs: Vec<&str> = left_keys.iter().map(|key| key.as_str()).collect();
+    let right_refs: Vec<&str> = right_keys.iter().map(|key| key.as_str()).collect();
+    let script = diff_lines(&left_refs, &right_refs);
+    TextComparison {
+        left_lines: left_lines.to_vec(),
+        right_lines: right_lines.to_vec(),
+        script,
+    }
+}
+
 pub(crate) fn compare_text_files(
     left: &Path,
     right: &Path,
     opts: &TextOptions,
 ) -> Result<TextComparison> {
-    let left_lines = load_lines_with_opts(left, opts)?;
-    let right_lines = load_lines_with_opts(right, opts)?;
-    Ok(compare_text_lines(&left_lines, &right_lines, opts))
+    if opts.convert_formats {
+        let formats = default_format_plugin_registry();
+        compare_text_files_with_formats(left, right, opts, &formats)
+    } else {
+        let (left_lines, _) = load_lines_with_opts_and_formats(left, opts, None)?;
+        let (right_lines, _) = load_lines_with_opts_and_formats(right, opts, None)?;
+        let comment_rules = resolve_comment_rules(Some(left), Some(right), opts, None);
+        Ok(compare_text_lines_with_rules(
+            &left_lines,
+            &right_lines,
+            opts,
+            &comment_rules,
+        ))
+    }
+}
+
+pub(crate) fn compare_text_files_with_formats(
+    left: &Path,
+    right: &Path,
+    opts: &TextOptions,
+    formats: &FormatPluginRegistry,
+) -> Result<TextComparison> {
+    let fmt_opt = if opts.convert_formats {
+        Some(formats)
+    } else {
+        None
+    };
+    let (left_lines, hint_l) = load_lines_with_opts_and_formats(left, opts, fmt_opt)?;
+    let (right_lines, hint_r) = load_lines_with_opts_and_formats(right, opts, fmt_opt)?;
+    let comment_rules = resolve_comment_rules(
+        Some(left),
+        Some(right),
+        opts,
+        hint_l.as_deref().or(hint_r.as_deref()),
+    );
+    Ok(compare_text_lines_with_rules(
+        &left_lines,
+        &right_lines,
+        opts,
+        &comment_rules,
+    ))
 }
 
 /// Compares two in-memory line vectors with the same keys + diff engine
@@ -181,23 +319,8 @@ pub fn compare_text_lines(
     right_lines: &[String],
     opts: &TextOptions,
 ) -> TextComparison {
-    let eol = opts.eol.as_deref();
-    let left_keys: Vec<String> = left_lines
-        .iter()
-        .map(|line| comparison_key(normalize_eol_line(line, eol), opts))
-        .collect();
-    let right_keys: Vec<String> = right_lines
-        .iter()
-        .map(|line| comparison_key(normalize_eol_line(line, eol), opts))
-        .collect();
-    let left_refs: Vec<&str> = left_keys.iter().map(|key| key.as_str()).collect();
-    let right_refs: Vec<&str> = right_keys.iter().map(|key| key.as_str()).collect();
-    let script = diff_lines(&left_refs, &right_refs);
-    TextComparison {
-        left_lines: left_lines.to_vec(),
-        right_lines: right_lines.to_vec(),
-        script,
-    }
+    let comment_rules = resolve_comment_rules(None, None, opts, None);
+    compare_text_lines_with_rules(left_lines, right_lines, opts, &comment_rules)
 }
 
 /// Builds the private comparison key for one line: whitespace runs
@@ -368,6 +491,9 @@ mod tests {
             ignore_case: true,
             ignore_space_change: false,
             minor_unimportant: true,
+            ignore_comments: true,
+            grammar_preset: Some("rust".to_string()),
+            convert_formats: false,
             suppressed_lines: vec![0, 3],
             encoding: Some("windows-1252".to_string()),
             eol: Some("crlf".to_string()),

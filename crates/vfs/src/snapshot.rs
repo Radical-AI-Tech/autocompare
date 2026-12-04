@@ -348,7 +348,7 @@ pub struct SnapshotEntry {
 ///
 /// Returns [`VfsError::CorruptedArchive`] if JSON serialization fails.
 pub fn serialize_bcss_json(doc: &SnapshotDocument) -> Result<Vec<u8>, VfsError> {
-    serde_json::to_vec_pretty(doc).map_err(VfsError::from)
+    serde_json::to_vec_pretty(doc).map_err(crate::error::map_json_error)
 }
 
 /// Serializes a snapshot document to Gzip-compressed JSON bytes.
@@ -385,7 +385,8 @@ pub fn deserialize_bcss(raw_bytes: &[u8]) -> Result<SnapshotDocument, VfsError> 
         raw_bytes.to_vec()
     };
 
-    let doc: SnapshotDocument = serde_json::from_slice(&json_bytes).map_err(VfsError::from)?;
+    let doc: SnapshotDocument =
+        serde_json::from_slice(&json_bytes).map_err(crate::error::map_json_error)?;
 
     if doc.schema_version != BCSS_SCHEMA_VERSION {
         return Err(VfsError::SchemaVersionMismatch {

@@ -13,6 +13,7 @@ pub mod format_converter;
 pub mod jobs;
 mod media;
 mod picture;
+pub mod plugins;
 mod sync;
 mod table;
 mod text;
@@ -22,17 +23,27 @@ pub use autocompare_diff::hex::HexAlignment;
 pub use folder::{FolderCompare, compare_folders_cancellable};
 pub use folder_merge::FolderMerge;
 pub use format_converter::{
-    FormatConvertError, FormatConverterRegistry, FormatRule, FormatTransform,
-    MAX_CONVERTER_OUTPUT_BYTES,
+    CanonicalJsonPlugin, FormatConvertError, FormatConverterPlugin, FormatConverterRegistry,
+    FormatDescriptor, FormatPluginRegistry, FormatRule, FormatTransform, FormatTransformKind,
+    MAX_CONVERTER_OUTPUT_BYTES, RuleConverterPlugin, builtin_format_plugins,
+    default_format_plugin_registry,
 };
 pub use jobs::{JobHandle, JobProgress, JobRunner};
 pub use media::{AudioTolerance, compare_audio_files_with_tolerance};
+pub use plugins::{
+    AudioComparatorPlugin, FolderComparatorPlugin, HexComparatorPlugin, PictureComparatorPlugin,
+    TableComparatorPlugin, TextComparatorPlugin, builtin_comparator_plugins,
+    default_comparator_registry,
+};
 pub use sync::{
     SyncLiveLog, SyncMode, SyncPlanner, gui_action_for, gui_skip_reason_for, gui_sync_modes,
     gui_sync_options, is_sync_conflict_reason, sync_conflict_next, sync_conflict_prev,
 };
 pub use table::{TableKeyFileComparison, TableKeyOptions};
-pub use vfs_compare::{compare_vfs_folders, compare_vfs_folders_cancellable};
+pub use vfs_compare::{
+    compare_folder_uris, compare_folder_uris_with_vfs, compare_vfs_folders,
+    compare_vfs_folders_cancellable,
+};
 
 use std::fmt;
 use std::path::Path;
@@ -90,6 +101,15 @@ pub struct TextOptions {
     /// Treat unimportant/minor differences (comments, minor edits) as minor.
     #[serde(default)]
     pub minor_unimportant: bool,
+    /// Ignore single-line and block comment differences using the resolved grammar preset.
+    #[serde(default)]
+    pub ignore_comments: bool,
+    /// Optional grammar preset id (e.g. "rust", "python", "sql") or "auto" for extension detection.
+    #[serde(default)]
+    pub grammar_preset: Option<String>,
+    /// Run matching [`FormatPluginRegistry`] pre-comparison converters before diffing.
+    #[serde(default)]
+    pub convert_formats: bool,
     /// Optional line indices to suppress / mark ignored (row flag, not deletion).
     #[serde(default)]
     pub suppressed_lines: Vec<u64>,
@@ -121,6 +141,17 @@ pub struct TextComparison {
 /// Compares two text files line by line, honouring `opts`.
 pub fn compare_text_files(left: &Path, right: &Path, opts: &TextOptions) -> Result<TextComparison> {
     text::compare_text_files(left, right, opts)
+}
+
+/// Compares two text files line by line using an explicitly injected [`FormatPluginRegistry`]
+/// when `opts.convert_formats` is enabled.
+pub fn compare_text_files_with_formats(
+    left: &Path,
+    right: &Path,
+    opts: &TextOptions,
+    formats: &FormatPluginRegistry,
+) -> Result<TextComparison> {
+    text::compare_text_files_with_formats(left, right, opts, formats)
 }
 
 /// Compares two in-memory line vectors (wave-66V backend apply-edit).

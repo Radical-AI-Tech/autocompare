@@ -1,12 +1,12 @@
-//! Virtual filesystem abstraction layer for Beyond Compare replica.
+//! Virtual filesystem abstraction layer for AutoCompare.
 //!
-//! Provides clean, symlink-safe abstractions over:
-//! - Local physical filesystems ([`LocalFs`]) with symlink cycle prevention and atomic writes
-//! - Pure-Rust Zip archives ([`ZipFs`])
-//! - Pure-Rust Tar and Tar.gz archives ([`TarGzFs`])
-//! - Versioned Beyond Compare Session Snapshot (.bcss) persistence and virtual browsing ([`SnapshotFs`])
+//! Provides symlink-safe [`Vfs`] and [`VfsPlugin`] implementations over:
+//! - Local physical filesystems ([`LocalFs`], [`LocalFsPlugin`])
+//! - Pure-Rust Zip archives ([`ZipFs`], [`ZipFsPlugin`])
+//! - Pure-Rust Tar and Tar.gz archives ([`TarGzFs`], [`TarGzFsPlugin`])
+//! - Beyond Compare Session Snapshot (`.bcss`) persistence ([`SnapshotFs`], [`SnapshotFsPlugin`])
 //!
-//! Layer 1: Domain & VFS abstractions.
+//! Layer 1: Domain & VFS implementations built over Layer 0 [`autocompare_vfs_api`].
 
 #![forbid(unsafe_code)]
 
@@ -26,7 +26,11 @@ pub use archive_zip::{ArchiveFs, ZipFs, create_zip_archive, create_zip_from_vfs}
 pub use error::VfsError;
 pub use local::LocalFs;
 pub use path::{VfsPath, VfsPathAncestors};
-pub use registry::{VfsFactory, VfsRegistry, VfsUri, detect_scheme_from_path};
+pub use registry::{
+    FnVfsPlugin, LocalFsPlugin, SnapshotFsPlugin, SubpathVfs, TarGzFsPlugin, VfsFactory, VfsPlugin,
+    VfsPluginRegistry, VfsProviderDescriptor, VfsRegistry, VfsUri, ZipFsPlugin,
+    builtin_vfs_plugins, default_vfs_plugin_registry, detect_scheme_from_path,
+};
 pub use snapshot::{
     BCSS_SCHEMA_VERSION, DetailedSnapshotDiff, SnapshotDiffSummary, SnapshotDocument,
     SnapshotEntry, SnapshotFs, create_deep_snapshot, create_shallow_snapshot, create_snapshot,

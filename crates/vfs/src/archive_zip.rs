@@ -48,10 +48,10 @@ pub fn create_zip_archive(entries: &[(&VfsPath, &[u8])]) -> Result<Vec<u8>, VfsE
         }
         writer
             .start_file(path.as_str(), options)
-            .map_err(VfsError::from)?;
+            .map_err(crate::error::map_zip_error)?;
         writer.write_all(data).map_err(VfsError::Io)?;
     }
-    writer.finish().map_err(VfsError::from)?;
+    writer.finish().map_err(crate::error::map_zip_error)?;
     Ok(buffer)
 }
 
@@ -102,16 +102,16 @@ pub fn create_zip_from_vfs(
             };
             writer
                 .add_directory(&dir_name, file_options)
-                .map_err(VfsError::from)?;
+                .map_err(crate::error::map_zip_error)?;
         } else {
             writer
                 .start_file(&rel_path, file_options)
-                .map_err(VfsError::from)?;
+                .map_err(crate::error::map_zip_error)?;
             let content = vfs.read_all(&entry.path, 1024 * 1024 * 64)?;
             writer.write_all(&content).map_err(VfsError::Io)?;
         }
     }
-    writer.finish().map_err(VfsError::from)?;
+    writer.finish().map_err(crate::error::map_zip_error)?;
     Ok(buffer)
 }
 
@@ -138,7 +138,7 @@ impl ZipFs {
     /// Returns [`VfsError::CorruptedArchive`] if the buffer is not a valid zip archive.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, VfsError> {
         let cursor = Cursor::new(&bytes);
-        let mut archive = ZipArchive::new(cursor).map_err(VfsError::from)?;
+        let mut archive = ZipArchive::new(cursor).map_err(crate::error::map_zip_error)?;
         let comment = std::str::from_utf8(archive.comment())
             .ok()
             .filter(|s| !s.is_empty())
@@ -151,7 +151,9 @@ impl ZipFs {
 
         let count = archive.len();
         for index in 0..count {
-            let file = archive.by_index(index).map_err(VfsError::from)?;
+            let file = archive
+                .by_index(index)
+                .map_err(crate::error::map_zip_error)?;
             let raw_name = file.name();
 
             // Skip internal zip artifacts like __MACOSX
@@ -409,9 +411,11 @@ impl Vfs for ZipFs {
         }
 
         let cursor = Cursor::new(self.data.as_ref());
-        let mut archive = ZipArchive::new(cursor).map_err(VfsError::from)?;
+        let mut archive = ZipArchive::new(cursor).map_err(crate::error::map_zip_error)?;
 
-        let mut zip_file = archive.by_index(item.zip_index).map_err(VfsError::from)?;
+        let mut zip_file = archive
+            .by_index(item.zip_index)
+            .map_err(crate::error::map_zip_error)?;
         // No pre-allocation from the untrusted central-directory size.
         let mut buffer = Vec::new();
         zip_file.read_to_end(&mut buffer).map_err(VfsError::Io)?;

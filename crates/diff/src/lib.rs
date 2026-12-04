@@ -9,6 +9,7 @@
 mod audio;
 mod engine;
 pub mod grammar;
+pub mod grammar_presets;
 pub mod hex;
 mod image;
 pub mod media_tags;
@@ -27,6 +28,10 @@ pub use grammar::{
     GrammarLineDiff, GrammarOptions, GrammarToken, Importance, TokenKind, WhitespaceRule,
     compare_lines_importance, diff_lines_with_grammar, grammar_inline_diff, is_blank_line,
     normalize_line, normalize_lines, strip_comments,
+};
+pub use grammar_presets::{
+    builtin_grammar_plugins, comment_rule_from_syntax, comment_rules_from_descriptor,
+    default_grammar_registry, grammar_options_from_descriptor, string_rule_from_syntax,
 };
 pub use image::{
     PictureDiff, PictureOptions, RgbaImage, decode_image, decode_png, diff_pictures,

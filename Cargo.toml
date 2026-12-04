@@ -9,6 +9,12 @@ members = [
     "crates/sessions",
     "crates/reports",
     "crates/server",
+    "crates/store-api",
+    "crates/store-redb",
+    "crates/comparator-api",
+    "crates/grammar-api",
+    "crates/vfs-api",
+    "crates/format-api",
     "apps/desktop/src-tauri",
     "xtask",
 ]

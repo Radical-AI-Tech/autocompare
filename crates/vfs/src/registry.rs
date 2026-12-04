@@ -1,14 +1,19 @@
-//! URI-routed Virtual Filesystem registry.
+//! URI-routed Virtual Filesystem registry and built-in [`VfsPlugin`] providers.
 //!
-//! Routes scheme-qualified URIs (`file://`, `zip://`, `tar://`, `bcss://`, or
-//! user-registered custom schemes) and plain local paths to concrete [`Vfs`]
-//! implementations without hardcoding filesystem types in callers.
+//! Wraps [`autocompare_vfs_api::VfsPluginRegistry`] with built-in providers for
+//! `file://` ([`LocalFsPlugin`]), `zip://` ([`ZipFsPlugin`]), `tar://` / `tgz://`
+//! ([`TarGzFsPlugin`]), and `bcss://` ([`SnapshotFsPlugin`]) while allowing L3
+//! hosts (`src-tauri`, `autocompare-server`, `autocompare-cli`) to inject
+//! [`VfsPluginRegistry`] directly.
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Arc;
+
+pub use autocompare_vfs_api::{
+    FnVfsPlugin, SubpathVfs, VfsFactory, VfsPlugin, VfsPluginRegistry, VfsProviderDescriptor,
+    VfsUri, detect_scheme_from_path,
+};
 
 use crate::archive_tar::TarGzFs;
 use crate::archive_zip::ZipFs;
@@ -18,82 +23,106 @@ use crate::path::VfsPath;
 use crate::snapshot::SnapshotFs;
 use crate::trait_def::Vfs;
 
-/// Factory closure that opens a [`Vfs`] instance for a scheme-stripped target path/authority.
-pub type VfsFactory = Arc<dyn Fn(&str) -> Result<Box<dyn Vfs>, VfsError> + Send + Sync>;
+/// Built-in local directory [`VfsPlugin`] (`file://`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LocalFsPlugin;
 
-/// Parsed components of a VFS URI or plain local path.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VfsUri {
-    /// Lowercase scheme identifier (e.g., `"file"`, `"zip"`, `"tar"`, `"bcss"`).
-    pub scheme: String,
-    /// Scheme-stripped target path or authority (e.g., `"/tmp/archive.zip"`).
-    pub target: String,
-    /// Optional internal [`VfsPath`] specified after `#` (defaults to root).
-    pub subpath: VfsPath,
-}
+impl VfsPlugin for LocalFsPlugin {
+    fn descriptor(&self) -> VfsProviderDescriptor {
+        VfsProviderDescriptor::new("local", "Local Filesystem")
+            .with_schemes(["file"])
+            .with_read_only(false)
+            .with_priority(-100)
+    }
 
-impl VfsUri {
-    /// Parses a URI string (`scheme://target[#subpath]`) or auto-detects a plain path.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`VfsError::InvalidPath`] if the optional `#subpath` fragment is invalid.
-    pub fn parse(input: &str) -> Result<Self, VfsError> {
-        let trimmed = input.trim();
-        let (main_part, fragment) = match trimmed.split_once('#') {
-            Some((left, right)) => (left, Some(right)),
-            None => (trimmed, None),
-        };
-
-        let subpath = match fragment {
-            Some(frag) if !frag.trim().is_empty() => VfsPath::new(frag.trim())?,
-            _ => VfsPath::root(),
-        };
-
-        if let Some((raw_scheme, raw_target)) = main_part.split_once("://") {
-            let scheme = raw_scheme.trim().to_ascii_lowercase();
-            if scheme.is_empty() {
-                return Err(VfsError::InvalidPath("empty URI scheme".to_string()));
-            }
-            return Ok(Self {
-                scheme,
-                target: raw_target.to_string(),
-                subpath,
-            });
-        }
-
-        let detected = detect_scheme_from_path(main_part);
-        Ok(Self {
-            scheme: detected.to_string(),
-            target: main_part.to_string(),
-            subpath,
-        })
+    fn open(&self, _scheme: &str, target: &str) -> Result<Box<dyn Vfs>, VfsError> {
+        let fs = LocalFs::new(Path::new(target))?;
+        Ok(Box::new(fs))
     }
 }
 
-/// Auto-detects the appropriate built-in VFS scheme from a plain file or directory path.
+/// Built-in `.zip` archive [`VfsPlugin`] (`zip://`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ZipFsPlugin;
+
+impl VfsPlugin for ZipFsPlugin {
+    fn descriptor(&self) -> VfsProviderDescriptor {
+        VfsProviderDescriptor::new("zip", "Zip Archive")
+            .with_schemes(["zip"])
+            .with_extensions(["zip"])
+            .with_read_only(true)
+            .with_priority(20)
+    }
+
+    fn open(&self, _scheme: &str, target: &str) -> Result<Box<dyn Vfs>, VfsError> {
+        let fs = ZipFs::open_file(Path::new(target))?;
+        Ok(Box::new(fs))
+    }
+}
+
+/// Built-in `.tar` / `.tar.gz` / `.tgz` archive [`VfsPlugin`] (`tar://`, `tgz://`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct TarGzFsPlugin;
+
+impl VfsPlugin for TarGzFsPlugin {
+    fn descriptor(&self) -> VfsProviderDescriptor {
+        VfsProviderDescriptor::new("tar_gz", "Tar / Gzip Archive")
+            .with_schemes(["tar", "tgz"])
+            .with_extensions(["tar.gz", "tgz", "tar", "gz"])
+            .with_read_only(true)
+            .with_priority(20)
+    }
+
+    fn open(&self, _scheme: &str, target: &str) -> Result<Box<dyn Vfs>, VfsError> {
+        let fs = TarGzFs::open_file(Path::new(target))?;
+        Ok(Box::new(fs))
+    }
+}
+
+/// Built-in `.bcss` session snapshot [`VfsPlugin`] (`bcss://`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SnapshotFsPlugin;
+
+impl VfsPlugin for SnapshotFsPlugin {
+    fn descriptor(&self) -> VfsProviderDescriptor {
+        VfsProviderDescriptor::new("bcss", "Session Snapshot (.bcss)")
+            .with_schemes(["bcss"])
+            .with_extensions(["bcss"])
+            .with_read_only(true)
+            .with_priority(25)
+    }
+
+    fn open(&self, _scheme: &str, target: &str) -> Result<Box<dyn Vfs>, VfsError> {
+        let fs = SnapshotFs::open_file(Path::new(target))?;
+        Ok(Box::new(fs))
+    }
+}
+
+/// Returns boxed instances of all 4 built-in [`VfsPlugin`] providers.
 #[must_use]
-pub fn detect_scheme_from_path(path: &str) -> &'static str {
-    let lower = path.to_ascii_lowercase();
-    if lower.ends_with(".zip") {
-        "zip"
-    } else if lower.ends_with(".tar.gz")
-        || lower.ends_with(".tgz")
-        || lower.ends_with(".tar")
-        || lower.ends_with(".gz")
-    {
-        "tar"
-    } else if lower.ends_with(".bcss") {
-        "bcss"
-    } else {
-        "file"
-    }
+pub fn builtin_vfs_plugins() -> Vec<Box<dyn VfsPlugin>> {
+    vec![
+        Box::new(LocalFsPlugin),
+        Box::new(ZipFsPlugin),
+        Box::new(TarGzFsPlugin),
+        Box::new(SnapshotFsPlugin),
+    ]
 }
 
-/// Extensible registry mapping URI schemes to [`Vfs`] opener factories.
-#[derive(Default)]
+/// Constructs a [`VfsPluginRegistry`] pre-populated with all built-in [`VfsPlugin`] providers.
+#[must_use]
+pub fn default_vfs_plugin_registry() -> VfsPluginRegistry {
+    let mut reg = VfsPluginRegistry::new();
+    for plugin in builtin_vfs_plugins() {
+        let _ = reg.register(plugin);
+    }
+    reg
+}
+
+/// Extensible registry mapping URI schemes and extensions to [`VfsPlugin`] providers.
+#[derive(Clone, Default)]
 pub struct VfsRegistry {
-    factories: BTreeMap<String, VfsFactory>,
+    inner: VfsPluginRegistry,
 }
 
 impl std::fmt::Debug for VfsRegistry {
@@ -109,7 +138,7 @@ impl VfsRegistry {
     #[must_use]
     pub fn empty() -> Self {
         Self {
-            factories: BTreeMap::new(),
+            inner: VfsPluginRegistry::empty(),
         }
     }
 
@@ -117,56 +146,59 @@ impl VfsRegistry {
     /// `file://`, `zip://`, `tar://`, `tgz://`, and `bcss://`.
     #[must_use]
     pub fn with_builtins() -> Self {
-        let mut reg = Self::empty();
-        reg.register_scheme(
-            "file",
-            Arc::new(|target: &str| {
-                let fs = LocalFs::new(Path::new(target))?;
-                Ok(Box::new(fs))
-            }),
-        );
-        reg.register_scheme(
-            "zip",
-            Arc::new(|target: &str| {
-                let fs = ZipFs::open_file(Path::new(target))?;
-                Ok(Box::new(fs))
-            }),
-        );
-        let tar_factory: VfsFactory = Arc::new(|target: &str| {
-            let fs = TarGzFs::open_file(Path::new(target))?;
-            Ok(Box::new(fs))
-        });
-        reg.register_scheme("tar", Arc::clone(&tar_factory));
-        reg.register_scheme("tgz", tar_factory);
-        reg.register_scheme(
-            "bcss",
-            Arc::new(|target: &str| {
-                let fs = SnapshotFs::open_file(Path::new(target))?;
-                Ok(Box::new(fs))
-            }),
-        );
-        reg
-    }
-
-    /// Registers or replaces the factory for `scheme` (normalized to ASCII lowercase).
-    pub fn register_scheme(&mut self, scheme: impl Into<String>, factory: VfsFactory) {
-        let key = scheme.into().trim().to_ascii_lowercase();
-        if !key.is_empty() {
-            self.factories.insert(key, factory);
+        Self {
+            inner: default_vfs_plugin_registry(),
         }
     }
 
-    /// Returns `true` if a factory is registered for `scheme`.
+    /// Wraps an existing [`VfsPluginRegistry`].
+    #[must_use]
+    pub const fn from_plugin_registry(inner: VfsPluginRegistry) -> Self {
+        Self { inner }
+    }
+
+    /// Borrows the underlying [`VfsPluginRegistry`].
+    #[must_use]
+    pub const fn as_plugin_registry(&self) -> &VfsPluginRegistry {
+        &self.inner
+    }
+
+    /// Consumes this wrapper and returns the inner [`VfsPluginRegistry`].
+    #[must_use]
+    pub fn into_plugin_registry(self) -> VfsPluginRegistry {
+        self.inner
+    }
+
+    /// Registers a [`VfsPlugin`] implementation directly.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`VfsError::InvalidPath`] if the plugin descriptor is invalid.
+    pub fn register_plugin(&mut self, plugin: Box<dyn VfsPlugin>) -> Result<(), VfsError> {
+        self.inner.register(plugin)
+    }
+
+    /// Registers or replaces the factory closure for `scheme` (normalized to ASCII lowercase).
+    pub fn register_scheme(&mut self, scheme: impl Into<String>, factory: VfsFactory) {
+        self.inner.register_scheme(scheme, factory);
+    }
+
+    /// Returns metadata for all registered [`VfsPlugin`] providers.
+    #[must_use]
+    pub fn descriptors(&self) -> Vec<VfsProviderDescriptor> {
+        self.inner.descriptors()
+    }
+
+    /// Returns `true` if a provider is registered for `scheme`.
     #[must_use]
     pub fn supports(&self, scheme: &str) -> bool {
-        self.factories
-            .contains_key(&scheme.trim().to_ascii_lowercase())
+        self.inner.supports(scheme)
     }
 
     /// Returns all registered scheme names in deterministic sorted order.
     #[must_use]
     pub fn schemes(&self) -> Vec<String> {
-        self.factories.keys().cloned().collect()
+        self.inner.schemes()
     }
 
     /// Opens a [`Vfs`] from a URI or plain path, discarding any `#subpath` fragment.
@@ -176,8 +208,17 @@ impl VfsRegistry {
     /// Returns [`VfsError::UnsupportedFormat`] if the scheme is not registered,
     /// or propagates any underlying VFS open error.
     pub fn open(&self, uri_or_path: &str) -> Result<Box<dyn Vfs>, VfsError> {
-        let (vfs, _subpath) = self.open_with_subpath(uri_or_path)?;
-        Ok(vfs)
+        self.inner.open(uri_or_path)
+    }
+
+    /// Opens a [`Vfs`] from a URI or plain path and scopes its root to `#subpath` when present.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VfsError::UnsupportedFormat`] if the scheme is not registered,
+    /// or propagates any underlying VFS open error.
+    pub fn open_scoped(&self, uri_or_path: &str) -> Result<Box<dyn Vfs>, VfsError> {
+        self.inner.open_scoped(uri_or_path)
     }
 
     /// Opens a [`Vfs`] from a URI or plain path and also returns its parsed `#subpath`.
@@ -191,15 +232,7 @@ impl VfsRegistry {
         &self,
         uri_or_path: &str,
     ) -> Result<(Box<dyn Vfs>, VfsPath), VfsError> {
-        let parsed = VfsUri::parse(uri_or_path)?;
-        let factory = self.factories.get(&parsed.scheme).ok_or_else(|| {
-            VfsError::UnsupportedFormat(format!(
-                "no VFS provider registered for scheme '{}://'",
-                parsed.scheme
-            ))
-        })?;
-        let vfs = factory(&parsed.target)?;
-        Ok((vfs, parsed.subpath))
+        self.inner.open_with_subpath(uri_or_path)
     }
 }
 
@@ -212,6 +245,8 @@ impl VfsRegistry {
 )]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+
     use crate::archive_tar::create_tar_gz_archive;
     use crate::archive_zip::create_zip_archive;
     use crate::snapshot::{SnapshotDocument, SnapshotEntry, serialize_bcss_json};
@@ -249,21 +284,21 @@ mod tests {
     #[test]
     fn opens_local_zip_tar_and_bcss_through_registry() {
         let reg = VfsRegistry::with_builtins();
+        assert_eq!(reg.descriptors().len(), 4);
         assert!(reg.supports("file"));
         assert!(reg.supports("zip"));
         assert!(reg.supports("tar"));
+        assert!(reg.supports("tgz"));
         assert!(reg.supports("bcss"));
 
         let tmp = make_temp_dir("builtins");
         std::fs::write(tmp.join("hello.txt"), b"world").expect("write hello");
 
-        // 1. LocalFs via file://
         let file_uri = format!("file://{}#hello.txt", tmp.display());
         let (local_vfs, sub) = reg.open_with_subpath(&file_uri).expect("open file://");
         assert_eq!(sub.as_str(), "hello.txt");
         assert_eq!(local_vfs.read_all(&sub, 1024).expect("read"), b"world");
 
-        // 2. ZipFs via zip://
         let zip_path = tmp.join("bundle.zip");
         let entry_path = VfsPath::new("nested/a.txt").expect("vfs path");
         let zip_bytes = create_zip_archive(&[(&entry_path, b"from-zip")]).expect("zip");
@@ -276,7 +311,6 @@ mod tests {
             b"from-zip"
         );
 
-        // 3. TarGzFs via plain .tar.gz auto-detection
         let tar_path = tmp.join("bundle.tar.gz");
         let tar_bytes = create_tar_gz_archive(&[(&entry_path, b"from-tar")]).expect("tar");
         std::fs::write(&tar_path, tar_bytes).expect("write tar");
@@ -289,7 +323,6 @@ mod tests {
             b"from-tar"
         );
 
-        // 4. SnapshotFs via bcss://
         let bcss_path = tmp.join("tree.bcss");
         let mut doc = SnapshotDocument::new("demo");
         doc.add_entry(SnapshotEntry {
