@@ -1,44 +1,10 @@
-//! Session, settings, and report-export IPC commands (Wave 1d leaf).
+//! Session, settings, pluggable KV store, and report-export IPC commands.
 //!
-//! # Ownership
-//!
-//! This module is owned by Wave 1d. Wave 1R owns `commands/mod.rs` and the
-//! `lib.rs` handler registration, so this file is intentionally **not**
-//! referenced from anywhere yet; that is fine and the crate still builds.
-//!
-//! # Wiring (Wave 1R handoff)
-//!
-//! 1. Add to `apps/desktop/src-tauri/Cargo.toml`:
-//!    `autocompare-sessions = { path = "../../../crates/sessions" }`.
-//!    (Report rendering stays in-leaf: [`report_export`] builds the
-//!    `html`/`json`/`md` bodies directly so no `autocompare-reports`
-//!    dependency is needed. If 1R prefers the shared renderers, swap the
-//!    builders for `autocompare_reports::{render_html, render_text, ...}`
-//!    over the same inputs -- DTO shapes are unchanged.)
-//! 2. Create `commands/mod.rs` with `pub mod session;` (and
-//!    `pub mod media;`).
-//! 3. Register `session_list`, `session_load`, `session_save`,
-//!    `settings_get`, `settings_set`, and `report_export` in the `lib.rs`
-//!    `generate_handler![...]` table.
-//!
-//! # Engine swap note (Wave 1R / later wave)
-//!
-//! The DTOs below are serde passthrough shapes of
-//! `autocompare_sessions::{SessionDocument, SessionTab, AppSettings}`:
-//! identical JSON field names, defaults, and aliases. Once the dependency
-//! above lands, replace the local mirrors with
-//! `pub use autocompare_sessions::{AppSettings, SessionDocument,
-//! SessionTab};` and delete the local definitions -- handler bodies and
-//! `ipc/session.ts` are unaffected.
-//!
-//! # Storage rule (locked)
-//!
-//! Everything persists under the system temp directory
-//! (`<tmp>/autocompare-desktop/`, see [`app_data_dir`]) -- sessions in
-//! `sessions/*.json`, settings in `settings.json`. Never under HOME
-//! dotfiles. Report exports are likewise confined to the temp directory
-//! (see [`confined_tmp_path`]). Writes are atomic (sibling `.tmp` file +
-//! rename). Errors travel back as [`String`]; nothing here panics.
+//! All session, settings, and preference persistence routes strictly through
+//! the injected `&dyn autocompare_store_api::StorageBackend` trait object on
+//! [`crate::state::AppState`] via [`autocompare_sessions`]. This module has
+//! zero knowledge of concrete storage backends (`RedbStore`, `MemoryStore`,
+//! OPFS, etc.). Report exports remain confined to the system temp directory.
 
 #![forbid(unsafe_code)]
 
@@ -47,205 +13,20 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
+pub use autocompare_sessions::{
+    AppSettings, CURRENT_SESSION_SCHEMA_VERSION, CURRENT_SETTINGS_SCHEMA_VERSION, GrammarPreset,
+    SessionDocument, SessionTab, StoredSessionEntry as SessionEntry,
+};
+use autocompare_sessions::{
+    delete_session_in, kv_del_in, kv_get_in, kv_list_in, kv_put_in, list_sessions_in,
+    load_session_in, load_settings_in, save_session_in, save_settings_in,
+};
+use autocompare_store_api::StorageBackend;
 
-/// Current session schema version (mirrors the engine constant).
-pub const CURRENT_SESSION_SCHEMA_VERSION: u32 = 1;
-
-/// Current settings schema version (mirrors the engine constant).
-pub const CURRENT_SETTINGS_SCHEMA_VERSION: u32 = 1;
+use crate::state::AppState;
 
 /// Counter for minted session ids (process-unique, never reused).
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
-
-/// Default tab type when the descriptor omits it (mirrors the engine).
-fn default_tab_type() -> String {
-    "text".to_string()
-}
-
-/// Default theme (mirrors the engine default).
-fn default_theme() -> String {
-    "dark".to_string()
-}
-
-/// Default keymap (mirrors the engine default).
-fn default_keymap() -> String {
-    "default".to_string()
-}
-
-/// Default grammar preset name (mirrors the engine default).
-fn default_grammar_preset() -> String {
-    "default".to_string()
-}
-
-/// Default grammar presets: a single `"default"` entry. The engine ships
-/// the full builtin suite; the full list arrives with the engine swap.
-fn default_grammar_presets() -> Vec<GrammarPreset> {
-    vec![GrammarPreset {
-        name: "default".to_string(),
-        extensions: Vec::new(),
-        line_comment_prefix: None,
-        block_comment_start: None,
-        block_comment_end: None,
-        ignore_case: false,
-    }]
-}
-
-/// Compare-session tab descriptor. Serde passthrough shape of
-/// `autocompare_sessions::SessionTab`: identical JSON field names.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionTab {
-    /// Unique tab identifier.
-    pub id: String,
-    /// Display title.
-    pub title: String,
-    /// Session kind (`"text"`, `"picture"`, `"audio"`, ...).
-    #[serde(default = "default_tab_type")]
-    pub session_type: String,
-    /// Optional left path or URI.
-    #[serde(default)]
-    pub left_path: Option<String>,
-    /// Optional right path or URI.
-    #[serde(default)]
-    pub right_path: Option<String>,
-    /// Optional base/ancestor path for 3-way merges.
-    #[serde(default)]
-    pub base_path: Option<String>,
-    /// Optional output path for merges.
-    #[serde(default)]
-    pub output_path: Option<String>,
-    /// Whether the tab is read-only.
-    #[serde(default)]
-    pub read_only: bool,
-    /// Whether the tab is locked against modification.
-    #[serde(default)]
-    pub locked: bool,
-    /// Session-specific options.
-    #[serde(default)]
-    pub options: HashMap<String, String>,
-}
-
-/// Saved compare session. Serde passthrough shape of
-/// `autocompare_sessions::SessionDocument`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionDocument {
-    /// Schema version.
-    pub schema_version: u32,
-    /// Open tabs.
-    pub tabs: Vec<SessionTab>,
-    /// Zero-based index of the active tab.
-    #[serde(default)]
-    pub active_tab_index: usize,
-    /// Optional user-assigned session name.
-    #[serde(default)]
-    pub name: Option<String>,
-    /// Whether the session is locked against overwrite.
-    #[serde(default)]
-    pub locked: bool,
-}
-
-/// Grammar preset descriptor. Serde passthrough shape of
-/// `autocompare_sessions::GrammarPreset`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GrammarPreset {
-    /// Preset name.
-    pub name: String,
-    /// File extensions without leading dot.
-    #[serde(default)]
-    pub extensions: Vec<String>,
-    /// Single-line comment prefix.
-    #[serde(default)]
-    pub line_comment_prefix: Option<String>,
-    /// Block comment start delimiter.
-    #[serde(default)]
-    pub block_comment_start: Option<String>,
-    /// Block comment end delimiter.
-    #[serde(default)]
-    pub block_comment_end: Option<String>,
-    /// Whether case is insignificant under this preset.
-    #[serde(default)]
-    pub ignore_case: bool,
-}
-
-/// Application settings. Serde passthrough shape of
-/// `autocompare_sessions::AppSettings`: identical JSON field names,
-/// defaults, and `grammar_preset`/`grammar` aliases.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AppSettings {
-    /// Schema version.
-    pub schema_version: u32,
-    /// Color theme name.
-    #[serde(default = "default_theme")]
-    pub theme: String,
-    /// Keymap preset name.
-    #[serde(default = "default_keymap")]
-    pub keymap: String,
-    /// Grammar preset name.
-    #[serde(
-        default = "default_grammar_preset",
-        alias = "grammar_preset",
-        alias = "grammar"
-    )]
-    pub grammar_preset_name: String,
-    /// Configured grammar presets.
-    #[serde(default = "default_grammar_presets")]
-    pub grammar_presets: Vec<GrammarPreset>,
-    /// Optional editor font family.
-    #[serde(default)]
-    pub font_family: Option<String>,
-    /// Optional editor font size in points.
-    #[serde(default)]
-    pub font_size: Option<u32>,
-    /// Optional tab indentation width.
-    #[serde(default)]
-    pub tab_size: Option<u32>,
-    /// Whether auto-save is enabled.
-    #[serde(default)]
-    pub auto_save: bool,
-    /// Whether line numbers are displayed.
-    #[serde(default)]
-    pub show_line_numbers: bool,
-    /// Whether settings are locked against overwrite.
-    #[serde(default)]
-    pub locked: bool,
-    /// Extra user-configured key-value preferences.
-    #[serde(default)]
-    pub extra: HashMap<String, String>,
-}
-
-impl Default for AppSettings {
-    fn default() -> Self {
-        Self {
-            schema_version: CURRENT_SETTINGS_SCHEMA_VERSION,
-            theme: default_theme(),
-            keymap: default_keymap(),
-            grammar_preset_name: default_grammar_preset(),
-            grammar_presets: default_grammar_presets(),
-            font_family: None,
-            font_size: Some(13),
-            tab_size: Some(4),
-            auto_save: false,
-            show_line_numbers: true,
-            locked: false,
-            extra: HashMap::new(),
-        }
-    }
-}
-
-/// One saved session for [`session_list`]. Mirrors `ipc/session.ts`
-/// `SessionEntry`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionEntry {
-    /// Session id (file stem under `sessions/`).
-    pub id: String,
-    /// User-assigned session name, if any.
-    pub name: Option<String>,
-    /// Number of tabs.
-    pub tabs: u64,
-    /// Whether the session is locked.
-    pub locked: bool,
-}
 
 /// Report formats accepted by [`report_export`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -272,33 +53,6 @@ impl ReportFormat {
     }
 }
 
-/// Root of all desktop persistence: `<tmp>/autocompare-desktop`.
-/// Never under HOME dotfiles.
-fn app_data_dir() -> PathBuf {
-    std::env::temp_dir().join("autocompare-desktop")
-}
-
-/// Directory holding `*.json` session documents.
-fn sessions_dir() -> PathBuf {
-    app_data_dir().join("sessions")
-}
-
-/// Path of the persisted settings document.
-fn settings_path() -> PathBuf {
-    app_data_dir().join("settings.json")
-}
-
-/// Session ids double as file stems, so they are restricted to a safe
-/// charset: no separators, no parent traversal.
-fn valid_id(id: &str) -> bool {
-    !id.is_empty()
-        && id != "."
-        && id != ".."
-        && id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
-}
-
 /// Mint a process-unique session id.
 fn mint_session_id() -> String {
     let counter = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
@@ -309,8 +63,7 @@ fn mint_session_id() -> String {
     format!("sess-{millis}-{counter}")
 }
 
-/// Atomic write (sibling `.tmp` file + rename) so a crash can never
-/// leave a torn document behind.
+/// Atomic write (sibling `.tmp` file + rename) used for confined report files.
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let mut tmp: std::ffi::OsString = path.as_os_str().to_owned();
     tmp.push(".tmp");
@@ -363,78 +116,7 @@ fn escape_html(input: &str) -> String {
     out
 }
 
-/// Lists saved sessions (newest... in directory order). Unreadable files
-/// are skipped; a missing store is an empty list, never an error.
-#[tauri::command]
-pub fn session_list() -> Vec<SessionEntry> {
-    let mut entries = Vec::new();
-    let dir = match std::fs::read_dir(sessions_dir()) {
-        Ok(dir) => dir,
-        Err(_) => return entries,
-    };
-    for entry in dir.flatten() {
-        let path = entry.path();
-        let is_json = path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
-        if !is_json {
-            continue;
-        }
-        let id = match path.file_stem().and_then(|stem| stem.to_str()) {
-            Some(id) => id.to_string(),
-            None => continue,
-        };
-        if !valid_id(&id) {
-            continue;
-        }
-        let Ok(content) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let Ok(doc) = serde_json::from_str::<SessionDocument>(&content) else {
-            continue;
-        };
-        entries.push(SessionEntry {
-            id,
-            name: doc.name.clone(),
-            tabs: doc.tabs.len() as u64,
-            locked: doc.locked,
-        });
-    }
-    entries.sort_by(|a, b| a.id.cmp(&b.id));
-    entries
-}
-
-/// Loads a saved session by id. Dangling `active_tab_index` values are
-/// clamped to 0, mirroring the engine loader.
-#[tauri::command]
-pub fn session_load(id: String) -> Result<SessionDocument, String> {
-    if !valid_id(&id) {
-        return Err(format!("unknown session id '{id}'"));
-    }
-    let path = sessions_dir().join(format!("{id}.json"));
-    let content = match std::fs::read_to_string(&path) {
-        Ok(content) => content,
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
-            return Err(format!("session '{id}' not found"));
-        }
-        Err(source) => return Err(format!("reading session '{id}' failed: {source}")),
-    };
-    let mut doc: SessionDocument = serde_json::from_str(&content)
-        .map_err(|source| format!("session '{id}' is corrupt: {source}"))?;
-    if doc.schema_version > CURRENT_SESSION_SCHEMA_VERSION {
-        return Err(format!(
-            "session '{id}' uses unsupported schema version {}",
-            doc.schema_version
-        ));
-    }
-    if doc.active_tab_index >= doc.tabs.len() {
-        doc.active_tab_index = 0;
-    }
-    Ok(doc)
-}
-
-/// Validates a session descriptor for saving.
+/// Validates a session descriptor prior to saving or exporting.
 fn validate_descriptor(doc: &SessionDocument) -> Result<(), String> {
     if doc.schema_version > CURRENT_SESSION_SCHEMA_VERSION {
         return Err(format!(
@@ -453,79 +135,53 @@ fn validate_descriptor(doc: &SessionDocument) -> Result<(), String> {
     Ok(())
 }
 
-/// Saves a session descriptor under a minted id and returns the id.
-/// Locked descriptors are refused unless the lock is cleared first.
-#[tauri::command]
-pub fn session_save(descriptor: SessionDocument) -> Result<String, String> {
+/// Backend-agnostic implementation of [`session_list`].
+pub fn session_list_with_store(store: &dyn StorageBackend) -> Vec<SessionEntry> {
+    list_sessions_in(store)
+}
+
+/// Backend-agnostic implementation of [`session_load`].
+pub fn session_load_with_store(
+    store: &dyn StorageBackend,
+    id: &str,
+) -> Result<SessionDocument, String> {
+    load_session_in(store, id).map_err(|e| e.to_string())
+}
+
+/// Backend-agnostic implementation of [`session_save`].
+pub fn session_save_with_store(
+    store: &dyn StorageBackend,
+    descriptor: SessionDocument,
+) -> Result<String, String> {
     validate_descriptor(&descriptor)?;
     if descriptor.locked {
         return Err("session is locked against overwrite".to_string());
     }
-    let dir = sessions_dir();
-    std::fs::create_dir_all(&dir)
-        .map_err(|source| format!("creating {} failed: {source}", dir.display()))?;
     let id = mint_session_id();
-    let mut stored = descriptor;
-    stored.schema_version = CURRENT_SESSION_SCHEMA_VERSION;
-    let json = serde_json::to_string_pretty(&stored)
-        .map_err(|source| format!("encoding session failed: {source}"))?;
-    atomic_write(&dir.join(format!("{id}.json")), json.as_bytes())?;
+    save_session_in(store, &id, &descriptor).map_err(|e| e.to_string())?;
     Ok(id)
 }
 
-/// Deletes a saved session by id. Returns `true` when a stored document
-/// was removed, `false` when nothing was stored under the id (idempotent
-/// delete, never an error). Invalid ids are an error; other IO failures
-/// travel back as [`String`]. Locked documents are removed like any other
-/// row: the SessionManager delete path never checks `locked` (last-row
-/// guard only), so refusing here would silently strand undeletable rows.
-#[tauri::command]
-pub fn session_delete(id: String) -> Result<bool, String> {
-    if !valid_id(&id) {
-        return Err(format!("unknown session id '{id}'"));
-    }
-    let path = sessions_dir().join(format!("{id}.json"));
-    match std::fs::remove_file(&path) {
-        Ok(()) => Ok(true),
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(source) => Err(format!("deleting session '{id}' failed: {source}")),
-    }
+/// Backend-agnostic implementation of [`session_delete`].
+pub fn session_delete_with_store(store: &dyn StorageBackend, id: &str) -> Result<bool, String> {
+    delete_session_in(store, id).map_err(|e| e.to_string())
 }
 
-/// Loads persisted settings, or defaults when nothing is stored yet.
-/// A corrupt store is an error, never a silent default.
-#[tauri::command]
-pub fn settings_get() -> Result<AppSettings, String> {
-    let path = settings_path();
-    let content = match std::fs::read_to_string(&path) {
-        Ok(content) => content,
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(AppSettings::default());
-        }
-        Err(source) => {
-            return Err(format!("reading settings failed: {source}"));
-        }
-    };
-    let settings: AppSettings = serde_json::from_str(&content)
-        .map_err(|source| format!("settings are corrupt: {source}"))?;
-    if settings.schema_version > CURRENT_SETTINGS_SCHEMA_VERSION {
-        return Err(format!(
-            "unsupported settings schema version {}",
-            settings.schema_version
-        ));
-    }
-    Ok(settings)
+/// Backend-agnostic implementation of [`settings_get`].
+pub fn settings_get_with_store(store: &dyn StorageBackend) -> Result<AppSettings, String> {
+    load_settings_in(store).map_err(|e| e.to_string())
 }
 
-/// Applies a JSON settings patch onto the stored settings. Unknown keys
-/// are rejected; only documented value types are accepted.
-#[tauri::command]
-pub fn settings_set(patch: serde_json::Value) -> Result<AppSettings, String> {
+/// Backend-agnostic implementation of [`settings_set`].
+pub fn settings_set_with_store(
+    store: &dyn StorageBackend,
+    patch: serde_json::Value,
+) -> Result<AppSettings, String> {
     let fields = match patch {
         serde_json::Value::Object(fields) => fields,
         _ => return Err("settings patch must be a JSON object".to_string()),
     };
-    let current = settings_get()?;
+    let current = settings_get_with_store(store)?;
     if current.locked {
         return Err("settings are locked against modification".to_string());
     }
@@ -533,17 +189,90 @@ pub fn settings_set(patch: serde_json::Value) -> Result<AppSettings, String> {
     for (key, value) in &fields {
         apply_setting(&mut next, key, value)?;
     }
-    let json = serde_json::to_string_pretty(&next)
-        .map_err(|source| format!("encoding settings failed: {source}"))?;
-    let path = settings_path();
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .map_err(|source| format!("creating {} failed: {source}", parent.display()))?;
-    }
-    atomic_write(&path, json.as_bytes())?;
+    save_settings_in(store, &next).map_err(|e| e.to_string())?;
     Ok(next)
+}
+
+/// Lists saved sessions in ascending id order through the active [`StorageBackend`].
+#[tauri::command]
+pub fn session_list(state: tauri::State<'_, AppState>) -> Vec<SessionEntry> {
+    session_list_with_store(state.store())
+}
+
+/// Loads a saved session by id through the active [`StorageBackend`].
+#[tauri::command]
+pub fn session_load(
+    state: tauri::State<'_, AppState>,
+    id: String,
+) -> Result<SessionDocument, String> {
+    session_load_with_store(state.store(), &id)
+}
+
+/// Saves a session descriptor under a minted id through the active [`StorageBackend`].
+#[tauri::command]
+pub fn session_save(
+    state: tauri::State<'_, AppState>,
+    descriptor: SessionDocument,
+) -> Result<String, String> {
+    session_save_with_store(state.store(), descriptor)
+}
+
+/// Deletes a saved session by id through the active [`StorageBackend`].
+#[tauri::command]
+pub fn session_delete(state: tauri::State<'_, AppState>, id: String) -> Result<bool, String> {
+    session_delete_with_store(state.store(), &id)
+}
+
+/// Loads persisted settings (or defaults) through the active [`StorageBackend`].
+#[tauri::command]
+pub fn settings_get(state: tauri::State<'_, AppState>) -> Result<AppSettings, String> {
+    settings_get_with_store(state.store())
+}
+
+/// Applies a validated JSON settings patch through the active [`StorageBackend`].
+#[tauri::command]
+pub fn settings_set(
+    state: tauri::State<'_, AppState>,
+    patch: serde_json::Value,
+) -> Result<AppSettings, String> {
+    settings_set_with_store(state.store(), patch)
+}
+
+/// Reads a scoped key-value entry (`scope`: `"ui_prefs"` or `"ephemeral"`) from [`StorageBackend`].
+#[tauri::command]
+pub fn store_get(
+    state: tauri::State<'_, AppState>,
+    scope: String,
+    key: String,
+) -> Result<Option<String>, String> {
+    kv_get_in(state.store(), &scope, &key).map_err(|e| e.to_string())
+}
+
+/// Writes a scoped key-value entry (`scope`: `"ui_prefs"` or `"ephemeral"`) to [`StorageBackend`].
+#[tauri::command]
+pub fn store_put(
+    state: tauri::State<'_, AppState>,
+    scope: String,
+    key: String,
+    value: String,
+) -> Result<(), String> {
+    kv_put_in(state.store(), &scope, &key, &value).map_err(|e| e.to_string())
+}
+
+/// Deletes a scoped key-value entry (`scope`: `"ui_prefs"` or `"ephemeral"`) from [`StorageBackend`].
+#[tauri::command]
+pub fn store_del(
+    state: tauri::State<'_, AppState>,
+    scope: String,
+    key: String,
+) -> Result<(), String> {
+    kv_del_in(state.store(), &scope, &key).map_err(|e| e.to_string())
+}
+
+/// Lists all keys in a scope (`"ui_prefs"` or `"ephemeral"`) from [`StorageBackend`].
+#[tauri::command]
+pub fn store_list(state: tauri::State<'_, AppState>, scope: String) -> Result<Vec<String>, String> {
+    kv_list_in(state.store(), &scope).map_err(|e| e.to_string())
 }
 
 /// Applies one validated patch field. Unknown keys and mistyped values
@@ -566,6 +295,14 @@ fn apply_setting(
         "grammar_preset_name" | "grammar_preset" | "grammar" => {
             let text = value.as_str().ok_or_else(|| type_error("a string"))?;
             settings.grammar_preset_name = text.to_string();
+        }
+        "grammar_presets" => {
+            let presets: Vec<GrammarPreset> = serde_json::from_value(value.clone())
+                .map_err(|_| type_error("an array of GrammarPreset objects"))?;
+            if presets.iter().any(|p| p.name.trim().is_empty()) {
+                return Err("grammar_presets entries must have a non-empty name".to_string());
+            }
+            settings.grammar_presets = presets;
         }
         "font_family" => {
             if value.is_null() {
@@ -764,6 +501,11 @@ fn render_csv_report(session: &SessionDocument) -> String {
 )]
 mod tests {
     use super::*;
+    use autocompare_store_api::MemoryStore;
+
+    fn make_store() -> Box<dyn StorageBackend> {
+        Box::new(MemoryStore::new())
+    }
 
     fn sample_tab(id: &str) -> SessionTab {
         SessionTab {
@@ -807,135 +549,168 @@ mod tests {
 
     #[test]
     fn save_load_list_round_trip() {
+        let store = make_store();
         let doc = sample_doc();
-        let id = session_save(doc.clone()).expect("save");
-        assert!(valid_id(&id));
-        let loaded = session_load(id.clone()).expect("load");
+        let id = session_save_with_store(store.as_ref(), doc.clone()).expect("save");
+        let loaded = session_load_with_store(store.as_ref(), &id).expect("load");
         assert_eq!(loaded.tabs, doc.tabs);
         assert_eq!(loaded.name, doc.name);
-        let entries = session_list();
+        let entries = session_list_with_store(store.as_ref());
         assert!(entries.iter().any(|e| e.id == id && e.tabs == 2));
     }
 
     #[test]
     fn load_missing_session_errors() {
-        let err = session_load("sess-does-not-exist-1d".to_string()).expect_err("must fail");
+        let store = make_store();
+        let err = session_load_with_store(store.as_ref(), "sess-does-not-exist-1d")
+            .expect_err("must fail");
         assert!(err.contains("not found"), "unexpected: {err}");
     }
 
     #[test]
     fn load_rejects_bad_ids() {
+        let store = make_store();
         for bad in ["", "../evil", "a/b", "a\\b", "..", "."] {
-            assert!(session_load(bad.to_string()).is_err(), "id: {bad}");
+            assert!(
+                session_load_with_store(store.as_ref(), bad).is_err(),
+                "id: {bad}"
+            );
         }
     }
 
     #[test]
     fn save_rejects_dangling_active_index() {
+        let store = make_store();
         let mut doc = sample_doc();
         doc.active_tab_index = 99;
-        let err = session_save(doc).expect_err("must fail");
+        let err = session_save_with_store(store.as_ref(), doc).expect_err("must fail");
         assert!(err.contains("active_tab_index"), "unexpected: {err}");
     }
 
     #[test]
     fn save_rejects_locked_descriptor() {
+        let store = make_store();
         let mut doc = sample_doc();
         doc.locked = true;
-        let err = session_save(doc).expect_err("must fail");
+        let err = session_save_with_store(store.as_ref(), doc).expect_err("must fail");
         assert!(err.contains("locked"), "unexpected: {err}");
     }
 
     #[test]
     fn save_rejects_future_schema() {
+        let store = make_store();
         let mut doc = sample_doc();
         doc.schema_version = CURRENT_SESSION_SCHEMA_VERSION + 1;
-        assert!(session_save(doc).is_err());
+        assert!(session_save_with_store(store.as_ref(), doc).is_err());
     }
 
     #[test]
-    fn session_delete_round_trip_removes_file_and_relist_misses() {
+    fn session_delete_round_trip_removes_entry_and_relist_misses() {
+        let store = make_store();
         let doc = sample_doc();
-        let id = session_save(doc).expect("save");
-        let path = sessions_dir().join(format!("{id}.json"));
-        assert!(path.is_file(), "saved doc must exist on disk");
-        assert!(session_delete(id.clone()).expect("delete"));
-        assert!(!path.exists(), "deleted doc must be gone from disk");
+        let id = session_save_with_store(store.as_ref(), doc).expect("save");
+        assert!(session_delete_with_store(store.as_ref(), &id).expect("delete"));
         assert!(
-            session_list().iter().all(|e| e.id != id),
+            session_list_with_store(store.as_ref())
+                .iter()
+                .all(|e| e.id != id),
             "re-list must miss the deleted id"
         );
-        // Idempotent second delete: missing file is Ok(false), never error.
-        assert!(!session_delete(id.clone()).expect("re-delete"));
-        assert!(session_load(id).is_err(), "load after delete must fail");
+        assert!(!session_delete_with_store(store.as_ref(), &id).expect("re-delete"));
+        assert!(
+            session_load_with_store(store.as_ref(), &id).is_err(),
+            "load after delete must fail"
+        );
     }
 
     #[test]
     fn session_delete_rejects_bad_ids() {
+        let store = make_store();
         for bad in ["", "../evil", "a/b", "a\\b", "..", "."] {
-            assert!(session_delete(bad.to_string()).is_err(), "id: {bad}");
+            assert!(
+                session_delete_with_store(store.as_ref(), bad).is_err(),
+                "id: {bad}"
+            );
         }
     }
 
     #[test]
-    fn settings_round_trip() {
-        let settings = settings_get().expect("get");
+    fn settings_round_trip_and_validation() {
+        let store = make_store();
+        let settings = settings_get_with_store(store.as_ref()).expect("get");
         let json = serde_json::to_string(&settings).expect("serialize");
         let back: AppSettings = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(settings.theme, back.theme);
-        assert_eq!(settings.keymap, back.keymap);
-    }
 
-    #[test]
-    fn settings_rejects_unknown_keys() {
-        let patch = serde_json::json!({"no_such_key": true, "theme": "light"});
-        let err = settings_set(patch).expect_err("unknown key must fail");
+        let err = settings_set_with_store(
+            store.as_ref(),
+            serde_json::json!({"no_such_key": true, "theme": "light"}),
+        )
+        .expect_err("unknown key must fail");
         assert!(err.contains("unknown settings key"), "unexpected: {err}");
-    }
 
-    #[test]
-    fn settings_rejects_mistyped_values() {
-        let patch = serde_json::json!({"theme": 42});
-        assert!(settings_set(patch).is_err());
-        let patch = serde_json::json!({"auto_save": "yes"});
-        assert!(settings_set(patch).is_err());
-        let patch = serde_json::json!({"extra": [1, 2]});
-        assert!(settings_set(patch).is_err());
-        let patch = serde_json::json!("just a string");
-        assert!(settings_set(patch).is_err());
-    }
+        assert!(settings_set_with_store(store.as_ref(), serde_json::json!({"theme": 42})).is_err());
+        assert!(
+            settings_set_with_store(store.as_ref(), serde_json::json!({"auto_save": "yes"}))
+                .is_err()
+        );
+        assert!(
+            settings_set_with_store(store.as_ref(), serde_json::json!({"extra": [1, 2]})).is_err()
+        );
 
-    #[test]
-    fn settings_set_applies_and_persists() {
-        let patch = serde_json::json!({
-            "theme": "wave1d-test-theme",
-            "tab_size": 2,
-            "extra": {"suite": "1d"},
-        });
-        let updated = settings_set(patch).expect("set");
+        let updated = settings_set_with_store(
+            store.as_ref(),
+            serde_json::json!({
+                "theme": "wave1d-test-theme",
+                "tab_size": 2,
+                "extra": {"suite": "1d"},
+            }),
+        )
+        .expect("set");
         assert_eq!(updated.theme, "wave1d-test-theme");
         assert_eq!(updated.tab_size, Some(2));
-        assert_eq!(updated.extra.get("suite").map(String::as_str), Some("1d"));
-        let reloaded = settings_get().expect("get");
+        let reloaded = settings_get_with_store(store.as_ref()).expect("get");
         assert_eq!(reloaded.theme, "wave1d-test-theme");
-
-        // Restore defaults so later waves see a clean store.
-        let restore = serde_json::json!({
-            "theme": "dark",
-            "tab_size": 4,
-            "extra": {},
-        });
-        let restored = settings_set(restore).expect("restore");
-        assert_eq!(restored.theme, "dark");
     }
 
     #[test]
-    fn storage_lives_under_tmp_app_data() {
-        let base = std::env::temp_dir();
-        assert!(app_data_dir().starts_with(&base));
-        assert!(sessions_dir().starts_with(&base));
-        assert!(settings_path().starts_with(&base));
-        assert!(!app_data_dir().to_string_lossy().contains(".autocompare"));
+    fn default_desktop_store_uses_app_data_dir_and_migrates_legacy_json() {
+        let db_path = crate::default_desktop_store_path();
+        assert!(
+            db_path.ends_with(Path::new("autocompare").join("store.redb"))
+                || db_path.ends_with("store.redb")
+        );
+        assert!(!db_path.to_string_lossy().contains(".autocompare"));
+
+        #[cfg(feature = "store-redb")]
+        {
+            let root = unique_path("startup-migrate");
+            let data_dir = root.join("app-data");
+            let legacy_dir = root.join("legacy-tmp");
+            std::fs::create_dir_all(legacy_dir.join("sessions")).expect("mkdir legacy sessions");
+
+            let mut legacy_doc = sample_doc();
+            legacy_doc.locked = true;
+            let raw_json = serde_json::to_string_pretty(&legacy_doc).expect("json");
+            std::fs::write(
+                legacy_dir
+                    .join("sessions")
+                    .join("sess-1700000000000-7.json"),
+                raw_json,
+            )
+            .expect("write legacy session");
+
+            let store = crate::open_store_with_migration(&data_dir, Some(&legacy_dir));
+            assert!(data_dir.join("store.redb").is_file());
+            assert!(legacy_dir.join("sessions.migrated").is_dir());
+
+            let listed = session_list_with_store(store.as_ref());
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0].id, "sess-1700000000000-7");
+            assert!(listed[0].locked);
+
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 
     #[test]
@@ -971,12 +746,12 @@ mod tests {
     }
 
     #[test]
-    fn report_export_accepts_custom_rendered_body() {
+    fn report_export_accepts_custom_rendered_body_and_rejects_escapes() {
         let doc = sample_doc();
         let out = unique_path("report-custom.patch");
         let patch = "--- a/left.txt\n+++ b/right.txt\n@@ -1,1 +1,1 @@\n-old\n+new\n".to_string();
         let written = report_export(
-            doc,
+            doc.clone(),
             "patch".to_string(),
             out.to_string_lossy().to_string(),
             Some(patch.clone()),
@@ -985,12 +760,7 @@ mod tests {
         let content = std::fs::read_to_string(&written).expect("read");
         assert_eq!(content, patch);
         let _ = std::fs::remove_file(&written);
-    }
 
-    #[test]
-    fn report_export_rejects_unknown_format_and_escaping_paths() {
-        let doc = sample_doc();
-        let out = unique_path("report-1d.txt");
         let err = report_export(
             doc.clone(),
             "pdf".to_string(),

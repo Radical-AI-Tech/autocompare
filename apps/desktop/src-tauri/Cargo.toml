@@ -3,7 +3,7 @@ name = "autocompare-desktop"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Tauri v2 desktop shell over the autocompare engine (thin client; Wave 0 scaffold)"
+description = "Tauri v2 desktop shell over the autocompare engine"
 
 [lib]
 name = "autocompare_desktop_lib"
@@ -14,15 +14,26 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 name = "autocompare-desktop"
 path = "src/main.rs"
 
+[features]
+default = ["store-redb"]
+store-redb = ["dep:autocompare-store-redb"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+autocompare-comparator-api = { version = "0.5.0", path = "../../../crates/comparator-api" }
 autocompare-compare = { version = "0.5.0", path = "../../../crates/compare" }
 autocompare-diff = { version = "0.5.0", path = "../../../crates/diff" }
+autocompare-format-api = { version = "0.5.0", path = "../../../crates/format-api" }
+autocompare-grammar-api = { version = "0.5.0", path = "../../../crates/grammar-api" }
 autocompare-reports = { version = "0.5.0", path = "../../../crates/reports" }
 autocompare-sessions = { version = "0.5.0", path = "../../../crates/sessions" }
+autocompare-store-api = { version = "0.5.0", path = "../../../crates/store-api" }
+autocompare-store-redb = { version = "0.5.0", path = "../../../crates/store-redb", optional = true }
 autocompare-vfs = { version = "0.5.0", path = "../../../crates/vfs" }
+autocompare-vfs-api = { version = "0.5.0", path = "../../../crates/vfs-api" }
+dirs = "7"
 tauri = { version = "2", features = ["macos-private-api"] }
 tauri-plugin-dialog = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }

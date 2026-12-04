@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
-//! In-memory desktop session cache.
+//! In-memory desktop session cache and injected compile-time plugin handles
+//! ([`StorageBackend`], [`ComparatorRegistry`], [`GrammarRegistry`],
+//! [`VfsPluginRegistry`], and [`FormatPluginRegistry`]).
 //!
 //! # Paged-fetch rule (locked for Wave 1)
 //!
@@ -9,10 +11,25 @@
 //! no command may serialize a whole file over IPC -- pages only. This keeps
 //! the WebView responsive for multi-megabyte inputs and bounds every IPC
 //! payload regardless of file size.
+//!
+//! # Compile-time plugin rule
+//!
+//! `AppState` holds trait-object handles (`Arc<dyn StorageBackend>`,
+//! [`ComparatorRegistry`], [`GrammarRegistry`], [`VfsPluginRegistry`], and
+//! [`FormatPluginRegistry`]) injected once at startup. Command handlers never
+//! know which concrete storage, VFS, or converter implementation crate is active.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
+use autocompare_comparator_api::ComparatorRegistry;
+use autocompare_compare::{default_comparator_registry, default_format_plugin_registry};
+use autocompare_diff::default_grammar_registry;
+use autocompare_format_api::FormatPluginRegistry;
+use autocompare_grammar_api::GrammarRegistry;
+use autocompare_store_api::{MemoryStore, StorageBackend};
+use autocompare_vfs::default_vfs_plugin_registry;
+use autocompare_vfs_api::VfsPluginRegistry;
 use serde::{Deserialize, Serialize};
 
 /// Opaque session identifier shared with the front end (`SessionId` DTO).
@@ -43,13 +60,118 @@ pub struct CachedSession {
     pub page_count: u64,
 }
 
-/// Shared Tauri state (`AppState::default()` is registered via `.manage()`).
-#[derive(Debug, Default)]
+/// Shared Tauri state holding active [`StorageBackend`], [`ComparatorRegistry`],
+/// [`GrammarRegistry`], [`VfsPluginRegistry`], [`FormatPluginRegistry`], and
+/// in-memory comparison session map.
 pub struct AppState {
+    store: Arc<dyn StorageBackend>,
+    comparators: ComparatorRegistry,
+    grammars: GrammarRegistry,
+    vfs: VfsPluginRegistry,
+    formats: FormatPluginRegistry,
     sessions: Mutex<HashMap<SessionId, CachedSession>>,
 }
 
+impl std::fmt::Debug for AppState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppState")
+            .field("cached_sessions", &self.len())
+            .field("comparators", &self.comparators.len())
+            .field("grammars", &self.grammars.len())
+            .field("vfs_providers", &self.vfs.len())
+            .field("formats", &self.formats.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self::with_store(Box::new(MemoryStore::new()))
+    }
+}
+
 impl AppState {
+    /// Creates `AppState` wired to `store` and default built-in plugin registries.
+    #[must_use]
+    pub fn with_store(store: Box<dyn StorageBackend>) -> Self {
+        Self::with_all_plugins(
+            store,
+            default_comparator_registry(),
+            default_grammar_registry(),
+        )
+    }
+
+    /// Creates `AppState` wired to `store` and `comparators` with default grammar/VFS/format registries.
+    #[must_use]
+    pub fn with_plugins(store: Box<dyn StorageBackend>, comparators: ComparatorRegistry) -> Self {
+        Self::with_all_plugins(store, comparators, default_grammar_registry())
+    }
+
+    /// Creates `AppState` wired to explicitly injected storage, comparator, and grammar plugins.
+    #[must_use]
+    pub fn with_all_plugins(
+        store: Box<dyn StorageBackend>,
+        comparators: ComparatorRegistry,
+        grammars: GrammarRegistry,
+    ) -> Self {
+        Self::with_registries(
+            store,
+            comparators,
+            grammars,
+            default_vfs_plugin_registry(),
+            default_format_plugin_registry(),
+        )
+    }
+
+    /// Creates `AppState` wired to all five explicitly injected compile-time plugin registries.
+    #[must_use]
+    pub fn with_registries(
+        store: Box<dyn StorageBackend>,
+        comparators: ComparatorRegistry,
+        grammars: GrammarRegistry,
+        vfs: VfsPluginRegistry,
+        formats: FormatPluginRegistry,
+    ) -> Self {
+        Self {
+            store: Arc::from(store),
+            comparators,
+            grammars,
+            vfs,
+            formats,
+            sessions: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Borrows the active [`StorageBackend`] plugin.
+    #[must_use]
+    pub fn store(&self) -> &dyn StorageBackend {
+        self.store.as_ref()
+    }
+
+    /// Borrows the active [`ComparatorRegistry`].
+    #[must_use]
+    pub const fn comparators(&self) -> &ComparatorRegistry {
+        &self.comparators
+    }
+
+    /// Borrows the active [`GrammarRegistry`].
+    #[must_use]
+    pub const fn grammars(&self) -> &GrammarRegistry {
+        &self.grammars
+    }
+
+    /// Borrows the active [`VfsPluginRegistry`].
+    #[must_use]
+    pub const fn vfs(&self) -> &VfsPluginRegistry {
+        &self.vfs
+    }
+
+    /// Borrows the active [`FormatPluginRegistry`].
+    #[must_use]
+    pub const fn formats(&self) -> &FormatPluginRegistry {
+        &self.formats
+    }
+
     pub fn insert(&self, session: CachedSession) -> bool {
         match self.sessions.lock() {
             Ok(mut guard) => {
@@ -89,6 +211,7 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use autocompare_store_api::tables;
 
     fn sample(id: &str) -> CachedSession {
         CachedSession {
@@ -117,5 +240,34 @@ mod tests {
         let state = AppState::default();
         assert!(state.get(&SessionId::new("nope".to_string())).is_none());
         assert!(!state.remove(&SessionId::new("nope".to_string())));
+    }
+
+    #[test]
+    fn injected_store_comparator_grammar_vfs_and_format_plugins_round_trip() {
+        let state = AppState::with_store(Box::new(MemoryStore::new()));
+        assert!(
+            state
+                .store()
+                .put(tables::UI_PREFS, "theme", b"dark")
+                .is_ok()
+        );
+        assert_eq!(
+            state.store().get(tables::UI_PREFS, "theme"),
+            Ok(Some(b"dark".to_vec()))
+        );
+        assert_eq!(state.comparators().len(), 6);
+        assert_eq!(state.comparators().infer_for_paths(&["/a.csv"]), "table");
+        assert_eq!(state.grammars().len(), 21);
+        assert_eq!(
+            state
+                .grammars()
+                .resolve_for_path("/src/lib.rs")
+                .map(|d| d.id),
+            Some("rust".to_string())
+        );
+        assert_eq!(state.vfs().len(), 4);
+        assert!(state.vfs().supports("zip"));
+        assert_eq!(state.formats().len(), 1);
+        assert!(state.formats().descriptor_for_path("app.json").is_some());
     }
 }

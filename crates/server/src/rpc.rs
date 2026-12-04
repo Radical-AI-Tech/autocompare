@@ -1,22 +1,43 @@
 //! JSON-RPC command dispatch for `autocompare-server`.
+//!
+//! Routes comparison commands to core engine crates and session/settings/KV/grammar
+//! commands to the injected `&dyn autocompare_store_api::StorageBackend`,
+//! `&autocompare_comparator_api::ComparatorRegistry`, and
+//! `&autocompare_grammar_api::GrammarRegistry` plugins without referencing
+//! any concrete storage implementation crate.
 
 #![forbid(unsafe_code)]
 
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use autocompare_compare::format_converter::FormatConverterRegistry;
+use autocompare_comparator_api::{ComparatorRegistry, CompareRequest, CompareVerdict};
 use autocompare_compare::{
-    FolderOptions, SyncDirection, SyncOptions, TableOptions, TextOptions, compare_folders,
-    compare_table_files, compare_text_files, plan_sync,
+    FolderOptions, SyncDirection, SyncOptions, TableOptions, TextOptions,
+    compare_folder_uris_with_vfs, compare_table_files, compare_text_files_with_formats,
+    default_comparator_registry, default_format_plugin_registry, plan_sync,
 };
-use autocompare_diff::Op;
-use autocompare_vfs::registry::VfsRegistry;
+use autocompare_diff::{Op, default_grammar_registry};
+use autocompare_format_api::FormatPluginRegistry;
+use autocompare_grammar_api::{GrammarDescriptor, GrammarRegistry};
+use autocompare_sessions::{
+    AppSettings, CURRENT_SETTINGS_SCHEMA_VERSION, GrammarPreset, SessionDocument,
+    delete_session_in, kv_del_in, kv_get_in, kv_list_in, kv_put_in, list_sessions_in,
+    load_session_in, load_settings_in, save_session_in, save_settings_in,
+};
+use autocompare_store_api::{MemoryStore, StorageBackend};
+use autocompare_vfs::default_vfs_plugin_registry;
+use autocompare_vfs_api::VfsPluginRegistry;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 /// Maximum file/body read limit for RPC payloads (16 MiB).
 pub const MAX_RPC_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+static NEXT_WEB_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Incoming JSON-RPC request payload for `POST /rpc`.
 #[derive(Debug, Clone, Deserialize)]
@@ -54,27 +75,160 @@ fn req_str<'a>(params: &'a Value, key: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("missing string parameter '{key}'"))
 }
 
-/// Dispatches an RPC command to the AutoCompare core crates.
+fn mint_web_session_id() -> String {
+    let seq = NEXT_WEB_SESSION_ID.fetch_add(1, Ordering::Relaxed);
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    format!("sess-{millis}-{seq}")
+}
+
+/// Stateless convenience dispatcher backed by an ephemeral [`MemoryStore`],
+/// [`default_comparator_registry`], and [`default_grammar_registry`].
 ///
 /// # Errors
 ///
 /// Returns an error message string if parameters are missing or the operation fails.
 pub fn dispatch_rpc(method: &str, params: &Value) -> Result<Value, String> {
+    let store = MemoryStore::new();
+    dispatch_rpc_with_store(method, params, &store)
+}
+
+/// Dispatches an RPC command using the caller-provided [`StorageBackend`] plugin
+/// and built-in comparator/grammar registries.
+///
+/// # Errors
+///
+/// Returns an error message string if parameters are missing or the operation fails.
+pub fn dispatch_rpc_with_store(
+    method: &str,
+    params: &Value,
+    store: &dyn StorageBackend,
+) -> Result<Value, String> {
+    let comparators = default_comparator_registry();
+    dispatch_rpc_with_plugins(method, params, store, &comparators)
+}
+
+/// Dispatches an RPC command using both injected [`StorageBackend`] and [`ComparatorRegistry`] plugins,
+/// plus [`default_grammar_registry`].
+///
+/// # Errors
+///
+/// Returns an error message string if parameters are missing or the operation fails.
+pub fn dispatch_rpc_with_plugins(
+    method: &str,
+    params: &Value,
+    store: &dyn StorageBackend,
+    comparators: &ComparatorRegistry,
+) -> Result<Value, String> {
+    let grammars = default_grammar_registry();
+    dispatch_rpc_with_all_plugins(method, params, store, comparators, &grammars)
+}
+
+fn effective_rpc_grammars(base: &GrammarRegistry, store: &dyn StorageBackend) -> GrammarRegistry {
+    let mut reg = base.clone();
+    if let Ok(settings) = load_settings_in(store) {
+        for preset in &settings.grammar_presets {
+            let matches_existing = reg
+                .descriptor_by_id(&preset.name)
+                .is_some_and(|existing| &GrammarPreset::from_descriptor(existing) == preset);
+            if !matches_existing {
+                let _ = reg.register(preset.into_plugin());
+            }
+        }
+    }
+    reg
+}
+
+fn grammar_descriptor_json(d: GrammarDescriptor) -> Value {
+    let comments: Vec<Value> = d
+        .comments
+        .into_iter()
+        .map(|c| {
+            json!({
+                "linePrefix": c.line_prefix,
+                "blockStart": c.block_start,
+                "blockEnd": c.block_end,
+                "nestedBlocks": c.nested_blocks,
+            })
+        })
+        .collect();
+    json!({
+        "id": d.id,
+        "title": d.title,
+        "extensions": d.extensions,
+        "syntaxFamily": d.syntax_family.as_str(),
+        "uiHighlightLang": d.syntax_family.ui_highlight_lang(),
+        "comments": comments,
+        "keywords": d.keywords,
+        "ignoreCase": d.ignore_case,
+        "priority": d.priority,
+    })
+}
+
+/// Dispatches an RPC command using injected [`StorageBackend`], [`ComparatorRegistry`],
+/// and [`GrammarRegistry`] plugins alongside default VFS and format plugin registries.
+///
+/// # Errors
+///
+/// Returns an error message string if parameters are missing or the operation fails.
+pub fn dispatch_rpc_with_all_plugins(
+    method: &str,
+    params: &Value,
+    store: &dyn StorageBackend,
+    comparators: &ComparatorRegistry,
+    grammars: &GrammarRegistry,
+) -> Result<Value, String> {
+    let vfs = default_vfs_plugin_registry();
+    let formats = default_format_plugin_registry();
+    dispatch_rpc_with_registries(method, params, store, comparators, grammars, &vfs, &formats)
+}
+
+/// Dispatches an RPC command using all five injected compile-time plugin registries
+/// ([`StorageBackend`], [`ComparatorRegistry`], [`GrammarRegistry`], [`VfsPluginRegistry`],
+/// and [`FormatPluginRegistry`]).
+///
+/// # Errors
+///
+/// Returns an error message string if parameters are missing or the operation fails.
+pub fn dispatch_rpc_with_registries(
+    method: &str,
+    params: &Value,
+    store: &dyn StorageBackend,
+    comparators: &ComparatorRegistry,
+    grammars: &GrammarRegistry,
+    vfs: &VfsPluginRegistry,
+    formats: &FormatPluginRegistry,
+) -> Result<Value, String> {
     match method {
         "ping" | "health" => Ok(json!({
             "status": "ok",
             "transport": "http-rpc",
             "version": env!("CARGO_PKG_VERSION"),
         })),
-        "vfs_schemes" => {
-            let reg = VfsRegistry::with_builtins();
-            Ok(json!({ "schemes": reg.schemes() }))
+        "vfs_schemes" => Ok(json!({ "schemes": vfs.schemes() })),
+        "vfs_providers" => {
+            let list: Vec<Value> = vfs
+                .descriptors()
+                .into_iter()
+                .map(|d| {
+                    json!({
+                        "id": d.id,
+                        "title": d.title,
+                        "schemes": d.schemes,
+                        "extensions": d.extensions,
+                        "readOnly": d.read_only,
+                        "priority": d.priority,
+                    })
+                })
+                .collect();
+            Ok(Value::Array(list))
         }
         "vfs_list_dir" => {
             let uri = req_str(params, "uri")?;
-            let reg = VfsRegistry::with_builtins();
-            let (vfs, subpath) = reg.open_with_subpath(uri).map_err(|e| e.to_string())?;
-            let entries = vfs.list_dir(&subpath).map_err(|e| e.to_string())?;
+            let (fs_inst, subpath) = vfs.open_with_subpath(uri).map_err(|e| e.to_string())?;
+            let entries = fs_inst.list_dir(&subpath).map_err(|e| e.to_string())?;
             let mapped: Vec<Value> = entries
                 .into_iter()
                 .map(|e| {
@@ -97,11 +251,28 @@ pub fn dispatch_rpc(method: &str, params: &Value) -> Result<Value, String> {
             let content = fs::read_to_string(path).map_err(|e| format!("read '{path}': {e}"))?;
             Ok(json!({ "path": path, "content": content }))
         }
+        "format_list" => {
+            let list: Vec<Value> = formats
+                .descriptors()
+                .into_iter()
+                .map(|d| {
+                    json!({
+                        "id": d.id,
+                        "name": d.name,
+                        "extensions": d.extensions,
+                        "kind": d.kind.as_str(),
+                        "grammarPreset": d.grammar_preset,
+                        "readOnly": d.read_only,
+                        "priority": d.priority,
+                    })
+                })
+                .collect();
+            Ok(Value::Array(list))
+        }
         "format_convert" => {
             let path = req_str(params, "path")?;
             let content = req_str(params, "content")?;
-            let reg = FormatConverterRegistry::with_builtins();
-            match reg.convert(path, content.as_bytes()) {
+            match formats.convert(path, content.as_bytes()) {
                 Ok(Some(bytes)) => Ok(json!({
                     "converted": true,
                     "content": String::from_utf8_lossy(&bytes),
@@ -125,10 +296,26 @@ pub fn dispatch_rpc(method: &str, params: &Value) -> Result<Value, String> {
                     .get("ignore_space_change")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
+                ignore_comments: params
+                    .get("ignore_comments")
+                    .or_else(|| params.get("ignoreComments"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                grammar_preset: params
+                    .get("grammar")
+                    .or_else(|| params.get("grammar_preset"))
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+                convert_formats: params
+                    .get("convert_formats")
+                    .or_else(|| params.get("convertFormat"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
                 ..Default::default()
             };
-            let cmp = compare_text_files(Path::new(left), Path::new(right), &opts)
-                .map_err(|e| e.to_string())?;
+            let cmp =
+                compare_text_files_with_formats(Path::new(left), Path::new(right), &opts, formats)
+                    .map_err(|e| e.to_string())?;
             let equal = cmp
                 .script
                 .ops
@@ -159,9 +346,13 @@ pub fn dispatch_rpc(method: &str, params: &Value) -> Result<Value, String> {
                     .and_then(Value::as_u64)
                     .and_then(|d| usize::try_from(d).ok())
                     .unwrap_or(32),
+                masks: params
+                    .get("masks")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
                 ..Default::default()
             };
-            let cmp = compare_folders(Path::new(left), Path::new(right), &opts)
+            let cmp = compare_folder_uris_with_vfs(vfs, left, right, &opts, None)
                 .map_err(|e| e.to_string())?;
             serde_json::to_value(&cmp).map_err(|e| e.to_string())
         }
@@ -209,8 +400,335 @@ pub fn dispatch_rpc(method: &str, params: &Value) -> Result<Value, String> {
                 plan_sync(Path::new(left), Path::new(right), &opts).map_err(|e| e.to_string())?;
             serde_json::to_value(&plan).map_err(|e| e.to_string())
         }
+        // --- Pluggable StorageBackend RPC parity with Tauri IPC ---
+        "session_list" => {
+            let entries = list_sessions_in(store);
+            serde_json::to_value(entries).map_err(|e| e.to_string())
+        }
+        "session_load" => {
+            let id = req_str(params, "id")?;
+            let doc = load_session_in(store, id).map_err(|e| e.to_string())?;
+            serde_json::to_value(doc).map_err(|e| e.to_string())
+        }
+        "session_save" => {
+            let raw_desc = params
+                .get("descriptor")
+                .ok_or_else(|| "missing object parameter 'descriptor'".to_string())?;
+            let doc: SessionDocument =
+                serde_json::from_value(raw_desc.clone()).map_err(|e| e.to_string())?;
+            let id = mint_web_session_id();
+            save_session_in(store, &id, &doc).map_err(|e| e.to_string())?;
+            Ok(Value::String(id))
+        }
+        "session_delete" => {
+            let id = req_str(params, "id")?;
+            let removed = delete_session_in(store, id).map_err(|e| e.to_string())?;
+            Ok(Value::Bool(removed))
+        }
+        "settings_get" => {
+            let settings = load_settings_in(store).map_err(|e| e.to_string())?;
+            serde_json::to_value(settings).map_err(|e| e.to_string())
+        }
+        "settings_set" => {
+            let patch = params
+                .get("patch")
+                .ok_or_else(|| "missing object parameter 'patch'".to_string())?;
+            let updated = apply_settings_patch_in(store, patch)?;
+            serde_json::to_value(updated).map_err(|e| e.to_string())
+        }
+        "store_get" => {
+            let scope = req_str(params, "scope")?;
+            let key = req_str(params, "key")?;
+            let val = kv_get_in(store, scope, key).map_err(|e| e.to_string())?;
+            serde_json::to_value(val).map_err(|e| e.to_string())
+        }
+        "store_put" => {
+            let scope = req_str(params, "scope")?;
+            let key = req_str(params, "key")?;
+            let value = req_str(params, "value")?;
+            kv_put_in(store, scope, key, value).map_err(|e| e.to_string())?;
+            Ok(Value::Null)
+        }
+        "store_del" => {
+            let scope = req_str(params, "scope")?;
+            let key = req_str(params, "key")?;
+            kv_del_in(store, scope, key).map_err(|e| e.to_string())?;
+            Ok(Value::Null)
+        }
+        "store_list" => {
+            let scope = req_str(params, "scope")?;
+            let keys = kv_list_in(store, scope).map_err(|e| e.to_string())?;
+            serde_json::to_value(keys).map_err(|e| e.to_string())
+        }
+        // --- Pluggable ComparatorRegistry RPC parity with Tauri IPC ---
+        "comparator_list" => {
+            let list: Vec<Value> = comparators
+                .descriptors()
+                .into_iter()
+                .map(|d| {
+                    let caps: Vec<&'static str> =
+                        d.capabilities.into_iter().map(|c| c.as_str()).collect();
+                    json!({
+                        "id": d.id,
+                        "title": d.title,
+                        "subtitle": d.subtitle,
+                        "extensions": d.extensions,
+                        "priority": d.priority,
+                        "capabilities": caps,
+                    })
+                })
+                .collect();
+            Ok(Value::Array(list))
+        }
+        "comparator_run" => {
+            let left_path = params
+                .get("leftPath")
+                .or_else(|| params.get("left_path"))
+                .or_else(|| params.get("left"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| "missing string parameter 'leftPath'".to_string())?
+                .to_string();
+            let right_path = params
+                .get("rightPath")
+                .or_else(|| params.get("right_path"))
+                .or_else(|| params.get("right"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| "missing string parameter 'rightPath'".to_string())?
+                .to_string();
+            let base_path = params
+                .get("basePath")
+                .or_else(|| params.get("base_path"))
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let comparator_id = params
+                .get("comparatorId")
+                .or_else(|| params.get("comparator_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let mut options = BTreeMap::new();
+            if let Some(obj) = params.get("options").and_then(Value::as_object) {
+                for (k, v) in obj {
+                    if let Some(s) = v.as_str() {
+                        options.insert(k.clone(), s.to_string());
+                    } else if let Some(b) = v.as_bool() {
+                        options.insert(k.clone(), b.to_string());
+                    } else if let Some(n) = v.as_i64() {
+                        options.insert(k.clone(), n.to_string());
+                    } else if let Some(n) = v.as_u64() {
+                        options.insert(k.clone(), n.to_string());
+                    }
+                }
+            }
+            let req = CompareRequest {
+                left_path,
+                right_path,
+                base_path,
+                options,
+            };
+            let summary = match comparator_id {
+                Some(id) => comparators.compare_by_id(id, &req),
+                None => comparators.compare_auto(&req),
+            }
+            .map_err(|e| e.to_string())?;
+            let verdict_str = summary.verdict.as_str();
+            let reason = match &summary.verdict {
+                CompareVerdict::Incomparable { reason } => Some(reason.clone()),
+                _ => None,
+            };
+            let mut out = json!({
+                "comparatorId": summary.comparator_id,
+                "verdict": verdict_str,
+                "leftCount": summary.left_count,
+                "rightCount": summary.right_count,
+                "diffCount": summary.diff_count,
+                "details": summary.details,
+            });
+            if let (Some(r), Some(obj)) = (reason, out.as_object_mut()) {
+                obj.insert("reason".to_string(), Value::String(r));
+            }
+            Ok(out)
+        }
+        // --- Pluggable GrammarRegistry RPC parity with Tauri IPC ---
+        "grammar_list" => {
+            let reg = effective_rpc_grammars(grammars, store);
+            let list: Vec<Value> = reg
+                .descriptors()
+                .into_iter()
+                .map(grammar_descriptor_json)
+                .collect();
+            Ok(Value::Array(list))
+        }
+        "grammar_resolve" => {
+            let reg = effective_rpc_grammars(grammars, store);
+            let path = params
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let preset_name = params
+                .get("presetName")
+                .or_else(|| params.get("preset_name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"));
+            let resolved = preset_name
+                .and_then(|id| reg.get(id).map(|p| p.descriptor()))
+                .or_else(|| path.and_then(|p| reg.resolve_for_path(p)))
+                .or_else(|| reg.get("default").map(|p| p.descriptor()));
+            match resolved {
+                Some(desc) => Ok(grammar_descriptor_json(desc)),
+                None => Ok(Value::Null),
+            }
+        }
+        "grammar_highlight_line" => {
+            let reg = effective_rpc_grammars(grammars, store);
+            let line = req_str(params, "line")?;
+            let path = params
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let preset_name = params
+                .get("presetName")
+                .or_else(|| params.get("preset_name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"));
+            let plugin_opt = preset_name
+                .and_then(|id| reg.get(id))
+                .or_else(|| path.and_then(|p| reg.plugin_for_path(p)))
+                .or_else(|| reg.get("default"));
+            let spans: Vec<Value> = match plugin_opt {
+                Some(plugin) => plugin
+                    .highlight_line(line)
+                    .into_iter()
+                    .map(|s| {
+                        json!({
+                            "start": s.start,
+                            "end": s.end,
+                            "kind": s.kind.as_str(),
+                        })
+                    })
+                    .collect(),
+                None => Vec::new(),
+            };
+            Ok(Value::Array(spans))
+        }
         other => Err(format!("unknown RPC method '{other}'")),
     }
+}
+
+fn apply_settings_patch_in(
+    store: &dyn StorageBackend,
+    patch: &Value,
+) -> Result<AppSettings, String> {
+    let fields = patch
+        .as_object()
+        .ok_or_else(|| "settings patch must be a JSON object".to_string())?;
+    let mut next = load_settings_in(store).map_err(|e| e.to_string())?;
+    if next.locked {
+        return Err("settings are locked against modification".to_string());
+    }
+    for (key, value) in fields {
+        let type_error = |expected: &str| format!("settings key '{key}' must be {expected}");
+        match key.as_str() {
+            "theme" => {
+                next.theme = value
+                    .as_str()
+                    .ok_or_else(|| type_error("a string"))?
+                    .to_string();
+            }
+            "keymap" => {
+                next.keymap = value
+                    .as_str()
+                    .ok_or_else(|| type_error("a string"))?
+                    .to_string();
+            }
+            "grammar_preset_name" | "grammar_preset" | "grammar" => {
+                next.grammar_preset_name = value
+                    .as_str()
+                    .ok_or_else(|| type_error("a string"))?
+                    .to_string();
+            }
+            "grammar_presets" => {
+                let presets: Vec<GrammarPreset> = serde_json::from_value(value.clone())
+                    .map_err(|_| type_error("an array of GrammarPreset objects"))?;
+                if presets.iter().any(|p| p.name.trim().is_empty()) {
+                    return Err("grammar_presets entries must have a non-empty name".to_string());
+                }
+                next.grammar_presets = presets;
+            }
+            "font_family" => {
+                next.font_family = if value.is_null() {
+                    None
+                } else {
+                    Some(
+                        value
+                            .as_str()
+                            .ok_or_else(|| type_error("a string or null"))?
+                            .to_string(),
+                    )
+                };
+            }
+            "font_size" => {
+                next.font_size = if value.is_null() {
+                    None
+                } else {
+                    let n = value
+                        .as_u64()
+                        .ok_or_else(|| type_error("a number or null"))?;
+                    Some(u32::try_from(n).map_err(|_| type_error("a number or null"))?)
+                };
+            }
+            "tab_size" => {
+                next.tab_size = if value.is_null() {
+                    None
+                } else {
+                    let n = value
+                        .as_u64()
+                        .ok_or_else(|| type_error("a number or null"))?;
+                    Some(u32::try_from(n).map_err(|_| type_error("a number or null"))?)
+                };
+            }
+            "auto_save" => {
+                next.auto_save = value.as_bool().ok_or_else(|| type_error("a boolean"))?;
+            }
+            "show_line_numbers" => {
+                next.show_line_numbers = value.as_bool().ok_or_else(|| type_error("a boolean"))?;
+            }
+            "locked" => {
+                next.locked = value.as_bool().ok_or_else(|| type_error("a boolean"))?;
+            }
+            "extra" => {
+                let map = value.as_object().ok_or_else(|| type_error("an object"))?;
+                let mut extra = HashMap::new();
+                for (k, v) in map {
+                    if let Some(s) = v.as_str() {
+                        extra.insert(k.clone(), s.to_string());
+                    } else if let Some(n) = v.as_i64() {
+                        extra.insert(k.clone(), n.to_string());
+                    } else if let Some(n) = v.as_u64() {
+                        extra.insert(k.clone(), n.to_string());
+                    } else if let Some(b) = v.as_bool() {
+                        extra.insert(k.clone(), b.to_string());
+                    } else {
+                        return Err(format!("settings key 'extra.{k}' must be a scalar"));
+                    }
+                }
+                next.extra = extra;
+            }
+            "schema_version" => {
+                let version = value.as_u64().ok_or_else(|| type_error("a number"))?;
+                if version != u64::from(CURRENT_SETTINGS_SCHEMA_VERSION) {
+                    return Err(format!("unsupported settings schema version {version}"));
+                }
+            }
+            _ => return Err(format!("unknown settings key: '{key}'")),
+        }
+    }
+    save_settings_in(store, &next).map_err(|e| e.to_string())?;
+    Ok(next)
 }
 
 #[cfg(test)]
@@ -273,5 +791,151 @@ mod tests {
         assert!(sync_res.get("steps").and_then(Value::as_array).is_some());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn dispatches_sessions_settings_and_kv_over_storage_backend() {
+        let store: Box<dyn StorageBackend> = Box::new(MemoryStore::new());
+        let saved_id = dispatch_rpc_with_store(
+            "session_save",
+            &json!({
+                "descriptor": {
+                    "schema_version": 1,
+                    "name": "Web Session",
+                    "active_tab_index": 0,
+                    "locked": false,
+                    "tabs": [{"id": "t1", "title": "Diff", "session_type": "text"}]
+                }
+            }),
+            store.as_ref(),
+        )
+        .expect("session_save");
+        let id_str = saved_id.as_str().expect("id string");
+
+        let listed =
+            dispatch_rpc_with_store("session_list", &json!({}), store.as_ref()).expect("list");
+        assert_eq!(listed.as_array().expect("arr").len(), 1);
+
+        let loaded =
+            dispatch_rpc_with_store("session_load", &json!({ "id": id_str }), store.as_ref())
+                .expect("load");
+        assert_eq!(loaded.get("name"), Some(&json!("Web Session")));
+
+        let updated = dispatch_rpc_with_store(
+            "settings_set",
+            &json!({ "patch": { "theme": "light", "tab_size": 2 } }),
+            store.as_ref(),
+        )
+        .expect("settings_set");
+        assert_eq!(updated.get("theme"), Some(&json!("light")));
+
+        dispatch_rpc_with_store(
+            "store_put",
+            &json!({ "scope": "ephemeral", "key": "scroll", "value": "128" }),
+            store.as_ref(),
+        )
+        .expect("store_put");
+        let got = dispatch_rpc_with_store(
+            "store_get",
+            &json!({ "scope": "ephemeral", "key": "scroll" }),
+            store.as_ref(),
+        )
+        .expect("store_get");
+        assert_eq!(got, json!("128"));
+    }
+
+    #[test]
+    fn dispatches_comparator_list_and_run_over_registry() {
+        let list = dispatch_rpc("comparator_list", &json!({})).expect("comparator_list");
+        let arr = list.as_array().expect("array");
+        assert_eq!(arr.len(), 6);
+
+        let base = std::env::temp_dir().join(format!("autocompare_cmp_rpc_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).expect("mkdir");
+        let l = base.join("a.csv");
+        let r = base.join("b.csv");
+        fs::write(&l, "id,val\n1,10\n").expect("write l");
+        fs::write(&r, "id,val\n1,20\n").expect("write r");
+
+        let run = dispatch_rpc(
+            "comparator_run",
+            &json!({
+                "leftPath": l.to_string_lossy(),
+                "rightPath": r.to_string_lossy(),
+            }),
+        )
+        .expect("comparator_run");
+        assert_eq!(run.get("comparatorId"), Some(&json!("table")));
+        assert_eq!(run.get("verdict"), Some(&json!("different")));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn dispatches_grammar_list_resolve_and_highlight_over_registry() {
+        let list = dispatch_rpc("grammar_list", &json!({})).expect("grammar_list");
+        let arr = list.as_array().expect("array");
+        assert!(arr.len() >= 21);
+
+        let resolved = dispatch_rpc("grammar_resolve", &json!({ "path": "/src/lib.rs" }))
+            .expect("grammar_resolve");
+        assert_eq!(resolved.get("id"), Some(&json!("rust")));
+        assert_eq!(resolved.get("uiHighlightLang"), Some(&json!("code")));
+
+        let spans = dispatch_rpc(
+            "grammar_highlight_line",
+            &json!({ "line": "pub fn run() // ok", "path": "lib.rs" }),
+        )
+        .expect("grammar_highlight_line");
+        let span_arr = spans.as_array().expect("spans");
+        assert!(
+            span_arr
+                .iter()
+                .any(|s| s.get("kind") == Some(&json!("keyword")))
+        );
+        assert!(
+            span_arr
+                .iter()
+                .any(|s| s.get("kind") == Some(&json!("comment")))
+        );
+
+        let store = MemoryStore::new();
+        dispatch_rpc_with_store(
+            "settings_set",
+            &json!({
+                "patch": {
+                    "grammar_preset_name": "zig",
+                    "grammar_presets": [{
+                        "name": "zig",
+                        "extensions": ["zig", "zon"],
+                        "line_comment_prefix": "//",
+                        "block_comment_start": null,
+                        "block_comment_end": null,
+                        "ignore_case": false,
+                        "keywords": ["comptime", "errdefer"],
+                        "nested_blocks": false
+                    }]
+                }
+            }),
+            &store,
+        )
+        .expect("settings_set custom grammar_presets");
+        let zig_spans = dispatch_rpc_with_store(
+            "grammar_highlight_line",
+            &json!({ "line": "comptime var n = 1; // build", "path": "build.zig" }),
+            &store,
+        )
+        .expect("zig highlight");
+        let zig_arr = zig_spans.as_array().expect("zig spans");
+        assert!(
+            zig_arr
+                .iter()
+                .any(|s| s.get("kind") == Some(&json!("keyword")))
+        );
+        assert!(
+            zig_arr
+                .iter()
+                .any(|s| s.get("kind") == Some(&json!("comment")))
+        );
     }
 }

@@ -205,6 +205,18 @@ pub enum Command {
         /// Ignore whitespace differences inside lines.
         #[arg(long, short = 'b')]
         ignore_space_change: bool,
+        /// Grammar preset id (e.g. rust, python, sql, c_cpp) or 'auto' for extension detection.
+        #[arg(long, short = 'g')]
+        grammar: Option<String>,
+        /// Ignore single-line and block comment differences using the resolved grammar preset.
+        #[arg(long)]
+        ignore_comments: bool,
+        /// Run matching FormatPluginRegistry pre-comparison converters (e.g. canonical JSON) before diffing.
+        #[arg(long, short = 'c')]
+        convert: bool,
+        /// Optional path to an autocompare.formats.toml file for declarative format converters.
+        #[arg(long)]
+        formats_config: Option<String>,
         /// Print a unified diff instead of side-by-side.
         #[arg(long, short = 'u')]
         unified: bool,
@@ -212,13 +224,13 @@ pub enum Command {
         #[arg(long, short = 'w', default_value_t = 80)]
         width: usize,
     },
-    /// Compare two folder trees recursively by size and modified time.
+    /// Compare two folder trees, archives (.zip, .tar.gz), snapshots (.bcss), or VFS URIs recursively.
     Folder {
-        /// Left folder path.
+        /// Left folder path, archive (.zip, .tar.gz, .bcss), or scheme://path[#subpath] URI.
         left: String,
-        /// Right folder path.
+        /// Right folder path, archive (.zip, .tar.gz, .bcss), or scheme://path[#subpath] URI.
         right: String,
-        /// Also compare file bytes, not only size and modified time.
+        /// Also compare file bytes (or CRC32 on snapshots), not only size and modified time.
         #[arg(long)]
         content: bool,
         /// Match file names case-insensitively.
@@ -233,6 +245,9 @@ pub enum Command {
         /// Skip names matching this simple glob ('*' and '?').
         #[arg(long)]
         exclude: Option<String>,
+        /// Semicolon-separated BC-style include/exclude file masks (e.g. "*.rs;-target/*").
+        #[arg(long, allow_hyphen_values = true)]
+        masks: Option<String>,
         /// Explicit recursive walk flag (folder comparison is recursive by default).
         #[arg(long, short = 'r')]
         recursive: bool,

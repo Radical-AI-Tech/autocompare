@@ -1,8 +1,10 @@
 //! Localhost HTTP JSON-RPC + static asset server for `autocompare web`.
 //!
 //! Strictly binds `Ipv4Addr::LOCALHOST` (`127.0.0.1`) with a per-process
-//! bearer token (`X-AutoCompare-Token`) and delegates all HTTP/RPC parsing
-//! to [`http::handle_http_stream`] and [`rpc::dispatch_rpc`].
+//! bearer token (`X-AutoCompare-Token`), holds an injected
+//! `Box<dyn autocompare_store_api::StorageBackend>` plugin on [`ServerConfig`],
+//! and delegates all HTTP/RPC parsing to [`http::handle_http_stream`] and
+//! [`rpc::dispatch_rpc_with_store`].
 
 #![forbid(unsafe_code)]
 
@@ -11,15 +13,100 @@ pub mod rpc;
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub use http::{ServerConfig, handle_http_stream};
-pub use rpc::{MAX_RPC_BODY_BYTES, RpcRequest, RpcResponse, dispatch_rpc};
+use autocompare_store_api::{MemoryStore, StorageBackend};
+
+pub use http::{ServerConfig, SharedStore, handle_http_stream};
+pub use rpc::{
+    MAX_RPC_BODY_BYTES, RpcRequest, RpcResponse, dispatch_rpc, dispatch_rpc_with_all_plugins,
+    dispatch_rpc_with_plugins, dispatch_rpc_with_registries, dispatch_rpc_with_store,
+};
 
 static TOKEN_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Legacy pre-`redb` temporary directory (`<tmp>/autocompare-desktop`) scanned once
+/// during startup migration so existing saved sessions remain visible after upgrade.
+#[must_use]
+pub fn legacy_tmp_data_dir() -> PathBuf {
+    std::env::temp_dir().join("autocompare-desktop")
+}
+
+/// Durable OS local application-data directory (`dirs::data_local_dir()/autocompare`),
+/// overridable via `AUTOCOMPARE_DATA_DIR` for isolated CI / test runs.
+#[must_use]
+pub fn default_server_data_dir() -> PathBuf {
+    if let Some(custom) = std::env::var_os("AUTOCOMPARE_DATA_DIR")
+        && !custom.is_empty()
+    {
+        return PathBuf::from(custom);
+    }
+    dirs::data_local_dir()
+        .map(|d| d.join("autocompare"))
+        .unwrap_or_else(legacy_tmp_data_dir)
+}
+
+/// Default persistent database path for `autocompare web` (`<app_data_dir>/store.redb`).
+#[must_use]
+pub fn default_server_store_path() -> PathBuf {
+    default_server_data_dir().join("store.redb")
+}
+
+/// Opens a persistent [`StorageBackend`] under `data_dir` (when `store-redb` is enabled)
+/// and runs one-time migration from `data_dir` and optional `legacy_dir`.
+#[must_use]
+pub fn open_store_with_migration(
+    data_dir: &Path,
+    legacy_dir: Option<&Path>,
+) -> Box<dyn StorageBackend> {
+    #[cfg(all(feature = "store-redb", not(target_arch = "wasm32")))]
+    {
+        let db_path = data_dir.join("store.redb");
+        match autocompare_store_redb::RedbStore::open_native(&db_path) {
+            Ok(store) => {
+                let mut roots: Vec<&Path> = vec![data_dir];
+                if let Some(leg) = legacy_dir {
+                    roots.push(leg);
+                }
+                if let Ok(rep) =
+                    autocompare_sessions::migrate_legacy_roots_into_store(&roots, &store)
+                    && rep.has_changes()
+                {
+                    eprintln!(
+                        "server: migrated {} legacy session(s) into '{}'",
+                        rep.imported_sessions,
+                        db_path.display()
+                    );
+                }
+                return Box::new(store);
+            }
+            Err(err) => {
+                eprintln!(
+                    "server: falling back to MemoryStore after opening '{}' failed: {err}",
+                    db_path.display()
+                );
+            }
+        }
+    }
+    #[cfg(not(all(feature = "store-redb", not(target_arch = "wasm32"))))]
+    {
+        let _ = (data_dir, legacy_dir);
+    }
+    Box::new(MemoryStore::new())
+}
+
+/// Opens the default configured [`StorageBackend`] (`RedbStore` when `store-redb` is enabled,
+/// falling back to [`MemoryStore`]) and performs one-time legacy JSON migration.
+#[must_use]
+pub fn open_default_store() -> Box<dyn StorageBackend> {
+    let data_dir = default_server_data_dir();
+    let legacy_dir = legacy_tmp_data_dir();
+    open_store_with_migration(&data_dir, Some(&legacy_dir))
+}
 
 /// Generates a per-process bearer token without external RNG dependencies.
 #[must_use]

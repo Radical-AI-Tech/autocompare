@@ -13,12 +13,19 @@ path = "src/main.rs"
 name = "autocompare_cli"
 path = "src/lib.rs"
 
+[features]
+default = ["store-redb"]
+store-redb = ["dep:autocompare-store-redb", "autocompare-server/store-redb"]
+
 [dependencies]
 autocompare-diff = { path = "../diff" }
 autocompare-compare = { path = "../compare" }
 autocompare-reports = { path = "../reports" }
-autocompare-server = { path = "../server" }
+autocompare-server = { path = "../server", default-features = false }
 autocompare-sessions = { path = "../sessions" }
+autocompare-store-api = { path = "../store-api" }
+autocompare-store-redb = { path = "../store-redb", optional = true }
+autocompare-vfs = { path = "../vfs" }
 clap = { version = "4", features = ["derive"] }
 
 [dev-dependencies]

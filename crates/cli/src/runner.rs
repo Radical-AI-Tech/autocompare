@@ -31,16 +31,62 @@ pub fn run(cli: &Cli, color: bool, report: Option<&ReportSpec>) -> Result<Outcom
             right,
             ignore_case,
             ignore_space_change,
+            grammar,
+            ignore_comments,
+            convert,
+            formats_config,
             unified,
             width,
         } => {
+            let normalized_grammar = grammar
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            if let Some(ref g) = normalized_grammar
+                && !g.eq_ignore_ascii_case("auto")
+                && autocompare_diff::default_grammar_registry()
+                    .get(g)
+                    .is_none()
+            {
+                return Err(CliError::InvalidArg(format!(
+                    "unknown grammar preset '{g}'"
+                )));
+            }
+            let (use_convert, format_reg) = match formats_config
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(cfg_path) => {
+                    let toml_str =
+                        std::fs::read_to_string(cfg_path).map_err(|source| CliError::Io {
+                            path: cfg_path.to_string(),
+                            source,
+                        })?;
+                    let parsed = autocompare_compare::FormatConverterRegistry::from_toml(&toml_str)
+                        .map_err(|e| CliError::InvalidArg(e.to_string()))?;
+                    (true, parsed.to_plugin_registry())
+                }
+                None => (
+                    *convert,
+                    autocompare_compare::default_format_plugin_registry(),
+                ),
+            };
             let opts = autocompare_compare::TextOptions {
                 ignore_case: *ignore_case,
                 ignore_space_change: *ignore_space_change,
+                ignore_comments: *ignore_comments,
+                grammar_preset: normalized_grammar,
+                convert_formats: use_convert,
                 ..Default::default()
             };
-            let cmp =
-                autocompare_compare::compare_text_files(Path::new(left), Path::new(right), &opts)?;
+            let cmp = autocompare_compare::compare_text_files_with_formats(
+                Path::new(left),
+                Path::new(right),
+                &opts,
+                &format_reg,
+            )?;
             if *unified {
                 render_text_unified::unified(&cmp, color);
             } else {
@@ -65,6 +111,7 @@ pub fn run(cli: &Cli, color: bool, report: Option<&ReportSpec>) -> Result<Outcom
             depth,
             include,
             exclude,
+            masks,
             recursive: _,
         } => {
             let opts = autocompare_compare::FolderOptions {
@@ -73,10 +120,12 @@ pub fn run(cli: &Cli, color: bool, report: Option<&ReportSpec>) -> Result<Outcom
                 case_insensitive: *ignore_case,
                 include: include.clone(),
                 exclude: exclude.clone(),
-                ..Default::default()
+                masks: masks.clone().filter(|m| !m.trim().is_empty()),
             };
-            let cmp =
-                autocompare_compare::compare_folders(Path::new(left), Path::new(right), &opts)?;
+            let vfs_reg = autocompare_vfs::default_vfs_plugin_registry();
+            let cmp = autocompare_compare::compare_folder_uris_with_vfs(
+                &vfs_reg, left, right, &opts, None,
+            )?;
             render_folder::print(&cmp, color);
             if let Some(spec) = report {
                 let mut input = crate::report::folder_report_input(left, right, &cmp);
@@ -340,12 +389,22 @@ pub fn run(cli: &Cli, color: bool, report: Option<&ReportSpec>) -> Result<Outcom
             dist,
             no_open: _,
         } => {
-            let cfg = autocompare_server::ServerConfig {
-                host: "127.0.0.1".to_string(),
-                port: *port,
-                dist_dir: dist.as_deref().map(PathBuf::from),
-                token: autocompare_server::generate_token(),
-            };
+            let store = open_cli_web_store();
+            let comparators = autocompare_compare::default_comparator_registry();
+            let grammars = autocompare_diff::default_grammar_registry();
+            let vfs = autocompare_vfs::default_vfs_plugin_registry();
+            let formats = autocompare_compare::default_format_plugin_registry();
+            let cfg = autocompare_server::ServerConfig::new(
+                "127.0.0.1",
+                *port,
+                autocompare_server::generate_token(),
+            )
+            .with_dist_dir(dist.as_deref().map(PathBuf::from))
+            .with_store(store)
+            .with_comparators(comparators)
+            .with_grammars(grammars)
+            .with_vfs(vfs)
+            .with_formats(formats);
             autocompare_server::serve_blocking(cfg).map_err(|source| CliError::Io {
                 path: format!("127.0.0.1:{port}"),
                 source,
@@ -353,6 +412,25 @@ pub fn run(cli: &Cli, color: bool, report: Option<&ReportSpec>) -> Result<Outcom
             Ok(Outcome::for_diff(false, mode))
         }
     }
+}
+
+fn open_cli_web_store() -> Box<dyn autocompare_store_api::StorageBackend> {
+    let data_dir = autocompare_server::default_server_data_dir();
+    let legacy_dir = autocompare_server::legacy_tmp_data_dir();
+    #[cfg(all(feature = "store-redb", not(target_arch = "wasm32")))]
+    {
+        let db_path = data_dir.join("store.redb");
+        if let Ok(store) = autocompare_store_redb::RedbStore::open_native(&db_path) {
+            let roots = [data_dir.as_path(), legacy_dir.as_path()];
+            let _ = autocompare_sessions::migrate_legacy_roots_into_store(&roots, &store);
+            return Box::new(store);
+        }
+    }
+    #[cfg(not(all(feature = "store-redb", not(target_arch = "wasm32"))))]
+    {
+        let _ = (data_dir, legacy_dir);
+    }
+    Box::new(autocompare_store_api::MemoryStore::new())
 }
 
 /// Resolves effective report title from explicit report_title, VCS titles (title1..4), or default.
@@ -489,6 +567,10 @@ mod tests {
             right: same2.to_str().expect("p").to_string(),
             ignore_case: false,
             ignore_space_change: false,
+            grammar: None,
+            ignore_comments: false,
+            convert: false,
+            formats_config: None,
             unified: false,
             width: 80,
         });
@@ -501,6 +583,10 @@ mod tests {
             right: diff.to_str().expect("p").to_string(),
             ignore_case: false,
             ignore_space_change: false,
+            grammar: None,
+            ignore_comments: false,
+            convert: false,
+            formats_config: None,
             unified: false,
             width: 80,
         });
@@ -626,6 +712,10 @@ mod tests {
             right: right.to_str().expect("p").to_string(),
             ignore_case: false,
             ignore_space_change: false,
+            grammar: None,
+            ignore_comments: false,
+            convert: false,
+            formats_config: None,
             unified: false,
             width: 80,
         });

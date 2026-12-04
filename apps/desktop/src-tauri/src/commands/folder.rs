@@ -1,18 +1,4 @@
-//! Folder-compare IPC commands (Wave 1a leaf).
-//!
-//! # Ownership
-//!
-//! This module is owned by Wave 1a. Wave 1R owns `commands/mod.rs` and the
-//! `lib.rs` handler registration, so this file is intentionally **not**
-//! referenced from anywhere yet; that is fine and the crate still builds.
-//!
-//! # Wiring (Wave 1R handoff)
-//!
-//! 1. Add to `apps/desktop/src-tauri/Cargo.toml`:
-//!    `autocompare-compare = { path = "../../../crates/compare" }`.
-//! 2. Create `commands/mod.rs` with `pub mod folder;` (and `pub mod text;`).
-//! 3. Register each `#[tauri::command]` below in the `lib.rs`
-//!    `generate_handler![...]` table.
+//! Folder-compare IPC commands wired to the injected [`VfsPluginRegistry`].
 //!
 //! # Paged-fetch rule (locked)
 //!
@@ -35,10 +21,13 @@ use std::time::UNIX_EPOCH;
 
 use autocompare_compare::{
     FolderComparison, FolderEntry, FolderOptions, FolderStatus, NodeInfo,
-    compare_folders_cancellable, compare_vfs_folders_cancellable,
+    compare_folder_uris_with_vfs,
 };
-use autocompare_vfs::{LocalFs, SnapshotFs, TarGzFs, Vfs, ZipFs};
+use autocompare_vfs_api::VfsPluginRegistry;
 use serde::{Deserialize, Serialize};
+use tauri::State;
+
+use crate::state::AppState;
 
 /// Maximum entries returned by one [`folder_get_tree`] call. Bounds every
 /// IPC payload regardless of tree size.
@@ -183,6 +172,7 @@ pub struct FolderActionReceipt {
 struct StoredFolder {
     left_root: PathBuf,
     right_root: PathBuf,
+    is_virtual: bool,
     comparison: FolderComparison,
 }
 
@@ -253,28 +243,12 @@ pub fn entry_matches(status: FolderStatusDto, filter: &str) -> Result<bool, Stri
     Ok(wanted.is_some_and(|w| w == status))
 }
 
-/// Compares two folder trees and caches the full result under a new
-/// snapshot id. Only the summary travels back over IPC.
-///
-/// `masks` is an optional BC-Rules style file-mask list (semicolon
-/// separated, `*`/`?` wildcards, `-` prefix excludes) matched against
-/// file names and relative paths. `None` (or empty) disables mask
-/// filtering; masks apply at compare time, before any `filter` used
-/// by [`folder_get_tree`].
-///
-/// `contentCompare` / `content_compare` (either spelling wins) maps to
-/// engine [`FolderOptions::content_compare`]: byte-compare files whose
-/// sizes match (symlink-aware, never follows links). Omitted (or both
-/// `false`) keeps the legacy mtime/size fast path. `quickCompare` /
-/// `quick_compare` is the inverse alias (`true` = fast path); an
-/// explicit `contentCompare` wins over `quickCompare`.
-///
-/// The walk runs through [`compare_folders_cancellable`] against a flag
-/// registered up front, so a concurrent [`folder_cancel`] for the returned
-/// session id can interrupt it.
-#[tauri::command]
-#[allow(non_snake_case)]
-pub fn folder_compare(
+/// Compares two local folders, archives (`.zip`, `.tar.gz`, `.tgz`, `.tar`),
+/// `.bcss` snapshots, or `scheme://target[#subpath]` URIs using `vfs_reg`
+/// and caches the full result under a new snapshot id.
+#[allow(non_snake_case, clippy::too_many_arguments)]
+pub fn folder_compare_in(
+    vfs_reg: &VfsPluginRegistry,
     left: String,
     right: String,
     masks: Option<String>,
@@ -289,8 +263,6 @@ pub fn folder_compare(
     if right.is_empty() {
         return Err("right path must not be empty".to_string());
     }
-    // Empty/whitespace-only masks mean "no filtering", matching the
-    // engine's backward-compatible default.
     let masks = masks.filter(|m| !m.trim().is_empty());
     let session = next_session_id();
     let cancel = Arc::new(AtomicBool::new(false));
@@ -306,20 +278,10 @@ pub fn folder_compare(
             .unwrap_or(false),
         ..FolderOptions::default()
     };
-    let left_path = std::path::Path::new(&left);
-    let right_path = std::path::Path::new(&right);
-    let outcome = if is_virtual_archive_path(left_path) || is_virtual_archive_path(right_path) {
-        match (open_folder_vfs(left_path), open_folder_vfs(right_path)) {
-            (Ok(l_vfs), Ok(r_vfs)) => {
-                compare_vfs_folders_cancellable(&*l_vfs, &*r_vfs, &options, Some(&cancel))
-                    .map_err(|e| e.to_string())
-            }
-            (Err(e), _) | (_, Err(e)) => Err(e),
-        }
-    } else {
-        compare_folders_cancellable(left_path, right_path, &options, &cancel)
-            .map_err(|e| e.to_string())
-    };
+    let is_virtual =
+        vfs_reg.is_virtual_or_scoped_uri(&left) || vfs_reg.is_virtual_or_scoped_uri(&right);
+    let outcome = compare_folder_uris_with_vfs(vfs_reg, &left, &right, &options, Some(&cancel))
+        .map_err(|e| e.to_string());
     {
         let mut inflight = lock_inflight()?;
         inflight.remove(&session);
@@ -339,11 +301,39 @@ pub fn folder_compare(
             StoredFolder {
                 left_root: PathBuf::from(&left),
                 right_root: PathBuf::from(&right),
+                is_virtual,
                 comparison,
             },
         );
     }
     Ok(dto)
+}
+
+/// Compares two folder trees, archives, snapshots, or VFS URIs via the injected
+/// [`VfsPluginRegistry`] in [`AppState`] and caches the full result under a new
+/// snapshot id. Only the summary travels back over IPC.
+#[tauri::command]
+#[allow(non_snake_case, clippy::too_many_arguments)]
+pub fn folder_compare(
+    state: State<'_, AppState>,
+    left: String,
+    right: String,
+    masks: Option<String>,
+    contentCompare: Option<bool>,
+    content_compare: Option<bool>,
+    quickCompare: Option<bool>,
+    quick_compare: Option<bool>,
+) -> Result<FolderCompareDto, String> {
+    folder_compare_in(
+        state.vfs(),
+        left,
+        right,
+        masks,
+        contentCompare,
+        content_compare,
+        quickCompare,
+        quick_compare,
+    )
 }
 
 /// Returns one `(start, limit)` window of snapshot entries, optionally
@@ -355,8 +345,6 @@ pub fn folder_get_tree(
     limit: u64,
     filter: String,
 ) -> Result<TreePage, String> {
-    // Validate the filter before touching the snapshot so typos surface
-    // even on empty trees.
     FolderStatusDto::parse_filter(&filter)?;
     let cached = snapshot(&session)?;
     let mut matching: Vec<&FolderEntry> = Vec::new();
@@ -409,39 +397,6 @@ pub fn folder_cancel(session: String) -> Result<FolderCancelDto, String> {
         }
     }
     Ok(FolderCancelDto { session, cancelled })
-}
-
-/// Returns true when `path` is a supported archive or snapshot container
-/// (`.zip`, `.tar`, `.tar.gz`, `.tgz`, `.bcss`).
-fn is_virtual_archive_path(path: &Path) -> bool {
-    let lower = path.to_string_lossy().to_ascii_lowercase();
-    lower.ends_with(".zip")
-        || lower.ends_with(".tar")
-        || lower.ends_with(".tar.gz")
-        || lower.ends_with(".tgz")
-        || lower.ends_with(".bcss")
-}
-
-/// Opens `path` as a read-only or local [`Vfs`] for archive/snapshot comparison.
-fn open_folder_vfs(path: &Path) -> Result<Box<dyn Vfs>, String> {
-    let lower = path.to_string_lossy().to_ascii_lowercase();
-    if lower.ends_with(".zip") {
-        ZipFs::open_file(path)
-            .map(|fs| Box::new(fs) as Box<dyn Vfs>)
-            .map_err(|e| format!("opening zip {}: {e}", path.display()))
-    } else if lower.ends_with(".tar") || lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
-        TarGzFs::open_file(path)
-            .map(|fs| Box::new(fs) as Box<dyn Vfs>)
-            .map_err(|e| format!("opening tar {}: {e}", path.display()))
-    } else if lower.ends_with(".bcss") {
-        SnapshotFs::open_file(path)
-            .map(|fs| Box::new(fs) as Box<dyn Vfs>)
-            .map_err(|e| format!("opening snapshot {}: {e}", path.display()))
-    } else {
-        LocalFs::new(path)
-            .map(|fs| Box::new(fs) as Box<dyn Vfs>)
-            .map_err(|e| format!("opening folder {}: {e}", path.display()))
-    }
 }
 
 /// Safely joins a relative path onto `root`, rejecting absolute paths or `..` traversal.
@@ -501,6 +456,9 @@ pub fn folder_copy_entry(
     dir: String,
 ) -> Result<FolderActionReceipt, String> {
     let cached = snapshot(&session)?;
+    if cached.is_virtual {
+        return Err("cannot copy entries on read-only archive or virtual VFS session".to_string());
+    }
     let (src_root, dst_root) = match dir.as_str() {
         "leftToRight" => (&cached.left_root, &cached.right_root),
         "rightToLeft" => (&cached.right_root, &cached.left_root),
@@ -525,6 +483,11 @@ pub fn folder_delete_entry(
     side: String,
 ) -> Result<FolderActionReceipt, String> {
     let cached = snapshot(&session)?;
+    if cached.is_virtual {
+        return Err(
+            "cannot delete entries on read-only archive or virtual VFS session".to_string(),
+        );
+    }
     let root = match side.as_str() {
         "left" => &cached.left_root,
         "right" => &cached.right_root,
@@ -555,6 +518,30 @@ pub fn folder_delete_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use autocompare_vfs::default_vfs_plugin_registry;
+
+    #[allow(non_snake_case)]
+    fn folder_compare(
+        left: String,
+        right: String,
+        masks: Option<String>,
+        contentCompare: Option<bool>,
+        content_compare: Option<bool>,
+        quickCompare: Option<bool>,
+        quick_compare: Option<bool>,
+    ) -> Result<FolderCompareDto, String> {
+        let reg = default_vfs_plugin_registry();
+        folder_compare_in(
+            &reg,
+            left,
+            right,
+            masks,
+            contentCompare,
+            content_compare,
+            quickCompare,
+            quick_compare,
+        )
+    }
 
     fn entry(rel: &str, status: FolderStatus) -> FolderEntry {
         FolderEntry {
@@ -718,8 +705,6 @@ mod tests {
                 std::fs::create_dir_all(root).unwrap_or(());
                 let path = root.join(name);
                 std::fs::write(&path, "shared\n").unwrap_or(());
-                // Pin both sides to the same mtime so verdicts are `Same`
-                // and the status-filter composition check is deterministic.
                 if let Ok(file) = std::fs::File::options().write(true).open(&path) {
                     let stamp = std::time::UNIX_EPOCH
                         .checked_add(std::time::Duration::from_secs(1_700_000_000))
@@ -743,7 +728,6 @@ mod tests {
 
     #[test]
     fn masks_param_filters_before_status_filter() -> Result<(), String> {
-        // No masks: everything is listed (backward compatible).
         let (base_none, left, right) = mask_fixture_roots("none");
         let dto = folder_compare(left.clone(), right.clone(), None, None, None, None, None)
             .map_err(|e| format!("compare without masks must succeed: {e}"))?;
@@ -755,7 +739,6 @@ mod tests {
         folder_cancel(dto.session).map_err(|e| format!("cancel must succeed: {e}"))?;
         std::fs::remove_dir_all(&base_none).unwrap_or(());
 
-        // Include-only: only *.ts survives.
         let (base_inc, left, right) = mask_fixture_roots("inc");
         let dto = folder_compare(
             left,
@@ -772,14 +755,12 @@ mod tests {
             tree_paths(&dto.session).map_err(|e| format!("tree fetch must succeed: {e}"))?,
             vec!["a.ts"]
         );
-        // Status filter composes on the masked snapshot.
         let changed = folder_get_tree(dto.session.clone(), 0, 500, "changed".to_string())
             .map_err(|e| format!("filtered fetch must succeed: {e}"))?;
         assert!(changed.entries.is_empty());
         folder_cancel(dto.session).map_err(|e| format!("cancel must succeed: {e}"))?;
         std::fs::remove_dir_all(&base_inc).unwrap_or(());
 
-        // Exclude-only: the minified bundle is hidden.
         let (base_exc, left, right) = mask_fixture_roots("exc");
         let dto = folder_compare(
             left,
@@ -799,7 +780,6 @@ mod tests {
         folder_cancel(dto.session).map_err(|e| format!("cancel must succeed: {e}"))?;
         std::fs::remove_dir_all(&base_exc).unwrap_or(());
 
-        // Mixed: include *.js but still drop the minified bundle.
         let (base_mix, left, right) = mask_fixture_roots("mix");
         let dto = folder_compare(
             left,
@@ -819,7 +799,6 @@ mod tests {
         folder_cancel(dto.session).map_err(|e| format!("cancel must succeed: {e}"))?;
         std::fs::remove_dir_all(&base_mix).unwrap_or(());
 
-        // Empty masks string behaves like None.
         let (base_empty, left, right) = mask_fixture_roots("empty");
         let dto = folder_compare(left, right, Some("  ".to_string()), None, None, None, None)
             .map_err(|e| format!("compare with empty masks must succeed: {e}"))?;
@@ -831,8 +810,6 @@ mod tests {
 
     #[test]
     fn content_compare_flag_byte_compares_same_size_files() -> Result<(), String> {
-        // Same size + same mtime + different bytes: fast path reports
-        // `Same`, content path reports `Different`.
         let base = std::env::temp_dir().join(format!(
             "autocompare-folder-content-{}-{}",
             std::process::id(),
@@ -860,7 +837,6 @@ mod tests {
         }
         let l = left.display().to_string();
         let r = right.display().to_string();
-        // Fast path (default): mtime equal => Same.
         let dto = folder_compare(l.clone(), r.clone(), None, None, None, None, None)
             .map_err(|e| format!("fast compare must succeed: {e}"))?;
         assert_eq!(dto.total, 1);
@@ -873,7 +849,7 @@ mod tests {
             .ok_or_else(|| "empty page".to_string())?;
         assert_eq!(first.status, FolderStatusDto::Same);
         folder_cancel(dto.session).map_err(|e| format!("cancel must succeed: {e}"))?;
-        // Content path (camelCase spelling): bytes differ => Different.
+
         let dto = folder_compare(l.clone(), r.clone(), None, Some(true), None, None, None)
             .map_err(|e| format!("content compare must succeed: {e}"))?;
         let page = folder_get_tree(dto.session.clone(), 0, 500, "all".to_string())
@@ -885,7 +861,7 @@ mod tests {
             .ok_or_else(|| "empty page".to_string())?;
         assert_eq!(first.status, FolderStatusDto::Different);
         folder_cancel(dto.session).map_err(|e| format!("cancel must succeed: {e}"))?;
-        // Quick alias (quick=true => fast path => Same again).
+
         let dto = folder_compare(l, r, None, None, None, Some(true), None)
             .map_err(|e| format!("quick compare must succeed: {e}"))?;
         let page = folder_get_tree(dto.session.clone(), 0, 500, "all".to_string())
@@ -936,40 +912,49 @@ mod tests {
     }
 
     #[test]
-    fn folder_compare_supports_zip_archives() -> Result<(), String> {
-        let (base, _left, right) = mask_fixture_roots("zip-vfs");
+    fn folder_compare_supports_zip_tar_gz_bcss_and_subpath_uris() -> Result<(), String> {
+        let (base, left_dir, right) = mask_fixture_roots("zip-vfs");
         let _ = std::fs::write(
             PathBuf::from(&right).join("only_in_right.txt"),
             "new file\n",
         );
         let left_zip = PathBuf::from(&base).join("left.zip");
-        let right_zip = PathBuf::from(&base).join("right.zip");
-        let p_a =
-            autocompare_vfs::VfsPath::new("a.ts").map_err(|e| format!("valid vfs path: {e}"))?;
-        let p_only = autocompare_vfs::VfsPath::new("only_in_right.txt")
+        let right_tgz = PathBuf::from(&base).join("right.tar.gz");
+        let p_a = autocompare_vfs::VfsPath::new("sub/a.ts")
+            .map_err(|e| format!("valid vfs path: {e}"))?;
+        let p_only = autocompare_vfs::VfsPath::new("sub/only_in_right.txt")
             .map_err(|e| format!("valid vfs path: {e}"))?;
         let z1 = autocompare_vfs::create_zip_archive(&[(&p_a, b"shared\n" as &[u8])])
             .map_err(|e| format!("zip1: {e}"))?;
-        let z2 = autocompare_vfs::create_zip_archive(&[
+        let tgz2 = autocompare_vfs::create_tar_gz_archive(&[
             (&p_a, b"shared\n" as &[u8]),
             (&p_only, b"new file\n" as &[u8]),
         ])
-        .map_err(|e| format!("zip2: {e}"))?;
+        .map_err(|e| format!("tgz2: {e}"))?;
         std::fs::write(&left_zip, z1).map_err(|e| format!("write left zip: {e}"))?;
-        std::fs::write(&right_zip, z2).map_err(|e| format!("write right zip: {e}"))?;
+        std::fs::write(&right_tgz, tgz2).map_err(|e| format!("write right tgz: {e}"))?;
 
-        // Zip-vs-Zip comparison
+        // 1. Scoped zip://...#sub vs tar://...#sub comparison via VfsPluginRegistry
         let dto = folder_compare(
-            left_zip.display().to_string(),
-            right_zip.display().to_string(),
+            format!("zip://{}#sub", left_zip.display()),
+            format!("tar://{}#sub", right_tgz.display()),
             None,
             Some(true),
             None,
             None,
             None,
         )
-        .map_err(|e| format!("zip-vs-zip compare must succeed: {e}"))?;
+        .map_err(|e| format!("scoped zip-vs-tgz compare must succeed: {e}"))?;
         assert_eq!(dto.total, 2);
+        // Copy/delete on virtual sessions is rejected cleanly
+        assert!(
+            folder_copy_entry(
+                dto.session.clone(),
+                "a.ts".to_string(),
+                "leftToRight".to_string()
+            )
+            .is_err()
+        );
         let changed = folder_get_tree(dto.session.clone(), 0, 500, "rightOnly".to_string())
             .map_err(|e| format!("tree fetch must succeed: {e}"))?;
         assert!(
@@ -980,9 +965,24 @@ mod tests {
         );
         let _ = folder_cancel(dto.session);
 
-        // Zip-vs-LocalFolder comparison
-        let mixed = folder_compare(
-            left_zip.display().to_string(),
+        // 2. Snapshot (.bcss) vs local folder comparison
+        let local_l = autocompare_vfs::LocalFs::new(Path::new(&left_dir))
+            .map_err(|e| format!("local fs: {e}"))?;
+        let doc = autocompare_vfs::create_snapshot(
+            &local_l,
+            &autocompare_vfs::VfsPath::root(),
+            "baseline",
+            None,
+        )
+        .map_err(|e| format!("capture bcss: {e}"))?;
+        let snap =
+            autocompare_vfs::SnapshotFs::new(doc).map_err(|e| format!("snapshot fs: {e}"))?;
+        let bcss_path = PathBuf::from(&base).join("baseline.bcss");
+        snap.save_compressed_file(&bcss_path)
+            .map_err(|e| format!("save bcss: {e}"))?;
+
+        let bcss_dto = folder_compare(
+            bcss_path.display().to_string(),
             right,
             None,
             Some(true),
@@ -990,9 +990,9 @@ mod tests {
             None,
             None,
         )
-        .map_err(|e| format!("zip-vs-dir compare must succeed: {e}"))?;
-        assert!(mixed.total >= 2);
-        let _ = folder_cancel(mixed.session);
+        .map_err(|e| format!("bcss-vs-dir compare must succeed: {e}"))?;
+        assert!(bcss_dto.total >= 4);
+        let _ = folder_cancel(bcss_dto.session);
         let _ = std::fs::remove_dir_all(&base);
         Ok(())
     }

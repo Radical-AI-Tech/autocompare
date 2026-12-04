@@ -2,19 +2,116 @@
 
 //! Tauri v2 desktop shell library.
 //!
-//! Wave 1R: full IPC surface registered below (`commands/*`, 29 handlers).
-//! Menu events route to their 1:1 commands via `menu::handle_menu_event`
-//! (which also emits a `menu-event` for the frontend to `listen()` to);
-//! the frontend supplies command arguments, so menu routing only resolves
-//! the target command name and never crashes on unknown ids.
+//! Full IPC surface registered below (`commands/*`). Concrete storage engines,
+//! comparator registries, grammar registries, VFS provider registries, and
+//! format converter registries are injected once at startup via [`run_with_store`],
+//! [`run_with_plugins`], [`run_with_all_plugins`], or [`run_with_registries`];
+//! no command module depends on a specific storage implementation crate.
 
 pub mod commands;
 pub mod menu;
 pub mod state;
 
+use std::path::{Path, PathBuf};
+
+use autocompare_comparator_api::ComparatorRegistry;
+use autocompare_compare::{default_comparator_registry, default_format_plugin_registry};
+use autocompare_diff::default_grammar_registry;
+use autocompare_format_api::FormatPluginRegistry;
+use autocompare_grammar_api::GrammarRegistry;
+use autocompare_store_api::{MemoryStore, StorageBackend};
+use autocompare_vfs::default_vfs_plugin_registry;
+use autocompare_vfs_api::VfsPluginRegistry;
 use state::AppState;
 
-/// Full IPC command table (Wave 1R audit trail).
+/// Legacy pre-`redb` temporary directory (`<tmp>/autocompare-desktop`) scanned once
+/// during startup migration so existing saved sessions carry over seamlessly.
+#[must_use]
+pub fn legacy_tmp_data_dir() -> PathBuf {
+    std::env::temp_dir().join("autocompare-desktop")
+}
+
+/// Durable OS local application-data directory (`dirs::data_local_dir()/autocompare`),
+/// overridable via `AUTOCOMPARE_DATA_DIR` for isolated CI / test runs.
+///
+/// Never places dotfiles directly under `$HOME`.
+#[must_use]
+pub fn default_desktop_data_dir() -> PathBuf {
+    if let Some(custom) = std::env::var_os("AUTOCOMPARE_DATA_DIR")
+        && !custom.is_empty()
+    {
+        return PathBuf::from(custom);
+    }
+    dirs::data_local_dir()
+        .map(|d| d.join("autocompare"))
+        .unwrap_or_else(legacy_tmp_data_dir)
+}
+
+/// Default persistent database path (`<app_data_dir>/store.redb`).
+#[must_use]
+pub fn default_desktop_store_path() -> PathBuf {
+    default_desktop_data_dir().join("store.redb")
+}
+
+/// Opens a persistent [`StorageBackend`] under `data_dir` (when `store-redb` is enabled)
+/// and runs one-time migration from `data_dir` and optional `legacy_dir` (`sessions/*.json`
+/// and `settings.json` → `.migrated`).
+///
+/// Migration runs strictly when the durable disk store opens successfully so
+/// fallback to [`MemoryStore`] never renames legacy JSON files away.
+#[must_use]
+pub fn open_store_with_migration(
+    data_dir: &Path,
+    legacy_dir: Option<&Path>,
+) -> Box<dyn StorageBackend> {
+    #[cfg(all(feature = "store-redb", not(target_arch = "wasm32")))]
+    {
+        let db_path = data_dir.join("store.redb");
+        match autocompare_store_redb::RedbStore::open_native(&db_path) {
+            Ok(store) => {
+                let mut roots: Vec<&Path> = vec![data_dir];
+                if let Some(leg) = legacy_dir {
+                    roots.push(leg);
+                }
+                match autocompare_sessions::migrate_legacy_roots_into_store(&roots, &store) {
+                    Ok(rep) if rep.has_changes() => {
+                        eprintln!(
+                            "desktop: migrated {} legacy session(s) into '{}'",
+                            rep.imported_sessions,
+                            db_path.display()
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        eprintln!("desktop: legacy migration reported an error: {err}");
+                    }
+                }
+                return Box::new(store);
+            }
+            Err(err) => {
+                eprintln!(
+                    "desktop: falling back to MemoryStore after opening '{}' failed: {err}",
+                    db_path.display()
+                );
+            }
+        }
+    }
+    #[cfg(not(all(feature = "store-redb", not(target_arch = "wasm32"))))]
+    {
+        let _ = (data_dir, legacy_dir);
+    }
+    Box::new(MemoryStore::new())
+}
+
+/// Opens the default desktop [`StorageBackend`] and performs one-time legacy JSON migration.
+#[must_use]
+pub fn open_default_store() -> Box<dyn StorageBackend> {
+    let data_dir = default_desktop_data_dir();
+    let legacy_dir = legacy_tmp_data_dir();
+    open_store_with_migration(&data_dir, Some(&legacy_dir))
+}
+
+/// Full IPC command table (audit trail).
 ///
 /// Every entry here MUST have a matching path in the
 /// `tauri::generate_handler![...]` table below. The smoke check
@@ -55,7 +152,7 @@ pub const COMMANDS: &[&str] = &[
     "merge_folder_apply",
     "sync_plan",
     "sync_apply",
-    // Wave 1D: media + session/settings/report
+    // Wave 1D: media + session/settings/report + pluggable KV, comparator, grammar, VFS, & format sockets
     "picture_compare",
     "audio_compare",
     "session_list",
@@ -64,17 +161,84 @@ pub const COMMANDS: &[&str] = &[
     "session_delete",
     "settings_get",
     "settings_set",
+    "store_get",
+    "store_put",
+    "store_del",
+    "store_list",
+    "comparator_list",
+    "comparator_run",
+    "grammar_list",
+    "grammar_resolve",
+    "grammar_highlight_line",
+    "vfs_schemes",
+    "vfs_providers",
+    "format_list",
+    "format_convert",
     "report_export",
     "script_run",
     "sync_menu_states",
 ];
 
+/// Starts the Tauri desktop shell with default configured plugin registries.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    run_with_registries(
+        open_default_store(),
+        default_comparator_registry(),
+        default_grammar_registry(),
+        default_vfs_plugin_registry(),
+        default_format_plugin_registry(),
+    );
+}
+
+/// Starts the Tauri desktop shell using an explicitly injected [`StorageBackend`] plugin.
+pub fn run_with_store(store: Box<dyn StorageBackend>) {
+    run_with_all_plugins(
+        store,
+        default_comparator_registry(),
+        default_grammar_registry(),
+    );
+}
+
+/// Starts the Tauri desktop shell using explicitly injected [`StorageBackend`] and [`ComparatorRegistry`] plugins.
+pub fn run_with_plugins(store: Box<dyn StorageBackend>, comparators: ComparatorRegistry) {
+    run_with_all_plugins(store, comparators, default_grammar_registry());
+}
+
+/// Starts the Tauri desktop shell using explicitly injected storage, comparator, and grammar plugins.
+pub fn run_with_all_plugins(
+    store: Box<dyn StorageBackend>,
+    comparators: ComparatorRegistry,
+    grammars: GrammarRegistry,
+) {
+    run_with_registries(
+        store,
+        comparators,
+        grammars,
+        default_vfs_plugin_registry(),
+        default_format_plugin_registry(),
+    );
+}
+
+/// Starts the Tauri desktop shell using all five explicitly injected compile-time plugin registries.
+pub fn run_with_registries(
+    store: Box<dyn StorageBackend>,
+    comparators: ComparatorRegistry,
+    grammars: GrammarRegistry,
+    vfs: VfsPluginRegistry,
+    formats: FormatPluginRegistry,
+) {
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .manage(AppState::default())
-        .setup(|app| {
+        .setup(move |app| {
+            use tauri::Manager;
+            app.manage(AppState::with_registries(
+                store,
+                comparators,
+                grammars,
+                vfs,
+                formats,
+            ));
             match menu::build_menu(app.handle()) {
                 Ok(menu) => {
                     let _ = app.set_menu(menu);
@@ -129,6 +293,19 @@ pub fn run() {
             commands::session::session_delete,
             commands::session::settings_get,
             commands::session::settings_set,
+            commands::session::store_get,
+            commands::session::store_put,
+            commands::session::store_del,
+            commands::session::store_list,
+            commands::comparator::comparator_list,
+            commands::comparator::comparator_run,
+            commands::grammar::grammar_list,
+            commands::grammar::grammar_resolve,
+            commands::grammar::grammar_highlight_line,
+            commands::vfs_format::vfs_schemes,
+            commands::vfs_format::vfs_providers,
+            commands::vfs_format::format_list,
+            commands::vfs_format::format_convert,
             commands::session::report_export,
             commands::script::script_run,
             menu::sync_menu_states,

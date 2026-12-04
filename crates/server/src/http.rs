@@ -1,20 +1,61 @@
 //! Pure HTTP/1.1 request parser and router for `autocompare-server`.
 //!
 //! Operates on generic `Read`/`Write` streams so routing, token verification,
-//! and static asset serving are unit-testable in memory without binding sockets.
+//! static asset serving, [`StorageBackend`], [`ComparatorRegistry`], and
+//! [`GrammarRegistry`] RPC dispatch are unit-testable in memory without binding sockets.
 
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use autocompare_comparator_api::ComparatorRegistry;
+use autocompare_compare::{default_comparator_registry, default_format_plugin_registry};
+use autocompare_diff::default_grammar_registry;
+use autocompare_format_api::FormatPluginRegistry;
+use autocompare_grammar_api::GrammarRegistry;
+use autocompare_store_api::{MemoryStore, StorageBackend};
+use autocompare_vfs::default_vfs_plugin_registry;
+use autocompare_vfs_api::VfsPluginRegistry;
 use serde_json::json;
 
-use crate::rpc::{MAX_RPC_BODY_BYTES, RpcRequest, RpcResponse, dispatch_rpc};
+use crate::rpc::{MAX_RPC_BODY_BYTES, RpcRequest, RpcResponse, dispatch_rpc_with_registries};
 
-/// Configuration for the local AutoCompare HTTP RPC server.
+/// Cloneable, `Debug`-friendly handle wrapping an injected `Box<dyn StorageBackend>`.
+#[derive(Clone)]
+pub struct SharedStore(Arc<dyn StorageBackend>);
+
+impl SharedStore {
+    /// Wraps a boxed [`StorageBackend`] plugin into a shareable server handle.
+    #[must_use]
+    pub fn from_boxed(store: Box<dyn StorageBackend>) -> Self {
+        Self(Arc::from(store))
+    }
+
+    /// Borrows the underlying [`StorageBackend`] trait object.
+    #[must_use]
+    pub fn as_backend(&self) -> &dyn StorageBackend {
+        self.0.as_ref()
+    }
+}
+
+impl Default for SharedStore {
+    fn default() -> Self {
+        Self::from_boxed(Box::new(MemoryStore::new()))
+    }
+}
+
+impl fmt::Debug for SharedStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("SharedStore").finish_non_exhaustive()
+    }
+}
+
+/// Configuration and builder for the local AutoCompare HTTP RPC server.
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     /// Loopback bind address (`127.0.0.1` or `::1`).
@@ -25,6 +66,106 @@ pub struct ServerConfig {
     pub dist_dir: Option<PathBuf>,
     /// Bearer token required in `X-AutoCompare-Token` for `POST /rpc`.
     pub token: String,
+    /// Injected [`StorageBackend`] plugin (`MemoryStore` by default unless `.with_store(...)` is called).
+    pub store: SharedStore,
+    /// Injected [`ComparatorRegistry`] (`default_comparator_registry()` by default).
+    pub comparators: ComparatorRegistry,
+    /// Injected [`GrammarRegistry`] (`default_grammar_registry()` by default).
+    pub grammars: GrammarRegistry,
+    /// Injected [`VfsPluginRegistry`] (`default_vfs_plugin_registry()` by default).
+    pub vfs: VfsPluginRegistry,
+    /// Injected [`FormatPluginRegistry`] (`default_format_plugin_registry()` by default).
+    pub formats: FormatPluginRegistry,
+}
+
+impl ServerConfig {
+    /// Creates a new server configuration with an in-memory default store and built-in plugins.
+    #[must_use]
+    pub fn new(host: impl Into<String>, port: u16, token: impl Into<String>) -> Self {
+        Self {
+            host: host.into(),
+            port,
+            dist_dir: None,
+            token: token.into(),
+            store: SharedStore::default(),
+            comparators: default_comparator_registry(),
+            grammars: default_grammar_registry(),
+            vfs: default_vfs_plugin_registry(),
+            formats: default_format_plugin_registry(),
+        }
+    }
+
+    /// Injects a concrete [`StorageBackend`] plugin (`RedbStore`, `MemoryStore`, etc.).
+    #[must_use]
+    pub fn with_store(mut self, store: Box<dyn StorageBackend>) -> Self {
+        self.store = SharedStore::from_boxed(store);
+        self
+    }
+
+    /// Injects a custom [`ComparatorRegistry`] of `Box<dyn ComparatorPlugin>` engines.
+    #[must_use]
+    pub fn with_comparators(mut self, comparators: ComparatorRegistry) -> Self {
+        self.comparators = comparators;
+        self
+    }
+
+    /// Injects a custom [`GrammarRegistry`] of `Arc<dyn GrammarPlugin>` syntax presets.
+    #[must_use]
+    pub fn with_grammars(mut self, grammars: GrammarRegistry) -> Self {
+        self.grammars = grammars;
+        self
+    }
+
+    /// Injects a custom [`VfsPluginRegistry`] of `Box<dyn VfsPlugin>` URI providers.
+    #[must_use]
+    pub fn with_vfs(mut self, vfs: VfsPluginRegistry) -> Self {
+        self.vfs = vfs;
+        self
+    }
+
+    /// Injects a custom [`FormatPluginRegistry`] of `Box<dyn FormatConverterPlugin>` normalizers.
+    #[must_use]
+    pub fn with_formats(mut self, formats: FormatPluginRegistry) -> Self {
+        self.formats = formats;
+        self
+    }
+
+    /// Configures an optional static frontend directory to serve at `/`.
+    #[must_use]
+    pub fn with_dist_dir(mut self, dist_dir: Option<PathBuf>) -> Self {
+        self.dist_dir = dist_dir;
+        self
+    }
+
+    /// Borrows the active [`StorageBackend`] plugin.
+    #[must_use]
+    pub fn store(&self) -> &dyn StorageBackend {
+        self.store.as_backend()
+    }
+
+    /// Borrows the active [`ComparatorRegistry`].
+    #[must_use]
+    pub const fn comparators(&self) -> &ComparatorRegistry {
+        &self.comparators
+    }
+
+    /// Borrows the active [`GrammarRegistry`].
+    #[must_use]
+    pub const fn grammars(&self) -> &GrammarRegistry {
+        &self.grammars
+    }
+
+    /// Borrows the active [`VfsPluginRegistry`].
+    #[must_use]
+    pub const fn vfs(&self) -> &VfsPluginRegistry {
+        &self.vfs
+    }
+
+    /// Borrows the active [`FormatPluginRegistry`].
+    #[must_use]
+    pub const fn formats(&self) -> &FormatPluginRegistry {
+        &self.formats
+    }
 }
 
 /// Pure HTTP request processor operating over any `Read`/`Write` stream.
@@ -148,7 +289,15 @@ pub fn handle_http_stream<R: Read, W: Write>(
             }
         };
 
-        let response = match dispatch_rpc(&rpc_req.method, &rpc_req.params) {
+        let response = match dispatch_rpc_with_registries(
+            &rpc_req.method,
+            &rpc_req.params,
+            cfg.store(),
+            cfg.comparators(),
+            cfg.grammars(),
+            cfg.vfs(),
+            cfg.formats(),
+        ) {
             Ok(result) => RpcResponse {
                 id: rpc_req.id,
                 ok: true,
@@ -278,13 +427,9 @@ mod tests {
     }
 
     #[test]
-    fn serves_health_enforces_token_and_dispatches_rpc() {
-        let cfg = ServerConfig {
-            host: "127.0.0.1".to_string(),
-            port: 0,
-            dist_dir: None,
-            token: "test-token-123".to_string(),
-        };
+    fn serves_health_enforces_token_and_persists_through_injected_store() {
+        let cfg = ServerConfig::new("127.0.0.1", 0, "test-token-123")
+            .with_store(Box::new(MemoryStore::new()));
 
         let health = run_in_memory(
             &cfg,
@@ -303,17 +448,46 @@ mod tests {
         );
         assert!(unauth.starts_with("HTTP/1.1 401 Unauthorized"));
 
-        let schemes_body = r#"{"id":7,"method":"vfs_schemes","params":{}}"#;
-        let ok_resp = run_in_memory(
+        let put_body = r#"{"id":1,"method":"store_put","params":{"scope":"ui_prefs","key":"theme","value":"light"}}"#;
+        let put_resp = run_in_memory(
             &cfg,
             &format!(
-                "POST /rpc HTTP/1.1\r\nHost: localhost\r\nX-AutoCompare-Token: test-token-123\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{schemes_body}",
-                schemes_body.len()
+                "POST /rpc HTTP/1.1\r\nHost: localhost\r\nX-AutoCompare-Token: test-token-123\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{put_body}",
+                put_body.len()
             ),
         );
-        assert!(ok_resp.starts_with("HTTP/1.1 200 OK"));
-        assert!(ok_resp.contains("\"ok\":true"));
-        assert!(ok_resp.contains("\"zip\""));
-        assert!(ok_resp.contains("\"bcss\""));
+        assert!(put_resp.contains("\"ok\":true"));
+
+        let get_body =
+            r#"{"id":2,"method":"store_get","params":{"scope":"ui_prefs","key":"theme"}}"#;
+        let get_resp = run_in_memory(
+            &cfg,
+            &format!(
+                "POST /rpc HTTP/1.1\r\nHost: localhost\r\nX-AutoCompare-Token: test-token-123\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{get_body}",
+                get_body.len()
+            ),
+        );
+        assert!(get_resp.contains("\"result\":\"light\""));
+
+        let cmp_list = r#"{"id":3,"method":"comparator_list","params":{}}"#;
+        let cmp_resp = run_in_memory(
+            &cfg,
+            &format!(
+                "POST /rpc HTTP/1.1\r\nHost: localhost\r\nX-AutoCompare-Token: test-token-123\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{cmp_list}",
+                cmp_list.len()
+            ),
+        );
+        assert!(cmp_resp.contains("\"id\":\"table\""));
+
+        let grm_list = r#"{"id":4,"method":"grammar_list","params":{}}"#;
+        let grm_resp = run_in_memory(
+            &cfg,
+            &format!(
+                "POST /rpc HTTP/1.1\r\nHost: localhost\r\nX-AutoCompare-Token: test-token-123\\r\\nContent-Length: {}\r\nConnection: close\r\n\r\n{grm_list}",
+                grm_list.len()
+            )
+            .replace("\\r\\n", "\r\n"),
+        );
+        assert!(grm_resp.contains("\"id\":\"rust\""));
     }
 }

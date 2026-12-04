@@ -19,12 +19,16 @@ use std::path::Path;
 use std::time::Instant;
 
 use autocompare_compare::{
-    FolderOptions, SyncDirection, SyncOptions, TextOptions, apply_sync, compare_text_files,
-    plan_sync,
+    FolderOptions, SyncDirection, SyncOptions, TextOptions, apply_sync,
+    compare_text_files_with_formats, plan_sync,
 };
+use autocompare_format_api::FormatPluginRegistry;
+use autocompare_vfs_api::VfsPluginRegistry;
 use serde::{Deserialize, Serialize};
+use tauri::State;
 
-use super::folder::{folder_cancel, folder_compare, folder_get_tree};
+use super::folder::{folder_cancel, folder_compare_in, folder_get_tree};
+use crate::state::AppState;
 
 /// Maximum script lines accepted per invocation.
 const MAX_SCRIPT_LINES: usize = 500;
@@ -93,9 +97,13 @@ fn extract_output_path(args: &[String]) -> Option<String> {
     None
 }
 
-/// Executes a BCScript-style automation script and returns a structured log.
-#[tauri::command]
-pub fn script_run(script: String, dry_run: Option<bool>) -> Result<ScriptRunReport, String> {
+/// Executes a BCScript-style automation script over injected VFS and format registries.
+pub fn script_run_in(
+    vfs_reg: &VfsPluginRegistry,
+    formats_reg: &FormatPluginRegistry,
+    script: String,
+    dry_run: Option<bool>,
+) -> Result<ScriptRunReport, String> {
     if script.trim().is_empty() {
         return Err("script must not be empty".to_string());
     }
@@ -107,6 +115,7 @@ pub fn script_run(script: String, dry_run: Option<bool>) -> Result<ScriptRunRepo
     let mut content_compare = false;
     let mut ignore_case = false;
     let mut ignore_space = false;
+    let mut convert_formats = false;
 
     let mut logs: Vec<ScriptStepLog> = Vec::new();
     let mut outputs: Vec<String> = Vec::new();
@@ -174,6 +183,7 @@ pub fn script_run(script: String, dry_run: Option<bool>) -> Result<ScriptRunRepo
                         "timestamp" | "size" | "quick" => content_compare = false,
                         "ignore-case" => ignore_case = true,
                         "ignore-space" | "ignore-whitespace" => ignore_space = true,
+                        "convert" | "convert-formats" => convert_formats = true,
                         _ => {}
                     }
                 }
@@ -182,7 +192,7 @@ pub fn script_run(script: String, dry_run: Option<bool>) -> Result<ScriptRunRepo
                     command: trimmed.to_string(),
                     status: "ok".to_string(),
                     message: format!(
-                        "Criteria: content_compare={content_compare}, ignore_case={ignore_case}, ignore_space={ignore_space}"
+                        "Criteria: content_compare={content_compare}, ignore_case={ignore_case}, ignore_space={ignore_space}, convert_formats={convert_formats}"
                     ),
                 });
             }
@@ -205,8 +215,13 @@ pub fn script_run(script: String, dry_run: Option<bool>) -> Result<ScriptRunRepo
                 };
                 let lp = Path::new(l);
                 let rp = Path::new(r);
-                if lp.is_dir() || rp.is_dir() || l.ends_with(".zip") || r.ends_with(".zip") {
-                    match folder_compare(
+                if lp.is_dir()
+                    || rp.is_dir()
+                    || vfs_reg.is_virtual_or_scoped_uri(l)
+                    || vfs_reg.is_virtual_or_scoped_uri(r)
+                {
+                    match folder_compare_in(
+                        vfs_reg,
                         l.clone(),
                         r.clone(),
                         masks.clone(),
@@ -252,9 +267,10 @@ pub fn script_run(script: String, dry_run: Option<bool>) -> Result<ScriptRunRepo
                     let opts = TextOptions {
                         ignore_case,
                         ignore_space_change: ignore_space,
+                        convert_formats,
                         ..TextOptions::default()
                     };
-                    match compare_text_files(lp, rp, &opts) {
+                    match compare_text_files_with_formats(lp, rp, &opts, formats_reg) {
                         Ok(res) => {
                             let diffs = res
                                 .script
@@ -420,9 +436,15 @@ pub fn script_run(script: String, dry_run: Option<bool>) -> Result<ScriptRunRepo
                 let opts = TextOptions {
                     ignore_case,
                     ignore_space_change: ignore_space,
+                    convert_formats,
                     ..TextOptions::default()
                 };
-                match compare_text_files(Path::new(l), Path::new(r), &opts) {
+                match compare_text_files_with_formats(
+                    Path::new(l),
+                    Path::new(r),
+                    &opts,
+                    formats_reg,
+                ) {
                     Ok(res) => {
                         let mut body = format!(
                             "# Text Diff Report\n\n- Left: `{l}`\n- Right: `{r}`\n\n```diff\n"
@@ -560,7 +582,8 @@ pub fn script_run(script: String, dry_run: Option<bool>) -> Result<ScriptRunRepo
                     content_compare,
                     ..FolderOptions::default()
                 };
-                match folder_compare(
+                match folder_compare_in(
+                    vfs_reg,
                     l.clone(),
                     r.clone(),
                     masks.clone(),
@@ -665,10 +688,28 @@ pub fn script_run(script: String, dry_run: Option<bool>) -> Result<ScriptRunRepo
     })
 }
 
+/// Executes a BCScript-style automation script and returns a structured log.
+#[tauri::command]
+pub fn script_run(
+    state: State<'_, AppState>,
+    script: String,
+    dry_run: Option<bool>,
+) -> Result<ScriptRunReport, String> {
+    script_run_in(state.vfs(), state.formats(), script, dry_run)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use autocompare_compare::default_format_plugin_registry;
+    use autocompare_vfs::default_vfs_plugin_registry;
+
+    fn script_run(script: String, dry_run: Option<bool>) -> Result<ScriptRunReport, String> {
+        let vfs = default_vfs_plugin_registry();
+        let formats = default_format_plugin_registry();
+        script_run_in(&vfs, &formats, script, dry_run)
+    }
 
     #[test]
     fn script_run_executes_text_compare_and_report() {

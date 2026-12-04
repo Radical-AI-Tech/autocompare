@@ -29,11 +29,17 @@ use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use autocompare_compare::{TextOptions, compare_text_files, compare_text_lines};
+use autocompare_compare::{TextOptions, compare_text_files_with_formats, compare_text_lines};
 use autocompare_diff::grammar::{CommentRule, CommentState, strip_comments_with_state};
 use autocompare_diff::text_diff::DiffAlgorithm;
-use autocompare_diff::{DiffScript, inline_diff};
+use autocompare_diff::{
+    DiffScript, comment_rules_from_descriptor, default_grammar_registry, inline_diff,
+};
+use autocompare_format_api::FormatPluginRegistry;
 use serde::{Deserialize, Serialize};
+use tauri::State;
+
+use crate::state::AppState;
 
 /// Maximum rows returned by one [`text_get_rows`] call. Bounds every IPC
 /// payload regardless of file size.
@@ -157,6 +163,10 @@ pub struct AppliedTextOptions {
     pub block_comment_start: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub block_comment_end: Option<String>,
+    #[serde(default)]
+    pub convert_format: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub converted_format_id: Option<String>,
 }
 
 /// Per-side file metadata (byte length + modification timestamp).
@@ -769,50 +779,96 @@ fn fold_blank_rows_equal(rows: &mut [TextRowDto], ignore_blank: bool) {
     }
 }
 
+/// Resolves effective [`CommentRule`]s from explicit caller overrides or, when
+/// `minor_unimportant` is enabled, by auto-matching file extensions through
+/// [`default_grammar_registry`]. Also returns primary echoed `(line, block_start, block_end)`.
+fn resolve_effective_comment_rules(
+    left_path: &str,
+    right_path: &str,
+    minor_unimportant: bool,
+    line_comment: Option<String>,
+    block_start: Option<String>,
+    block_end: Option<String>,
+) -> (
+    Vec<CommentRule>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+) {
+    let clean_line = line_comment
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let clean_b_start = block_start
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let clean_b_end = block_end
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    if clean_line.is_some() || (clean_b_start.is_some() && clean_b_end.is_some()) {
+        let rule = CommentRule {
+            line_prefix: clean_line,
+            block_start: clean_b_start,
+            block_end: clean_b_end,
+            nested: false,
+        };
+        return (vec![rule], line_comment, block_start, block_end);
+    }
+
+    if !minor_unimportant {
+        return (Vec::new(), line_comment, block_start, block_end);
+    }
+
+    let reg = default_grammar_registry();
+    if let Some(desc) = reg
+        .resolve_for_path(left_path)
+        .or_else(|| reg.resolve_for_path(right_path))
+    {
+        let rules = comment_rules_from_descriptor(&desc);
+        let echo_line = rules.iter().find_map(|r| r.line_prefix.clone());
+        let echo_block = rules
+            .iter()
+            .find_map(|r| match (&r.block_start, &r.block_end) {
+                (Some(s), Some(e)) => Some((s.clone(), e.clone())),
+                _ => None,
+            });
+        let (echo_bs, echo_be) = match echo_block {
+            Some((s, e)) => (Some(s), Some(e)),
+            None => (None, None),
+        };
+        return (rules, echo_line, echo_bs, echo_be);
+    }
+
+    (Vec::new(), line_comment, block_start, block_end)
+}
+
 /// Folds comment-only differences to `Equal` when grammar comment rules and
 /// `minor_unimportant` are enabled (delegating to `autocompare_diff::grammar::strip_comments`).
-fn fold_comment_rows_equal(
+fn fold_comment_rows_with_rules(
     rows: &mut [TextRowDto],
     minor_unimportant: bool,
-    line_comment: Option<&str>,
-    block_start: Option<&str>,
-    block_end: Option<&str>,
+    rules: &[CommentRule],
 ) {
-    if !minor_unimportant {
+    if !minor_unimportant || rules.is_empty() {
         return;
     }
-    let line_prefix = line_comment
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from);
-    let b_start = block_start
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from);
-    let b_end = block_end
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from);
-    if line_prefix.is_none() && (b_start.is_none() || b_end.is_none()) {
-        return;
-    }
-    let rules = [CommentRule {
-        line_prefix,
-        block_start: b_start,
-        block_end: b_end,
-        nested: false,
-    }];
     let mut state_l = CommentState::default();
     let mut state_r = CommentState::default();
     for row in rows.iter_mut() {
         let sl = row
             .left
             .as_deref()
-            .map(|l| strip_comments_with_state(l, &rules, &mut state_l));
+            .map(|l| strip_comments_with_state(l, rules, &mut state_l));
         let sr = row
             .right
             .as_deref()
-            .map(|r| strip_comments_with_state(r, &rules, &mut state_r));
+            .map(|r| strip_comments_with_state(r, rules, &mut state_r));
         if row.kind == RowKind::Changed
             && let (Some(a), Some(b)) = (sl, sr)
             && a.trim_end() == b.trim_end()
@@ -874,15 +930,25 @@ fn decode_side_bytes(bytes: &[u8], encoding: Option<&str>) -> String {
     }
 }
 
-/// Loads one file with an explicit per-side encoding and EOL policy.
+/// Loads one file with an explicit per-side encoding, EOL policy, and optional pre-converter.
 fn load_side_lines(
     path: &str,
     encoding: Option<&str>,
     eol: Option<&str>,
+    formats: Option<&FormatPluginRegistry>,
 ) -> Result<Vec<String>, String> {
     let raw = std::fs::read(std::path::Path::new(path))
         .map_err(|e| format!("reading {path} failed: {e}"))?;
-    let decoded = decode_side_bytes(&raw, encoding);
+    let effective = if let Some(fmt_reg) = formats {
+        match fmt_reg.convert(path, &raw) {
+            Ok(Some(converted)) => converted,
+            Ok(None) => raw,
+            Err(e) => return Err(format!("converting {path} failed: {e}")),
+        }
+    } else {
+        raw
+    };
+    let decoded = decode_side_bytes(&effective, encoding);
     let text = if eol.is_some() {
         decoded.replace("\r\n", "\n").replace('\r', "\n")
     } else {
@@ -953,9 +1019,11 @@ fn build_unaligned_rows(
     rows
 }
 
-#[tauri::command]
+/// Compares two text files using an explicitly injected [`FormatPluginRegistry`]
+/// when `convertFormat` / `convert_format` is enabled.
 #[allow(non_snake_case, clippy::too_many_arguments)]
-pub fn text_compare(
+pub fn text_compare_in(
+    formats_reg: &FormatPluginRegistry,
     left: String,
     right: String,
     ignoreWhitespace: Option<bool>,
@@ -986,6 +1054,8 @@ pub fn text_compare(
     lineCommentPrefix: Option<String>,
     blockCommentStart: Option<String>,
     blockCommentEnd: Option<String>,
+    convertFormat: Option<bool>,
+    convert_format: Option<bool>,
 ) -> Result<TextCompareDto, String> {
     if left.is_empty() {
         return Err("left path must not be empty".to_string());
@@ -996,6 +1066,7 @@ pub fn text_compare(
     let ignore_ws = ignoreWhitespace.or(ignore_whitespace).unwrap_or(false);
     let ignore_cs = ignoreCase.or(ignore_case).unwrap_or(false);
     let minor = minorUnimportant.or(minor_unimportant).unwrap_or(false);
+    let convert_fmt = convertFormat.or(convert_format).unwrap_or(false);
     let suppressed = suppressedLines.or(suppressed_lines).unwrap_or_default();
     let enc = encoding;
     let left_enc = leftEncoding.or(left_encoding);
@@ -1032,29 +1103,45 @@ pub fn text_compare(
         ignore_case: ignore_cs,
         ignore_space_change: ignore_ws,
         minor_unimportant: minor,
+        ignore_comments: false,
+        grammar_preset: None,
+        convert_formats: convert_fmt,
         suppressed_lines: suppressed.clone(),
         encoding: enc.clone(),
         eol: line_ending.clone(),
     };
 
+    let converted_format_id = if convert_fmt {
+        formats_reg
+            .descriptor_for_path(&left)
+            .or_else(|| formats_reg.descriptor_for_path(&right))
+            .map(|d| d.id)
+    } else {
+        None
+    };
+
     let has_per_side_enc = left_enc.is_some() || right_enc.is_some();
     let mut compared = if has_per_side_enc {
+        let fmt_opt = if convert_fmt { Some(formats_reg) } else { None };
         let l_lines = load_side_lines(
             &left,
             left_enc.as_deref().or(enc.as_deref()),
             line_ending.as_deref(),
+            fmt_opt,
         )?;
         let r_lines = load_side_lines(
             &right,
             right_enc.as_deref().or(enc.as_deref()),
             line_ending.as_deref(),
+            fmt_opt,
         )?;
         compare_text_lines(&l_lines, &r_lines, &opts)
     } else {
-        compare_text_files(
+        compare_text_files_with_formats(
             std::path::Path::new(&left),
             std::path::Path::new(&right),
             &opts,
+            formats_reg,
         )
         .map_err(|e| e.to_string())?
     };
@@ -1084,14 +1171,17 @@ pub fn text_compare(
             never_align,
         )
     };
+    let (comment_rules, eff_line_comment, eff_block_start, eff_block_end) =
+        resolve_effective_comment_rules(
+            &left,
+            &right,
+            minor,
+            lineCommentPrefix,
+            blockCommentStart,
+            blockCommentEnd,
+        );
     fold_blank_rows_equal(&mut rows, ignore_blank);
-    fold_comment_rows_equal(
-        &mut rows,
-        minor,
-        lineCommentPrefix.as_deref(),
-        blockCommentStart.as_deref(),
-        blockCommentEnd.as_deref(),
-    );
+    fold_comment_rows_with_rules(&mut rows, minor, &comment_rules);
     mark_suppressed_rows(&mut rows, &opts.suppressed_lines);
     let (overview, overview_truncated) = summarize_overview(&rows);
     let dto = TextCompareDto {
@@ -1119,9 +1209,11 @@ pub fn text_compare(
             right_encoding: right_enc,
             eol: line_ending,
             suppressed_lines: suppressed,
-            line_comment_prefix: lineCommentPrefix,
-            block_comment_start: blockCommentStart,
-            block_comment_end: blockCommentEnd,
+            line_comment_prefix: eff_line_comment,
+            block_comment_start: eff_block_start,
+            block_comment_end: eff_block_end,
+            convert_format: convert_fmt,
+            converted_format_id,
         },
         left_meta: read_file_meta(&left),
         right_meta: read_file_meta(&right),
@@ -1145,6 +1237,80 @@ pub fn text_compare(
         },
     );
     Ok(dto)
+}
+
+#[tauri::command]
+#[allow(non_snake_case, clippy::too_many_arguments)]
+pub fn text_compare(
+    state: State<'_, AppState>,
+    left: String,
+    right: String,
+    ignoreWhitespace: Option<bool>,
+    ignoreCase: Option<bool>,
+    ignore_whitespace: Option<bool>,
+    ignore_case: Option<bool>,
+    minorUnimportant: Option<bool>,
+    minor_unimportant: Option<bool>,
+    suppressedLines: Option<Vec<u64>>,
+    suppressed_lines: Option<Vec<u64>>,
+    encoding: Option<String>,
+    eol: Option<String>,
+    algorithm: Option<String>,
+    ignoreBlankLines: Option<bool>,
+    ignore_blank_lines: Option<bool>,
+    alignmentMode: Option<String>,
+    alignment_mode: Option<String>,
+    neverAlignDifferences: Option<bool>,
+    never_align_differences: Option<bool>,
+    skewTolerance: Option<u64>,
+    skew_tolerance: Option<u64>,
+    useClosenessMatching: Option<bool>,
+    use_closeness_matching: Option<bool>,
+    leftEncoding: Option<String>,
+    left_encoding: Option<String>,
+    rightEncoding: Option<String>,
+    right_encoding: Option<String>,
+    lineCommentPrefix: Option<String>,
+    blockCommentStart: Option<String>,
+    blockCommentEnd: Option<String>,
+    convertFormat: Option<bool>,
+    convert_format: Option<bool>,
+) -> Result<TextCompareDto, String> {
+    text_compare_in(
+        state.formats(),
+        left,
+        right,
+        ignoreWhitespace,
+        ignoreCase,
+        ignore_whitespace,
+        ignore_case,
+        minorUnimportant,
+        minor_unimportant,
+        suppressedLines,
+        suppressed_lines,
+        encoding,
+        eol,
+        algorithm,
+        ignoreBlankLines,
+        ignore_blank_lines,
+        alignmentMode,
+        alignment_mode,
+        neverAlignDifferences,
+        never_align_differences,
+        skewTolerance,
+        skew_tolerance,
+        useClosenessMatching,
+        use_closeness_matching,
+        leftEncoding,
+        left_encoding,
+        rightEncoding,
+        right_encoding,
+        lineCommentPrefix,
+        blockCommentStart,
+        blockCommentEnd,
+        convertFormat,
+        convert_format,
+    )
 }
 
 /// Receipt returned by [`text_apply_edit`] after patching one cell and
@@ -1668,7 +1834,79 @@ pub fn text_save_side(session: String, side: String, path: String) -> Result<Sav
 #[cfg(test)]
 mod tests {
     use super::*;
+    use autocompare_compare::default_format_plugin_registry;
     use autocompare_diff::diff_lines;
+
+    #[allow(non_snake_case, clippy::too_many_arguments)]
+    fn text_compare(
+        left: String,
+        right: String,
+        ignoreWhitespace: Option<bool>,
+        ignoreCase: Option<bool>,
+        ignore_whitespace: Option<bool>,
+        ignore_case: Option<bool>,
+        minorUnimportant: Option<bool>,
+        minor_unimportant: Option<bool>,
+        suppressedLines: Option<Vec<u64>>,
+        suppressed_lines: Option<Vec<u64>>,
+        encoding: Option<String>,
+        eol: Option<String>,
+        algorithm: Option<String>,
+        ignoreBlankLines: Option<bool>,
+        ignore_blank_lines: Option<bool>,
+        alignmentMode: Option<String>,
+        alignment_mode: Option<String>,
+        neverAlignDifferences: Option<bool>,
+        never_align_differences: Option<bool>,
+        skewTolerance: Option<u64>,
+        skew_tolerance: Option<u64>,
+        useClosenessMatching: Option<bool>,
+        use_closeness_matching: Option<bool>,
+        leftEncoding: Option<String>,
+        left_encoding: Option<String>,
+        rightEncoding: Option<String>,
+        right_encoding: Option<String>,
+        lineCommentPrefix: Option<String>,
+        blockCommentStart: Option<String>,
+        blockCommentEnd: Option<String>,
+    ) -> Result<TextCompareDto, String> {
+        let formats = default_format_plugin_registry();
+        text_compare_in(
+            &formats,
+            left,
+            right,
+            ignoreWhitespace,
+            ignoreCase,
+            ignore_whitespace,
+            ignore_case,
+            minorUnimportant,
+            minor_unimportant,
+            suppressedLines,
+            suppressed_lines,
+            encoding,
+            eol,
+            algorithm,
+            ignoreBlankLines,
+            ignore_blank_lines,
+            alignmentMode,
+            alignment_mode,
+            neverAlignDifferences,
+            never_align_differences,
+            skewTolerance,
+            skew_tolerance,
+            useClosenessMatching,
+            use_closeness_matching,
+            leftEncoding,
+            left_encoding,
+            rightEncoding,
+            right_encoding,
+            lineCommentPrefix,
+            blockCommentStart,
+            blockCommentEnd,
+            None,
+            None,
+        )
+    }
 
     fn lines(values: &[&str]) -> Vec<String> {
         values.iter().map(|s| (*s).to_string()).collect()
@@ -2842,6 +3080,202 @@ mod tests {
         assert_eq!(page.rows.first().map(|r| r.kind), Some(RowKind::Equal));
         let _ = std::fs::remove_file(&left);
         let _ = std::fs::remove_file(&right);
+        Ok(())
+    }
+
+    #[test]
+    fn text_compare_auto_resolves_grammar_comments_and_nested_blocks() -> Result<(), String> {
+        let dir = std::env::temp_dir();
+        let left_rs = dir.join("auto-grammar-left.rs");
+        let right_rs = dir.join("auto-grammar-right.rs");
+        let _ = std::fs::write(&left_rs, "let v = 42; /* outer /* inner old */ end */\n");
+        let _ = std::fs::write(&right_rs, "let v = 42; /* outer /* inner new */ end */\n");
+
+        let rs_dto = text_compare(
+            left_rs.display().to_string(),
+            right_rs.display().to_string(),
+            None,
+            None,
+            None,
+            None,
+            Some(true),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .map_err(|e| format!("auto rust grammar compare: {e}"))?;
+        assert_eq!(
+            rs_dto.applied_options.line_comment_prefix.as_deref(),
+            Some("//")
+        );
+        let rs_page = text_get_rows(rs_dto.session, 0, 10).map_err(|e| format!("rows: {e}"))?;
+        assert_eq!(rs_page.rows.first().map(|r| r.kind), Some(RowKind::Equal));
+
+        let left_sql = dir.join("auto-grammar-left.sql");
+        let right_sql = dir.join("auto-grammar-right.sql");
+        let _ = std::fs::write(&left_sql, "SELECT 1; -- old query note\n");
+        let _ = std::fs::write(&right_sql, "SELECT 1; -- updated query note\n");
+        let sql_dto = text_compare(
+            left_sql.display().to_string(),
+            right_sql.display().to_string(),
+            None,
+            None,
+            None,
+            None,
+            Some(true),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .map_err(|e| format!("auto sql grammar compare: {e}"))?;
+        assert_eq!(
+            sql_dto.applied_options.line_comment_prefix.as_deref(),
+            Some("--")
+        );
+        let sql_page = text_get_rows(sql_dto.session, 0, 10).map_err(|e| format!("rows: {e}"))?;
+        assert_eq!(sql_page.rows.first().map(|r| r.kind), Some(RowKind::Equal));
+
+        let _ = std::fs::remove_file(&left_rs);
+        let _ = std::fs::remove_file(&right_rs);
+        let _ = std::fs::remove_file(&left_sql);
+        let _ = std::fs::remove_file(&right_sql);
+        Ok(())
+    }
+
+    #[test]
+    fn text_compare_pre_converts_canonical_json_via_format_plugin_registry() -> Result<(), String> {
+        let dir = std::env::temp_dir();
+        let left_json = dir.join("fmt-conv-left.json");
+        let right_json = dir.join("fmt-conv-right.json");
+        let _ = std::fs::write(&left_json, "{\"z\":1,\"a\":2}\n");
+        let _ = std::fs::write(&right_json, "{\n  \"a\": 2,\n  \"z\": 1\n}\n");
+
+        let formats = default_format_plugin_registry();
+        let raw_dto = text_compare(
+            left_json.display().to_string(),
+            right_json.display().to_string(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .map_err(|e| format!("raw json compare: {e}"))?;
+        assert!(!raw_dto.applied_options.convert_format);
+        let raw_page = text_get_rows(raw_dto.session, 0, 20).map_err(|e| format!("rows: {e}"))?;
+        assert!(raw_page.rows.iter().any(|r| r.kind != RowKind::Equal));
+
+        let conv_dto = text_compare_in(
+            &formats,
+            left_json.display().to_string(),
+            right_json.display().to_string(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(true),
+            None,
+        )
+        .map_err(|e| format!("converted json compare: {e}"))?;
+        assert!(conv_dto.applied_options.convert_format);
+        assert_eq!(
+            conv_dto.applied_options.converted_format_id.as_deref(),
+            Some("canonical-json")
+        );
+        let conv_page =
+            text_get_rows(conv_dto.session, 0, 20).map_err(|e| format!("conv rows: {e}"))?;
+        assert!(!conv_page.rows.is_empty());
+        assert!(conv_page.rows.iter().all(|r| r.kind == RowKind::Equal));
+
+        let _ = std::fs::remove_file(&left_json);
+        let _ = std::fs::remove_file(&right_json);
         Ok(())
     }
 }

@@ -2,9 +2,12 @@
 
 //! Tauri v2 desktop shell entry point.
 //!
-//! Thin client only: all business logic lives in the headless engine
-//! crates. See `lib.rs` for the builder wiring.
+//! Selects the concrete [`StorageBackend`] plugin once at process startup,
+//! runs one-time legacy `sessions/*.json` migration into the store, and hands
+//! `Box<dyn StorageBackend>` to [`autocompare_desktop_lib::run_with_store`],
+//! keeping all downstream IPC commands backend-agnostic.
 
 fn main() {
-    autocompare_desktop_lib::run();
+    let store = autocompare_desktop_lib::open_default_store();
+    autocompare_desktop_lib::run_with_store(store);
 }
