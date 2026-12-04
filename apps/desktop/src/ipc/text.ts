@@ -1,10 +1,10 @@
 /**
- * Text-compare IPC surface (Wave 1a).
+ * Text-compare IPC surface (Wave 1a + FormatPluginRegistry pre-conversion).
  *
  * Mirrors the `serde` DTOs in
  * `src-tauri/src/commands/text.rs` (`rename_all = "camelCase"` on the Rust
  * side, so the JSON field names below match exactly). All calls go through
- * the typed wrapper in `./client`, which serves fixtures under
+ * the typed wrapper in `./client.ts`, which serves fixtures under
  * `VITE_MOCK_IPC=1`.
  *
  * Paged-fetch rule (locked): the full comparison stays in Rust memory.
@@ -27,7 +27,7 @@ export type TextAlgorithm = "myers" | "patience";
 /** Beyond Compare–style alignment modes supported by Rust `text_compare`. */
 export type TextAlignmentMode = "unaligned" | "standard" | "myers" | "patience";
 
-import { invoke } from "./client";
+import { invoke } from "./client.ts";
 
 /** Applied ignore flags echoed by the backend (`appliedOptions` on the wire). */
 export interface AppliedTextOptions {
@@ -52,6 +52,10 @@ export interface AppliedTextOptions {
   readonly eol?: string;
   /** Wave-L1: line indices suppressed / marked ignored (row flag, not deletion). */
   readonly suppressedLines?: readonly number[];
+  /** FormatPluginRegistry pre-compare conversion flag echo. */
+  readonly convertFormat?: boolean;
+  /** Matched FormatConverterPlugin id when `convertFormat` ran. */
+  readonly convertedFormatId?: string;
 }
 
 /**
@@ -74,10 +78,7 @@ export interface TextCompareDto {
   readonly rightLines: number;
   /**
    * Wave-81: per-side file meta echoed by the backend when it stats the
-   * inputs (`{ bytes, mtimeUnix }`, both optional). Absent on old
-   * backends / mock paths that predate stats — the view hides the meta
-   * line honestly instead of fabricating values. Activates with the
-   * wave-82 backend; until then the summary carries lines only.
+   * inputs (`{ bytes, mtimeUnix }`, both optional).
    */
   readonly leftMeta?: TextFileMeta;
   readonly rightMeta?: TextFileMeta;
@@ -121,6 +122,8 @@ export interface TextIgnoreOptions {
   readonly neverAlignDifferences?: boolean;
   readonly skewTolerance?: number;
   readonly useClosenessMatching?: boolean;
+  /** Run matching FormatConverterPlugin before comparing. */
+  readonly convertFormat?: boolean;
   // snake_case spellings:
   readonly ignore_whitespace?: boolean;
   readonly ignore_case?: boolean;
@@ -133,6 +136,7 @@ export interface TextIgnoreOptions {
   readonly never_align_differences?: boolean;
   readonly skew_tolerance?: number;
   readonly use_closeness_matching?: boolean;
+  readonly convert_format?: boolean;
   readonly lineCommentPrefix?: string;
   readonly blockCommentStart?: string;
   readonly blockCommentEnd?: string;
@@ -210,14 +214,7 @@ export interface SavedSide {
   readonly bytes: number;
 }
 
-/** Compare two text files; caches the result under a new session id.
- *
- * Wave-66T: optional `opts` extend the wire backward-compatibly.
- * Omitted (or both `false`) sends the legacy `{left, right}` shape for a
- * byte-identical diff. Passing a flag sends both spellings the Rust
- * command accepts (camelCase for the TextView probe path, snake_case
- * for the typed wrapper path); the backend echoes `appliedOptions`.
- */
+/** Compare two text files; caches the result under a new session id. */
 export function textCompare(
   left: string,
   right: string,
@@ -233,7 +230,6 @@ export function textCompare(
   const rightEnc = rightEncRaw !== undefined && rightEncRaw !== "" ? rightEncRaw : undefined;
   const eol = opts?.eol !== undefined && opts.eol !== "" ? opts.eol : undefined;
   const supp = opts?.suppressedLines ?? opts?.suppressed_lines;
-  // Wave-C2a engine-ready options: Patience algorithm + blank-line folding.
   const rawAlgo = typeof opts?.algorithm === "string" ? opts.algorithm.trim().toLowerCase() : "";
   const algo = rawAlgo === "patience" || rawAlgo === "myers" ? rawAlgo : undefined;
   const blank = opts?.ignoreBlankLines === true || opts?.ignore_blank_lines === true;
@@ -245,6 +241,7 @@ export function textCompare(
   const neverAlign = opts?.neverAlignDifferences === true || opts?.never_align_differences === true;
   const skew = opts?.skewTolerance ?? opts?.skew_tolerance;
   const closeness = opts?.useClosenessMatching ?? opts?.use_closeness_matching;
+  const convertFmt = opts?.convertFormat === true || opts?.convert_format === true;
   const lineComment = opts?.lineCommentPrefix?.trim() || undefined;
   const blockStart = opts?.blockCommentStart?.trim() || undefined;
   const blockEnd = opts?.blockCommentEnd?.trim() || undefined;
@@ -264,6 +261,7 @@ export function textCompare(
     neverAlign ||
     skew !== undefined ||
     closeness !== undefined ||
+    convertFmt ||
     lineComment !== undefined ||
     blockStart !== undefined;
 
@@ -283,6 +281,7 @@ export function textCompare(
       neverAlignDifferences: neverAlign,
       skewTolerance: skew,
       useClosenessMatching: closeness,
+      convertFormat: convertFmt,
     };
   }
   if (!hasOptions) return invoke<TextCompareDto>("text_compare", { left, right });
@@ -314,6 +313,8 @@ export function textCompare(
     skew_tolerance: skew,
     useClosenessMatching: closeness,
     use_closeness_matching: closeness,
+    convertFormat: convertFmt,
+    convert_format: convertFmt,
     lineCommentPrefix: lineComment,
     blockCommentStart: blockStart,
     blockCommentEnd: blockEnd,
@@ -381,11 +382,6 @@ export interface AppliedHunk {
   readonly rows: number;
 }
 
-/**
- * Patch one cached cell and re-run the comparison (wave-66V). The
- * backend regroups hunks, inline spans and the overview; the UI
- * re-fetches its window afterwards. Orphan/out-of-range edits reject.
- */
 export function textApplyEdit(
   session: string,
   index: number,
@@ -395,11 +391,6 @@ export function textApplyEdit(
   return invoke<AppliedEdit>("text_apply_edit", { session, index, side, text });
 }
 
-/**
- * Patch an entire hunk range `[start, end]` atomically (BC parity Swarm-1).
- * Take-side wins, orphan side filled, no row dropped; single compare_text_lines
- * and single store insert returning an AppliedHunk receipt.
- */
 export function textApplyHunk(
   session: string,
   start: number,
@@ -409,10 +400,6 @@ export function textApplyHunk(
   return invoke<AppliedHunk>("text_apply_hunk", { session, start, end, dir });
 }
 
-/**
- * Restore a snapshotted row list into the backend text session (Undo/Redo sync
- * so subsequent `textSaveSide` persists the exact undone/redone content).
- */
 export function textRestoreRows(
   session: string,
   rows: readonly TextRowDto[],
@@ -420,17 +407,12 @@ export function textRestoreRows(
   return invoke<number>("text_restore_rows", { session, rows });
 }
 
-/** Lightweight stat for external file-change detection (reload prompt). */
 export function statPaths(
   paths: readonly string[],
 ): Promise<readonly (TextFileMeta | null)[]> {
   return invoke<readonly (TextFileMeta | null)[]>("stat_paths", { paths });
 }
 
-/**
- * Replace all lines on one side and re-run the diff live (enables notepad-style
- * Enter line insertion, Backspace line join, and multi-line paste).
- */
 export function textUpdateSide(
   session: string,
   side: TextSide,
@@ -439,19 +421,6 @@ export function textUpdateSide(
   return invoke<number>("text_update_side", { session, side, lines });
 }
 
-// ---------------------------------------------------------------------------
-// Wave 5B: bundled demo pair (input files ONLY, never mock rows).
-//
-// When the view mounts with empty paths it auto-loads one of these
-// committed fixture pairs through the SAME real `text_compare` invoke the
-// production path uses, so first paint shows real engine rows. Candidates
-// cover the dev layouts (repo-root vs `apps/desktop` vs `src-tauri` CWDs,
-// since the Rust backend resolves relative paths against its own CWD);
-// the first pair the backend accepts wins, otherwise the view degrades to
-// its empty state -- rows are never fabricated here.
-// ---------------------------------------------------------------------------
-
-/** Demo input pairs tried in order by [`textCompareDemo`]. */
 export const TEXT_DEMO_CANDIDATES: readonly (readonly [string, string])[] = [
   ["tools/parity-harness/fixtures/t_left.txt", "tools/parity-harness/fixtures/t_right.txt"],
   ["../../tools/parity-harness/fixtures/t_left.txt", "../../tools/parity-harness/fixtures/t_right.txt"],
@@ -461,14 +430,12 @@ export const TEXT_DEMO_CANDIDATES: readonly (readonly [string, string])[] = [
   ],
 ];
 
-/** A demo pair the backend accepted, with its real compare summary. */
 export interface DemoCompare {
   readonly left: string;
   readonly right: string;
   readonly summary: TextCompareDto;
 }
 
-/** True when `value` is a usable `text_compare` summary (session + total). */
 function isUsableSummary(value: unknown): value is TextCompareDto {
   return (
     typeof value === "object" &&
@@ -478,12 +445,6 @@ function isUsableSummary(value: unknown): value is TextCompareDto {
   );
 }
 
-/**
- * Compare the first usable demo pair via the real `text_compare` command.
- * Resolves null when the backend accepts none of the candidates (e.g. a
- * packaged build without the dev fixtures on disk); never throws, never
- * returns placeholder rows.
- */
 export async function textCompareDemo(
   pairs: readonly (readonly [string, string])[] = TEXT_DEMO_CANDIDATES,
 ): Promise<DemoCompare | null> {

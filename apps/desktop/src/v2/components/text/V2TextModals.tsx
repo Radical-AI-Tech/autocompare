@@ -1,7 +1,17 @@
-import React, { useEffect, useState } from "react";
-import { ArrowLeftRight, Plus, Trash2 } from "lucide-react";
+import React, { useEffect, useMemo, useState } from "react";
+import { ArrowLeftRight, Code2, Plus, Trash2 } from "lucide-react";
+import {
+  GRAMMAR_REGISTRY_UPDATED_EVENT,
+  getGrammarPreset,
+  listGrammarPresets,
+  resolveGrammarForPath,
+  type GrammarPluginDescriptor,
+} from "../../../ipc/grammars";
 import V2Modal from "../V2Modal";
-import { DEFAULT_UNIMPORTANT_PRESETS } from "../../utils/textReplacements";
+import {
+  DEFAULT_UNIMPORTANT_PRESETS,
+  unimportantRulesFromGrammar,
+} from "../../utils/textReplacements";
 import type { TextReplacementRule, UnimportantRule } from "../../utils/textReplacements";
 
 export type RulesDialogTab = "specs" | "format" | "importance" | "alignment" | "replacements";
@@ -16,12 +26,17 @@ export interface TextSessionRules {
   readonly rightEncoding: string;
   readonly sameEncoding: boolean;
   readonly eol: string;
+  readonly convertFormat?: boolean;
   // Importance tab
   readonly ignoreWs: boolean;
   readonly ignoreCase: boolean;
   readonly ignoreBlank: boolean;
   readonly minorEnabled: boolean;
   readonly unimportantRules: readonly UnimportantRule[];
+  readonly grammarPreset?: string;
+  readonly lineCommentPrefix?: string;
+  readonly blockCommentStart?: string;
+  readonly blockCommentEnd?: string;
   // Alignment tab
   readonly alignmentMode: AlignmentMode;
   readonly neverAlignDifferences: boolean;
@@ -70,6 +85,24 @@ export interface V2TextRulesDialogProps {
   ) => void;
 }
 
+function resolveEffectiveGrammarPreview(
+  formatValue: string,
+  filePath: string,
+): GrammarPluginDescriptor | undefined {
+  const trimmed = formatValue.trim();
+  if (
+    trimmed !== "" &&
+    trimmed !== "Detected (Everything Else)" &&
+    trimmed !== "Plain Text" &&
+    trimmed !== "Source Code" &&
+    trimmed !== "CSV / TSV"
+  ) {
+    const direct = getGrammarPreset(trimmed);
+    if (direct) return direct;
+  }
+  return resolveGrammarForPath(filePath);
+}
+
 export function V2TextRulesModal({
   open,
   initialTab,
@@ -86,9 +119,22 @@ export function V2TextRulesModal({
   const [scope, setScope] = useState<"view" | "defaults">("view");
   const [selectedRuleId, setSelectedRuleId] = useState<string | null>(null);
   const [selectedUnimpId, setSelectedUnimpId] = useState<string | null>(null);
+  const [registryPresets, setRegistryPresets] = useState<GrammarPluginDescriptor[]>(() =>
+    listGrammarPresets(),
+  );
+
+  useEffect(() => {
+    const refresh = (): void => setRegistryPresets(listGrammarPresets());
+    if (typeof window !== "undefined") {
+      window.addEventListener(GRAMMAR_REGISTRY_UPDATED_EVENT, refresh);
+      return () => window.removeEventListener(GRAMMAR_REGISTRY_UPDATED_EVENT, refresh);
+    }
+    return undefined;
+  }, []);
 
   useEffect(() => {
     if (open) {
+      setRegistryPresets(listGrammarPresets());
       setTab(initialTab);
       setDraft(rules);
       setLeftSpec(leftPath);
@@ -100,6 +146,47 @@ export function V2TextRulesModal({
 
   const patch = (partial: Partial<TextSessionRules>): void => {
     setDraft((prev) => ({ ...prev, ...partial }));
+  };
+
+  const selectableGrammarPresets = useMemo(
+    () => registryPresets.filter((p) => p.id !== "default"),
+    [registryPresets],
+  );
+
+  const leftResolvedGrammar = useMemo(
+    () => resolveEffectiveGrammarPreview(draft.leftFormat, leftSpec),
+    [draft.leftFormat, leftSpec, registryPresets],
+  );
+
+  const selectedCommentGrammar = useMemo(() => {
+    const chosen = draft.grammarPreset?.trim();
+    if (chosen && chosen !== "auto" && chosen !== "default") {
+      return getGrammarPreset(chosen);
+    }
+    return resolveGrammarForPath(leftSpec || rightSpec);
+  }, [draft.grammarPreset, leftSpec, rightSpec, registryPresets]);
+
+  const applyGrammarCommentsToSession = (): void => {
+    const target = selectedCommentGrammar;
+    if (!target) return;
+    const generated = unimportantRulesFromGrammar(target);
+    const existingPatterns = new Set(draft.unimportantRules.map((r) => r.pattern));
+    const mergedRules = [
+      ...draft.unimportantRules,
+      ...generated.filter((g) => !existingPatterns.has(g.pattern)),
+    ];
+    const primary = target.comments[0];
+    patch({
+      minorEnabled: true,
+      unimportantRules: mergedRules,
+      lineCommentPrefix: primary?.linePrefix ?? "",
+      blockCommentStart: primary?.blockStart ?? "",
+      blockCommentEnd: primary?.blockEnd ?? "",
+      ...(target.ignoreCase ? { ignoreCase: true } : {}),
+    });
+    if (mergedRules.length > 0) {
+      setSelectedUnimpId(mergedRules[mergedRules.length - 1]?.id ?? null);
+    }
   };
 
   const addUnimportant = (preset?: Omit<UnimportantRule, "id">): void => {
@@ -160,6 +247,25 @@ export function V2TextRulesModal({
     patch({ replacements: next });
     setSelectedRuleId(next[0]?.id ?? null);
   };
+
+  const renderFormatOptions = (): React.ReactNode => (
+    <>
+      <optgroup label="General Formats">
+        {FILE_FORMATS.map((f) => (
+          <option key={f} value={f}>
+            {f}
+          </option>
+        ))}
+      </optgroup>
+      <optgroup label="Grammar Registry Presets">
+        {selectableGrammarPresets.map((g) => (
+          <option key={g.id} value={g.id}>
+            {g.title} ({g.extensions.length > 0 ? g.extensions.map((e) => `.${e}`).join(", ") : g.id})
+          </option>
+        ))}
+      </optgroup>
+    </>
+  );
 
   return (
     <V2Modal
@@ -295,10 +401,11 @@ export function V2TextRulesModal({
           <div className="space-y-3">
             <div>
               <span className="mb-1 block text-[11px] font-medium text-[var(--v2-fg-secondary)]">
-                Left file format:
+                Left file format / grammar preset:
               </span>
               <select
                 aria-label="Left file format"
+                data-testid="v2/rules-left-format"
                 value={draft.leftFormat}
                 onChange={(e) =>
                   patch({
@@ -308,30 +415,41 @@ export function V2TextRulesModal({
                 }
                 className="v2-input w-full"
               >
-                {FILE_FORMATS.map((f) => (
-                  <option key={f} value={f}>
-                    {f}
-                  </option>
-                ))}
+                {renderFormatOptions()}
               </select>
+              {leftResolvedGrammar ? (
+                <p className="v2-mono mt-1 text-[10.5px] text-[var(--v2-fg-muted)]">
+                  Active grammar: <strong className="text-[var(--v2-fg)]">{leftResolvedGrammar.title}</strong>
+                  {" · "}
+                  comments:{" "}
+                  {[
+                    leftResolvedGrammar.comments[0]?.linePrefix,
+                    leftResolvedGrammar.comments[0]?.blockStart &&
+                    leftResolvedGrammar.comments[0]?.blockEnd
+                      ? `${leftResolvedGrammar.comments[0].blockStart}…${leftResolvedGrammar.comments[0].blockEnd}`
+                      : null,
+                  ]
+                    .filter(Boolean)
+                    .join(" ") || "none"}
+                  {" · "}
+                  {leftResolvedGrammar.keywords.length} keywords
+                </p>
+              ) : null}
             </div>
 
             <div>
               <span className="mb-1 block text-[11px] font-medium text-[var(--v2-fg-secondary)]">
-                Right file format:
+                Right file format / grammar preset:
               </span>
               <select
                 aria-label="Right file format"
+                data-testid="v2/rules-right-format"
                 disabled={draft.sameFormat}
                 value={draft.sameFormat ? draft.leftFormat : draft.rightFormat}
                 onChange={(e) => patch({ rightFormat: e.target.value })}
                 className="v2-input w-full disabled:opacity-50"
               >
-                {FILE_FORMATS.map((f) => (
-                  <option key={f} value={f}>
-                    {f}
-                  </option>
-                ))}
+                {renderFormatOptions()}
               </select>
               <label className="mt-1.5 flex cursor-pointer items-center gap-2">
                 <input
@@ -425,10 +543,26 @@ export function V2TextRulesModal({
                 <option value="MIX">Mixed</option>
               </select>
             </div>
+
+            <div className="rounded-lg border border-[var(--v2-border)] bg-[var(--v2-surface-subtle)] p-2.5">
+              <label className="flex cursor-pointer items-center gap-2 font-medium">
+                <input
+                  type="checkbox"
+                  data-testid="v2/rules-convert-format"
+                  checked={draft.convertFormat === true}
+                  onChange={(e) => patch({ convertFormat: e.target.checked })}
+                  className="accent-[var(--v2-accent)]"
+                />
+                <span>Run pre-compare format converter (FormatPluginRegistry)</span>
+              </label>
+              <p className="mt-0.5 pl-5 text-[10.5px] text-[var(--v2-fg-muted)]">
+                Normalizes matching files (e.g. Canonical JSON key sorting) before line diffing.
+              </p>
+            </div>
           </div>
         ) : null}
 
-        {/* 3. IMPORTANCE TAB (with Unimportant Grammar / Regex Rules) */}
+        {/* 3. IMPORTANCE TAB (with GrammarRegistry Preset Selector + Comment Overrides) */}
         {tab === "importance" ? (
           <div className="space-y-3 py-1">
             <div className="grid grid-cols-2 gap-2">
@@ -470,7 +604,119 @@ export function V2TextRulesModal({
               </label>
             </div>
 
-            <div className="space-y-2 pt-1">
+            {/* GrammarRegistry Comment Rules Loader + Session Comment Delimiter Overrides */}
+            <div className="rounded-lg border border-[var(--v2-border)] bg-[var(--v2-surface-subtle)] p-2.5 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--v2-fg)]">
+                  <Code2 size={12} className="text-[var(--v2-accent)]" />
+                  <span>Grammar Comment Preset:</span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <select
+                    aria-label="Grammar preset for comment rules"
+                    data-testid="v2/rules-grammar-preset"
+                    value={draft.grammarPreset ?? "auto"}
+                    onChange={(e) => {
+                      const nextPreset = e.target.value;
+                      const desc =
+                        nextPreset !== "auto"
+                          ? getGrammarPreset(nextPreset)
+                          : resolveGrammarForPath(leftSpec || rightSpec);
+                      const primary = desc?.comments[0];
+                      patch({
+                        grammarPreset: nextPreset,
+                        ...(desc
+                          ? {
+                              lineCommentPrefix: primary?.linePrefix ?? "",
+                              blockCommentStart: primary?.blockStart ?? "",
+                              blockCommentEnd: primary?.blockEnd ?? "",
+                            }
+                          : {}),
+                      });
+                    }}
+                    className="v2-input h-[24px] w-48 px-2 text-[11px]"
+                  >
+                    <option value="auto">Auto-detect from file path</option>
+                    {selectableGrammarPresets.map((g) => (
+                      <option key={g.id} value={g.id}>
+                        {g.title} ({g.extensions[0] ? `.${g.extensions[0]}` : g.id})
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    data-testid="v2/rules-apply-grammar-comments"
+                    disabled={!selectedCommentGrammar || selectedCommentGrammar.comments.length === 0}
+                    onClick={applyGrammarCommentsToSession}
+                    className="v2-btn h-[24px] px-2 text-[10.5px]"
+                  >
+                    + Load Comments
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-3 gap-2">
+                <div>
+                  <span className="mb-0.5 block text-[10px] text-[var(--v2-fg-muted)]">
+                    Line comment
+                  </span>
+                  <input
+                    type="text"
+                    aria-label="Session line comment prefix"
+                    data-testid="v2/rules-line-comment"
+                    value={draft.lineCommentPrefix ?? ""}
+                    onChange={(e) =>
+                      patch({
+                        lineCommentPrefix: e.target.value,
+                        ...(e.target.value.trim() ? { minorEnabled: true } : {}),
+                      })
+                    }
+                    placeholder={selectedCommentGrammar?.comments[0]?.linePrefix ?? "//"}
+                    className="v2-input v2-mono h-[22px] w-full text-[11px]"
+                  />
+                </div>
+                <div>
+                  <span className="mb-0.5 block text-[10px] text-[var(--v2-fg-muted)]">
+                    Block start
+                  </span>
+                  <input
+                    type="text"
+                    aria-label="Session block comment start"
+                    data-testid="v2/rules-block-start"
+                    value={draft.blockCommentStart ?? ""}
+                    onChange={(e) =>
+                      patch({
+                        blockCommentStart: e.target.value,
+                        ...(e.target.value.trim() ? { minorEnabled: true } : {}),
+                      })
+                    }
+                    placeholder={selectedCommentGrammar?.comments[0]?.blockStart ?? "/*"}
+                    className="v2-input v2-mono h-[22px] w-full text-[11px]"
+                  />
+                </div>
+                <div>
+                  <span className="mb-0.5 block text-[10px] text-[var(--v2-fg-muted)]">
+                    Block end
+                  </span>
+                  <input
+                    type="text"
+                    aria-label="Session block comment end"
+                    data-testid="v2/rules-block-end"
+                    value={draft.blockCommentEnd ?? ""}
+                    onChange={(e) =>
+                      patch({
+                        blockCommentEnd: e.target.value,
+                        ...(e.target.value.trim() ? { minorEnabled: true } : {}),
+                      })
+                    }
+                    placeholder={selectedCommentGrammar?.comments[0]?.blockEnd ?? "*/"}
+                    className="v2-input v2-mono h-[22px] w-full text-[11px]"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="space-y-2 pt-0.5">
               <div className="flex items-center justify-between">
                 <span className="text-[11px] font-medium text-[var(--v2-fg-secondary)]">
                   Unimportant text / grammar rules:
@@ -498,10 +744,10 @@ export function V2TextRulesModal({
                   <span className="text-center">Regex</span>
                   <span className="text-center">Case</span>
                 </div>
-                <div className="max-h-36 min-h-[84px] overflow-y-auto divide-y divide-[var(--v2-border-subtle)]">
+                <div className="max-h-32 min-h-[76px] overflow-y-auto divide-y divide-[var(--v2-border-subtle)]">
                   {draft.unimportantRules.length === 0 ? (
-                    <div className="flex h-[84px] items-center justify-center text-[11px] text-[var(--v2-fg-muted)]">
-                      Add a preset above (Timestamps, Comments, UUIDs) or click + Add.
+                    <div className="flex h-[76px] items-center justify-center text-[11px] text-[var(--v2-fg-muted)]">
+                      Load a grammar comment preset above or click + Add.
                     </div>
                   ) : (
                     draft.unimportantRules.map((rule) => {

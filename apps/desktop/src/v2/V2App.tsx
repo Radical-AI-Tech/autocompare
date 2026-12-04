@@ -7,6 +7,13 @@ import { useTabs } from "./hooks/useTabs";
 import { useV2Shortcuts } from "./hooks/useV2Shortcuts";
 import V2Home from "./views/V2Home";
 import { invoke } from "../ipc/client";
+import {
+  BUILTIN_GRAMMAR_PRESETS,
+  descriptorToSettingsPreset,
+  hydrateClientGrammarFromSettings,
+  syncGrammarPresetsFromBackend,
+} from "../ipc/grammars";
+import { settingsGet, settingsSet } from "../ipc/session";
 import { computeNativeMenuEnabledMap, type PaneOrientation } from "./menus/menuSchema";
 import { registerBuiltinComparators } from "./plugins/builtins";
 import { getComparator, listComparators } from "./plugins/registry";
@@ -19,8 +26,10 @@ import {
   parseSettingsBundleJson,
   saveFileFormats,
   saveVfsProfiles,
+  syncFormatsWithCustomGrammars,
 } from "./utils/formatsAndProfiles";
 import { loadDemoModePref, saveDemoModePref } from "./utils/homePrefs";
+import { PREFS_HYDRATED_EVENT, hydratePrefsFromBackend } from "./utils/prefsStoreBridge";
 import type { V2StatusInfo, V2ViewCommands } from "./types";
 
 // Register all built-in + litmus comparator plugins into the Comparator Seam
@@ -162,6 +171,26 @@ export default function V2App(): React.JSX.Element {
   }, [layoutDensity]);
 
   useEffect(() => {
+    void hydratePrefsFromBackend().then(() => {
+      setDemoMode(loadDemoModePref());
+    });
+    void syncGrammarPresetsFromBackend()
+      .then(() => settingsGet())
+      .then((s) => {
+        hydrateClientGrammarFromSettings(s);
+      })
+      .catch(() => undefined);
+  }, []);
+
+  useEffect(() => {
+    const onHydrated = (): void => {
+      setDemoMode(loadDemoModePref());
+    };
+    window.addEventListener(PREFS_HYDRATED_EVENT, onHydrated);
+    return () => window.removeEventListener(PREFS_HYDRATED_EVENT, onHydrated);
+  }, []);
+
+  useEffect(() => {
     saveDemoModePref(demoMode);
   }, [demoMode]);
 
@@ -195,15 +224,32 @@ export default function V2App(): React.JSX.Element {
   const toggleToolbar = useCallback(() => setShowToolbar((v) => !v), []);
 
   const handleExportSettings = useCallback(() => {
-    const json = exportSettingsBundleJson(loadFileFormats(), loadVfsProfiles());
-    const blob = new Blob([json], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "autocompare-settings.json";
-    a.click();
-    URL.revokeObjectURL(url);
-    showToast("Exported autocompare-settings.json", 2200);
+    void (async () => {
+      let grammarPresetName: string | undefined;
+      let grammarPresets = undefined;
+      try {
+        const s = await settingsGet();
+        grammarPresetName = s.grammar_preset_name;
+        grammarPresets = s.grammar_presets;
+      } catch {
+        // Continue with formats & profiles if settings store is unreachable
+      }
+      const formats = grammarPresets
+        ? syncFormatsWithCustomGrammars(loadFileFormats(), grammarPresets)
+        : loadFileFormats();
+      const json = exportSettingsBundleJson(formats, loadVfsProfiles(), {
+        grammarPresetName,
+        grammarPresets,
+      });
+      const blob = new Blob([json], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "autocompare-settings.json";
+      a.click();
+      URL.revokeObjectURL(url);
+      showToast("Exported autocompare-settings.json", 2200);
+    })();
   }, [showToast]);
 
   const handleImportSettings = useCallback(() => {
@@ -218,7 +264,15 @@ export default function V2App(): React.JSX.Element {
     setRestoreDefaultsConfirmOpen(false);
     saveFileFormats(DEFAULT_FILE_FORMATS);
     saveVfsProfiles(DEFAULT_VFS_PROFILES);
-    showToast("Restored factory default formats & profiles", 2200);
+    const defaultGrammars = BUILTIN_GRAMMAR_PRESETS.map((b) =>
+      descriptorToSettingsPreset(b),
+    );
+    hydrateClientGrammarFromSettings({ grammar_presets: defaultGrammars });
+    void settingsSet({
+      grammar_preset_name: "default",
+      grammar_presets: defaultGrammars,
+    }).catch(() => undefined);
+    showToast("Restored factory default formats, profiles & grammars", 2200);
   }, [showToast]);
 
   const requestCloseTab = useCallback(
@@ -515,16 +569,40 @@ export default function V2App(): React.JSX.Element {
         onChange={(e) => {
           const file = e.target.files?.[0];
           if (!file) return;
-          void file.text().then((text) => {
+          void file.text().then(async (text) => {
             const parsed = parseSettingsBundleJson(text);
             if (!parsed) {
               showToast("Invalid settings bundle JSON", 2400);
               return;
             }
-            saveFileFormats(parsed.fileFormats);
+            const syncedFormats = parsed.grammarPresets
+              ? syncFormatsWithCustomGrammars(parsed.fileFormats, parsed.grammarPresets)
+              : parsed.fileFormats;
+            saveFileFormats(syncedFormats);
             saveVfsProfiles(parsed.vfsProfiles);
+            if (parsed.grammarPresets !== undefined || parsed.grammarPresetName !== undefined) {
+              const patch: Record<string, unknown> = {};
+              if (parsed.grammarPresetName !== undefined) {
+                patch.grammar_preset_name = parsed.grammarPresetName;
+              }
+              if (parsed.grammarPresets !== undefined) {
+                patch.grammar_presets = parsed.grammarPresets;
+                hydrateClientGrammarFromSettings({
+                  grammar_presets: parsed.grammarPresets,
+                });
+              }
+              try {
+                const updated = await settingsSet(patch);
+                hydrateClientGrammarFromSettings(updated);
+              } catch {
+                // Client registry already hydrated above
+              }
+            }
+            const grammarSuffix = parsed.grammarPresets
+              ? `, ${parsed.grammarPresets.length} grammars`
+              : "";
             showToast(
-              `Imported ${parsed.fileFormats.length} formats & ${parsed.vfsProfiles.length} profiles`,
+              `Imported ${syncedFormats.length} formats, ${parsed.vfsProfiles.length} profiles${grammarSuffix}`,
               2400,
             );
           });

@@ -83,9 +83,14 @@ function SingleLineArrow({ dir }: { dir: TextSide }): React.JSX.Element {
   );
 }
 
-function renderSyntaxSlice(text: string, syntaxLang?: SyntaxLang, keyPrefix = "s"): React.ReactNode {
+function renderSyntaxSlice(
+  text: string,
+  syntaxLang?: SyntaxLang,
+  keyPrefix = "s",
+  grammarHint?: string,
+): React.ReactNode {
   if (!syntaxLang || syntaxLang === "plain" || text.length === 0) return text;
-  const tokens = tokenizeLine(text, syntaxLang);
+  const tokens = tokenizeLine(text, syntaxLang, grammarHint);
   if (tokens.length === 0 || (tokens.length === 1 && tokens[0].type === "plain")) return text;
   return tokens.map((tok, i) => {
     const color = SYNTAX_COLOR[tok.type];
@@ -108,9 +113,10 @@ export function renderHighlightedLine(
   side: TextSide,
   inlineBgVar: string,
   syntaxLang?: SyntaxLang,
+  grammarHint?: string,
 ): React.ReactNode {
   if (!spans || spans.length === 0) {
-    return renderSyntaxSlice(text, syntaxLang, "eq");
+    return renderSyntaxSlice(text, syntaxLang, "eq", grammarHint);
   }
   const chars = Array.from(text);
   const ranges = spans
@@ -122,7 +128,7 @@ export function renderHighlightedLine(
     .sort((a, b) => a.start - b.start);
 
   if (ranges.length === 0) {
-    return renderSyntaxSlice(text, syntaxLang, "no");
+    return renderSyntaxSlice(text, syntaxLang, "no", grammarHint);
   }
 
   const nodes: React.ReactNode[] = [];
@@ -130,7 +136,9 @@ export function renderHighlightedLine(
   ranges.forEach((r, idx) => {
     if (r.start > cursor) {
       const seg = chars.slice(cursor, r.start).join("");
-      nodes.push(<span key={`t-${idx}`}>{renderSyntaxSlice(seg, syntaxLang, `t${idx}`)}</span>);
+      nodes.push(
+        <span key={`t-${idx}`}>{renderSyntaxSlice(seg, syntaxLang, `t${idx}`, grammarHint)}</span>,
+      );
     }
     const segStart = Math.max(cursor, r.start);
     if (r.end > segStart) {
@@ -147,7 +155,7 @@ export function renderHighlightedLine(
   });
   if (cursor < chars.length) {
     const tail = chars.slice(cursor).join("");
-    nodes.push(<span key="tail">{renderSyntaxSlice(tail, syntaxLang, "tail")}</span>);
+    nodes.push(<span key="tail">{renderSyntaxSlice(tail, syntaxLang, "tail", grammarHint)}</span>);
   }
   return nodes;
 }
@@ -257,6 +265,8 @@ export interface V2TextDiffRowProps {
   readonly isManualAnchor?: boolean;
   readonly leftSyntaxLang?: SyntaxLang;
   readonly rightSyntaxLang?: SyntaxLang;
+  readonly leftGrammarHint?: string;
+  readonly rightGrammarHint?: string;
   readonly alignPickTargetSide?: TextSide | null;
   readonly activeSide: TextSide | null;
   readonly activeText: string;
@@ -305,6 +315,8 @@ const V2TextDiffRow = React.memo(function V2TextDiffRow({
   isManualAnchor = false,
   leftSyntaxLang = "plain",
   rightSyntaxLang = "plain",
+  leftGrammarHint,
+  rightGrammarHint,
   alignPickTargetSide = null,
   activeSide,
   activeText,
@@ -506,6 +518,7 @@ const V2TextDiffRow = React.memo(function V2TextDiffRow({
             "left",
             inlineBg,
             row.kind === "equal" ? leftSyntaxLang : "plain",
+            leftGrammarHint,
           )
         ) : (
           ""
@@ -635,6 +648,7 @@ const V2TextDiffRow = React.memo(function V2TextDiffRow({
             "right",
             inlineBg,
             row.kind === "equal" ? rightSyntaxLang : "plain",
+            rightGrammarHint,
           )
         ) : (
           ""

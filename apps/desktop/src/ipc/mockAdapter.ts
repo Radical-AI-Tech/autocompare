@@ -1,6 +1,13 @@
+import {
+  getGrammarPreset,
+  hydrateClientGrammarFromSettings,
+  listGrammarPresets,
+  resolveGrammarForPath,
+} from "./grammars.ts";
 import type { HexPage, HexSummary } from "./hex";
 import type { FolderMergeApplyReport, TextMergeApplyReport, TextMergePlan, TreeMergePlan, TreeMergeStep } from "./merge";
 import type { AppSettings, SessionDocument } from "./session";
+import { tokenizeLine } from "../v2/utils/syntaxHighlight.ts";
 
 /**
  * Fixture-mock IPC adapter for browser / Playwright / `VITE_MOCK_IPC=1` runs.
@@ -595,7 +602,275 @@ export function __mockTextEditResetForTests(): void {
   activeMockTextSessionId = "mock-text-1";
 }
 
+const mockScopedKv = new Map<string, Map<string, string>>();
+
+function normalizeMockScope(raw: string): "ui_prefs" | "ephemeral" {
+  const s = raw.trim();
+  if (s === "ui_prefs" || s === "prefs" || s === "local") return "ui_prefs";
+  if (s === "ephemeral" || s === "session") return "ephemeral";
+  throw new Error(`unsupported kv scope '${raw}'; expected 'ui_prefs' or 'ephemeral'`);
+}
+
+function getMockScopeMap(scope: "ui_prefs" | "ephemeral"): Map<string, string> {
+  let map = mockScopedKv.get(scope);
+  if (!map) {
+    map = new Map<string, string>();
+    mockScopedKv.set(scope, map);
+  }
+  return map;
+}
+
+const MOCK_BUILTIN_COMPARATORS = [
+  {
+    id: "text",
+    title: "Text Compare",
+    subtitle: "Line-by-line text comparison with case and whitespace rules",
+    extensions: [] as string[],
+    priority: 10,
+    capabilities: ["two_way", "paged_rows", "inline_edit"],
+  },
+  {
+    id: "folder",
+    title: "Folder Compare",
+    subtitle: "Recursive directory hierarchy comparison",
+    extensions: [] as string[],
+    priority: 10,
+    capabilities: ["two_way", "directory_tree"],
+  },
+  {
+    id: "table",
+    title: "Table Compare",
+    subtitle: "Cell-by-cell CSV and TSV tabular comparison",
+    extensions: [".csv", ".tsv"],
+    priority: 20,
+    capabilities: ["two_way", "paged_rows", "inline_edit"],
+  },
+  {
+    id: "hex",
+    title: "Hex Compare",
+    subtitle: "Byte-by-byte binary file inspection and diffing",
+    extensions: [".bin", ".exe", ".dll", ".so", ".dylib", ".wasm", ".o"],
+    priority: 15,
+    capabilities: ["two_way", "paged_rows", "inline_edit"],
+  },
+  {
+    id: "picture",
+    title: "Picture Compare",
+    subtitle: "Pixel-by-pixel PNG, BMP, and PPM comparison",
+    extensions: [".png", ".bmp", ".ppm"],
+    priority: 30,
+    capabilities: ["two_way", "read_only"],
+  },
+  {
+    id: "audio",
+    title: "Audio Compare",
+    subtitle: "Sample-level WAV and MP3 waveform comparison",
+    extensions: [".wav", ".mp3"],
+    priority: 30,
+    capabilities: ["two_way", "read_only"],
+  },
+] as const;
+
+function inferMockComparatorId(rawPath: string): string {
+  const first = rawPath.trim().toLowerCase();
+  if (!first) return "text";
+  let bestId: string | null = null;
+  let bestPrio = -Infinity;
+  for (const desc of MOCK_BUILTIN_COMPARATORS) {
+    if (desc.extensions.length === 0) continue;
+    if (desc.extensions.some((ext) => first.endsWith(ext)) && desc.priority > bestPrio) {
+      bestId = desc.id;
+      bestPrio = desc.priority;
+    }
+  }
+  if (bestId !== null) return bestId;
+  const base = first.split(/[\\/]/).pop() ?? "";
+  if (first.endsWith("/") || first.endsWith("\\") || (base !== "" && !base.includes("."))) {
+    return "folder";
+  }
+  return "text";
+}
+
 export async function mockInvoke<T>(cmd: string, _args?: Record<string, unknown>): Promise<T> {
+  const args: Record<string, unknown> = _args ?? {};
+
+  if (cmd === "vfs_schemes") {
+    return ["bcss", "file", "tar", "tgz", "zip"] as unknown as T;
+  }
+
+  if (cmd === "vfs_providers") {
+    return [
+      { id: "bcss", title: "Session Snapshot (.bcss)", schemes: ["bcss"], extensions: ["bcss"], readOnly: true, priority: 25 },
+      { id: "local", title: "Local Filesystem", schemes: ["file"], extensions: [], readOnly: false, priority: -100 },
+      { id: "tar_gz", title: "Tar / Gzip Archive", schemes: ["tar", "tgz"], extensions: ["tar.gz", "tgz", "tar", "gz"], readOnly: true, priority: 20 },
+      { id: "zip", title: "Zip Archive", schemes: ["zip"], extensions: ["zip"], readOnly: true, priority: 20 },
+    ] as unknown as T;
+  }
+
+  if (cmd === "format_list") {
+    return [
+      {
+        id: "canonical-json",
+        name: "Canonical JSON",
+        extensions: ["json"],
+        kind: "canonical_json",
+        grammarPreset: "json",
+        readOnly: false,
+        priority: 20,
+      },
+    ] as unknown as T;
+  }
+
+  if (cmd === "format_convert") {
+    const path = strArg(args, ["path"], "");
+    const content = strArg(args, ["content"], "");
+    if (path.toLowerCase().endsWith(".json")) {
+      const sortDeep = (val: unknown): unknown => {
+        if (Array.isArray(val)) return val.map(sortDeep);
+        if (val && typeof val === "object") {
+          const sorted: Record<string, unknown> = {};
+          for (const k of Object.keys(val as Record<string, unknown>).sort()) {
+            sorted[k] = sortDeep((val as Record<string, unknown>)[k]);
+          }
+          return sorted;
+        }
+        return val;
+      };
+      const parsed = JSON.parse(content) as unknown;
+      return {
+        converted: true,
+        content: `${JSON.stringify(sortDeep(parsed), null, 2)}\n`,
+      } as unknown as T;
+    }
+    return { converted: false, content } as unknown as T;
+  }
+
+  if (cmd === "grammar_list") {
+    return listGrammarPresets() as unknown as T;
+  }
+
+  if (cmd === "grammar_resolve") {
+    const presetName = strArg(args, ["presetName", "preset_name"], "").trim();
+    const path = strArg(args, ["path"], "").trim();
+    const resolved =
+      (presetName && presetName.toLowerCase() !== "default"
+        ? getGrammarPreset(presetName)
+        : undefined) ??
+      (path ? resolveGrammarForPath(path) : undefined) ??
+      getGrammarPreset("default") ??
+      null;
+    return resolved as unknown as T;
+  }
+
+  if (cmd === "grammar_highlight_line") {
+    const line = strArg(args, ["line"], "");
+    const presetName = strArg(args, ["presetName", "preset_name"], "").trim();
+    const path = strArg(args, ["path"], "").trim();
+    const resolved =
+      (presetName && presetName.toLowerCase() !== "default"
+        ? getGrammarPreset(presetName)
+        : undefined) ??
+      (path ? resolveGrammarForPath(path) : undefined) ??
+      getGrammarPreset("default");
+    const uiLang = resolved?.uiHighlightLang ?? "plain";
+    const tokens = tokenizeLine(line, uiLang, resolved);
+    return tokens.map((tok) => ({
+      start: tok.start,
+      end: tok.end,
+      kind: tok.type,
+    })) as unknown as T;
+  }
+
+  if (cmd === "comparator_list") {
+    return MOCK_BUILTIN_COMPARATORS.map((d) => ({
+      ...d,
+      extensions: [...d.extensions],
+      capabilities: [...d.capabilities],
+    })) as unknown as T;
+  }
+
+  if (cmd === "comparator_run") {
+    const leftPath = strArg(args, ["leftPath", "left_path", "left"], "");
+    const rightPath = strArg(args, ["rightPath", "right_path", "right"], "");
+    const rawId = strArg(args, ["comparatorId", "comparator_id"], "").trim();
+    const resolvedId = rawId
+      ? MOCK_BUILTIN_COMPARATORS.find((d) => d.id.toLowerCase() === rawId.toLowerCase())?.id ??
+        null
+      : inferMockComparatorId(leftPath || rightPath);
+    if (!resolvedId) {
+      throw new Error(`unknown comparator plugin: '${rawId}'`);
+    }
+    const samePath = leftPath !== "" && leftPath === rightPath;
+    return {
+      comparatorId: resolvedId,
+      verdict: samePath ? "identical" : "different",
+      leftCount: 1,
+      rightCount: 1,
+      diffCount: samePath ? 0 : 1,
+      details: {},
+    } as unknown as T;
+  }
+
+  if (cmd === "store_get" || cmd === "store_put" || cmd === "store_del" || cmd === "store_list") {
+    const scope = normalizeMockScope(strArg(args, ["scope"], ""));
+    const map = getMockScopeMap(scope);
+    const webStorage =
+      typeof window !== "undefined"
+        ? scope === "ephemeral"
+          ? window.sessionStorage
+          : window.localStorage
+        : undefined;
+    const prefix = `autocompare:store:${scope}:`;
+
+    if (cmd === "store_get") {
+      const key = strArg(args, ["key"], "");
+      if (!key) throw new Error("key must not be empty");
+      if (map.has(key)) return (map.get(key) ?? null) as unknown as T;
+      try {
+        const val = webStorage?.getItem(`${prefix}${key}`) ?? null;
+        if (val !== null) map.set(key, val);
+        return val as unknown as T;
+      } catch {
+        return null as unknown as T;
+      }
+    }
+    if (cmd === "store_put") {
+      const key = strArg(args, ["key"], "");
+      const value = strArg(args, ["value"], "");
+      if (!key) throw new Error("key must not be empty");
+      map.set(key, value);
+      try {
+        webStorage?.setItem(`${prefix}${key}`, value);
+      } catch {
+        // Ignore browser quota errors
+      }
+      return null as unknown as T;
+    }
+    if (cmd === "store_del") {
+      const key = strArg(args, ["key"], "");
+      if (!key) throw new Error("key must not be empty");
+      map.delete(key);
+      try {
+        webStorage?.removeItem(`${prefix}${key}`);
+      } catch {
+        // Ignore browser storage errors
+      }
+      return null as unknown as T;
+    }
+    const keys = new Set<string>(map.keys());
+    try {
+      if (webStorage) {
+        for (let i = 0; i < webStorage.length; i += 1) {
+          const k = webStorage.key(i);
+          if (k && k.startsWith(prefix)) keys.add(k.slice(prefix.length));
+        }
+      }
+    } catch {
+      // Ignore browser storage errors
+    }
+    return Array.from(keys).sort() as unknown as T;
+  }
+
   // Wave-65: localStorage-backed mock session store (mock branch ONLY).
   // The real backend persists under the system temp dir; the mock mirrors
   // that here so boot-restore across page.reload() is provable in WebKit.
@@ -603,7 +878,6 @@ export async function mockInvoke<T>(cmd: string, _args?: Record<string, unknown>
   // this path.
   const store = mockSessionStoreRead();
 
-  const args: Record<string, unknown> = _args ?? {};
   const dumped = await loadDumped();
   if (dumped === null) {
     // Fixture file missing: preserve the pre-4A empty-fixture behavior so
@@ -660,6 +934,11 @@ export async function mockInvoke<T>(cmd: string, _args?: Record<string, unknown>
           ...(typeof p["grammar_preset_name"] === "string"
             ? { grammar_preset_name: p["grammar_preset_name"] }
             : {}),
+          ...(Array.isArray(p["grammar_presets"])
+            ? {
+                grammar_presets: p["grammar_presets"] as AppSettings["grammar_presets"],
+              }
+            : {}),
           ...(typeof p["font_family"] === "string" || p["font_family"] === null
             ? { font_family: p["font_family"] as string | null }
             : {}),
@@ -676,6 +955,7 @@ export async function mockInvoke<T>(cmd: string, _args?: Record<string, unknown>
           ...(typeof p["locked"] === "boolean" ? { locked: p["locked"] } : {}),
         };
       }
+      hydrateClientGrammarFromSettings(mockAppSettings);
       return { ...mockAppSettings } as unknown as T;
     }
     case "report_export": {
@@ -709,6 +989,11 @@ export async function mockInvoke<T>(cmd: string, _args?: Record<string, unknown>
         args["minorUnimportant"] === true ||
         rawOpts?.["minor_unimportant"] === true ||
         rawOpts?.["minorUnimportant"] === true;
+      const convertFmt =
+        args["convert_format"] === true ||
+        args["convertFormat"] === true ||
+        rawOpts?.["convert_format"] === true ||
+        rawOpts?.["convertFormat"] === true;
       const enc =
         typeof args["encoding"] === "string" && args["encoding"] !== ""
           ? (args["encoding"] as string)
@@ -735,17 +1020,36 @@ export async function mockInvoke<T>(cmd: string, _args?: Record<string, unknown>
         typeof args["ignoreCase"] === "boolean" ||
         typeof args["minor_unimportant"] === "boolean" ||
         typeof args["minorUnimportant"] === "boolean" ||
+        typeof args["convert_format"] === "boolean" ||
+        typeof args["convertFormat"] === "boolean" ||
         (typeof args["encoding"] === "string" && args["encoding"] !== "") ||
         (typeof args["eol"] === "string" && args["eol"] !== "") ||
         Array.isArray(args["suppressed_lines"]) ||
         Array.isArray(args["suppressedLines"]) ||
         (rawOpts !== undefined &&
-          (ws || cs || minor || enc !== undefined || eol !== undefined || (supp !== undefined && supp.length > 0)));
+          (ws || cs || minor || convertFmt || enc !== undefined || eol !== undefined || (supp !== undefined && supp.length > 0)));
 
       mockSuppressedLines.clear();
       if (supp !== undefined) {
         for (const idx of supp) mockSuppressedLines.add(idx);
       }
+
+      const maybeCanonicalizeJson = (filePath: string, raw: string): string => {
+        if (!convertFmt || !filePath.toLowerCase().endsWith(".json")) return raw;
+        const sortDeep = (val: unknown): unknown => {
+          if (Array.isArray(val)) return val.map(sortDeep);
+          if (val && typeof val === "object") {
+            const sorted: Record<string, unknown> = {};
+            for (const k of Object.keys(val as Record<string, unknown>).sort()) {
+              sorted[k] = sortDeep((val as Record<string, unknown>)[k]);
+            }
+            return sorted;
+          }
+          return val;
+        };
+        const parsed = JSON.parse(raw) as unknown;
+        return `${JSON.stringify(sortDeep(parsed), null, 2)}\n`;
+      };
 
       let rows: readonly DumpedTextRow[];
       let leftLines = 0;
@@ -756,9 +1060,10 @@ export async function mockInvoke<T>(cmd: string, _args?: Record<string, unknown>
       let rightMeta: { readonly bytes?: number; readonly mtimeUnix?: number } | undefined;
 
       if (leftRes !== null && rightRes !== null) {
-        // Real files provided & readable -> compute real diff rows
-        const lLines = splitMockLines(leftRes.content);
-        const rLines = splitMockLines(rightRes.content);
+        const lContent = maybeCanonicalizeJson(leftPath, leftRes.content);
+        const rContent = maybeCanonicalizeJson(rightPath, rightRes.content);
+        const lLines = splitMockLines(lContent);
+        const rLines = splitMockLines(rContent);
         leftLines = lLines.length;
         rightLines = rLines.length;
         leftMeta = { bytes: leftRes.bytes, mtimeUnix: leftRes.mtimeUnix };
@@ -790,8 +1095,6 @@ export async function mockInvoke<T>(cmd: string, _args?: Record<string, unknown>
         });
         activeMockTextSessionId = sessionId;
       } else {
-        // Fallback to fixture rows (registered, so later row reads for
-        // this session resolve the same rows the summary reports).
         const fixture = registerFixtureTextSession(dumped.textRows, leftPath, rightPath);
         rows = fixture.rows;
         leftLines = fixture.leftLines;
@@ -816,11 +1119,15 @@ export async function mockInvoke<T>(cmd: string, _args?: Record<string, unknown>
       base["rightMeta"] = rightMeta ?? { bytes: 24480, mtimeUnix: 1795803600 };
 
       if (hasIgnoreFlags) {
+        const isJsonPair =
+          leftPath.toLowerCase().endsWith(".json") || rightPath.toLowerCase().endsWith(".json");
         const applied: Record<string, unknown> = {
           ignoreWhitespace: ws,
           ignoreCase: cs,
           minorUnimportant: minor,
+          convertFormat: convertFmt,
         };
+        if (convertFmt && isJsonPair) applied.convertedFormatId = "canonical-json";
         if (enc !== undefined) applied.encoding = enc;
         if (eol !== undefined) applied.eol = eol;
         if (supp !== undefined) applied.suppressedLines = supp;

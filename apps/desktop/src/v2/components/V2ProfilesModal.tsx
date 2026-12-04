@@ -1,5 +1,11 @@
-import React, { useEffect, useState } from "react";
-import { Globe, Minus, Plus } from "lucide-react";
+import React, { useCallback, useEffect, useState } from "react";
+import { Globe, Minus, Plus, RefreshCw } from "lucide-react";
+import {
+  FALLBACK_VFS_PROVIDERS,
+  formatVfsProviderSummary,
+  vfsProviders,
+  type VfsProviderDescriptorDto,
+} from "../../ipc/vfsAndFormats.ts";
 import V2Modal from "./V2Modal";
 import {
   DEFAULT_VFS_PROFILES,
@@ -16,13 +22,6 @@ export interface V2ProfilesModalProps {
 
 type ProfileTab = "global" | "vfs" | "connection" | "transfer";
 
-const BUILTIN_VFS_SCHEMES = [
-  { scheme: "file://", desc: "Local filesystem (read/write, symlink-safe atomic writes)" },
-  { scheme: "zip://", desc: "Pure-Rust Zip archive reader with #subpath support" },
-  { scheme: "tar:// / tgz://", desc: "Pure-Rust Tar & Tar.gz archive reader" },
-  { scheme: "bcss://", desc: "Beyond Compare Session Snapshot (.bcss) frozen tree reader" },
-] as const;
-
 export default function V2ProfilesModal({
   open,
   onClose,
@@ -31,6 +30,26 @@ export default function V2ProfilesModal({
   const [profiles, setProfiles] = useState<VfsProfileEntry[]>(() => loadVfsProfiles());
   const [selectedId, setSelectedId] = useState<string>(() => profiles[0]?.id ?? "default");
   const [tab, setTab] = useState<ProfileTab>("global");
+  const [providers, setProviders] = useState<readonly VfsProviderDescriptorDto[]>(
+    FALLBACK_VFS_PROVIDERS,
+  );
+  const [loadingProviders, setLoadingProviders] = useState(false);
+
+  const refreshProviders = useCallback(async (): Promise<void> => {
+    setLoadingProviders(true);
+    try {
+      const live = await vfsProviders();
+      if (Array.isArray(live) && live.length > 0) {
+        setProviders(live);
+      } else {
+        setProviders(FALLBACK_VFS_PROVIDERS);
+      }
+    } catch {
+      setProviders(FALLBACK_VFS_PROVIDERS);
+    } finally {
+      setLoadingProviders(false);
+    }
+  }, []);
 
   useEffect(() => {
     if (!open) return;
@@ -38,7 +57,8 @@ export default function V2ProfilesModal({
     setProfiles(loaded);
     setSelectedId(loaded[0]?.id ?? "default");
     setTab("global");
-  }, [open]);
+    void refreshProviders();
+  }, [open, refreshProviders]);
 
   const selected = profiles.find((p) => p.id === selectedId) ?? profiles[0];
 
@@ -145,7 +165,7 @@ export default function V2ProfilesModal({
               {(
                 [
                   ["global", "Global"],
-                  ["vfs", "VFS Schemes"],
+                  ["vfs", "VFS Providers"],
                   ["connection", "Connection"],
                   ["transfer", "Transfer"],
                 ] as const
@@ -153,6 +173,7 @@ export default function V2ProfilesModal({
                 <button
                   key={id}
                   type="button"
+                  data-testid={`v2/profiles-tab-${id}`}
                   onClick={() => setTab(id)}
                   className={`rounded-lg px-2.5 py-1 text-[11.5px] font-medium transition-colors ${
                     tab === id
@@ -227,20 +248,70 @@ export default function V2ProfilesModal({
 
               {tab === "vfs" ? (
                 <div className="space-y-2">
-                  <p className="text-[11px] text-[var(--v2-fg-muted)]">
-                    Registered schemes in <code className="v2-mono">crates/vfs/src/registry.rs</code>:
-                  </p>
-                  {BUILTIN_VFS_SCHEMES.map((item) => (
-                    <div
-                      key={item.scheme}
-                      className="rounded-[6px] border border-[var(--v2-border)] bg-[var(--v2-surface-subtle)] px-2.5 py-2"
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-[11px] text-[var(--v2-fg-muted)]">
+                      Active <code className="v2-mono">VfsPlugin</code> providers registered in{" "}
+                      <code className="v2-mono">VfsPluginRegistry</code> ({providers.length}):
+                    </p>
+                    <button
+                      type="button"
+                      data-testid="v2/profiles-refresh-vfs"
+                      disabled={loadingProviders}
+                      onClick={() => void refreshProviders()}
+                      className="v2-btn h-[22px] px-2 text-[10.5px]"
                     >
-                      <div className="v2-mono text-[11.5px] font-semibold text-[var(--v2-accent)]">
-                        {item.scheme}
+                      <RefreshCw size={11} className={loadingProviders ? "animate-spin" : ""} />
+                      Refresh
+                    </button>
+                  </div>
+                  {providers.map((provider) => {
+                    const summary = formatVfsProviderSummary(provider);
+                    return (
+                      <div
+                        key={provider.id}
+                        data-testid={`v2/vfs-provider-${provider.id}`}
+                        className="space-y-1 rounded-[6px] border border-[var(--v2-border)] bg-[var(--v2-surface-subtle)] px-2.5 py-2"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-[11.5px] font-semibold text-[var(--v2-fg)]">
+                              {provider.title}
+                            </span>
+                            <span className="v2-mono text-[10px] text-[var(--v2-fg-muted)]">
+                              ({provider.id})
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            <span className="v2-mono rounded border border-[var(--v2-border)] bg-[var(--v2-surface)] px-1.5 py-0.5 text-[10px] text-[var(--v2-fg-muted)]">
+                              prio {provider.priority}
+                            </span>
+                            <span
+                              className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                                provider.readOnly
+                                  ? "bg-[var(--v2-minor-bg)] text-[var(--v2-minor-fg)]"
+                                  : "bg-[var(--v2-accent-soft)] text-[var(--v2-accent)]"
+                              }`}
+                            >
+                              {summary.capabilityLabel}
+                            </span>
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5 text-[10.5px]">
+                          {summary.schemeBadges.map((badge) => (
+                            <span
+                              key={badge}
+                              className="v2-mono rounded bg-[var(--v2-bg)] px-1.5 py-0.5 font-semibold text-[var(--v2-accent)]"
+                            >
+                              {badge}
+                            </span>
+                          ))}
+                          <span className="text-[var(--v2-fg-muted)]">
+                            Masks: <code className="v2-mono">{summary.extensionMaskLabel}</code>
+                          </span>
+                        </div>
                       </div>
-                      <div className="text-[11px] text-[var(--v2-fg-muted)]">{item.desc}</div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               ) : null}
 

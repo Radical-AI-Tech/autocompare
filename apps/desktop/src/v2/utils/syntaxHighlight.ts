@@ -1,3 +1,9 @@
+import {
+  getGrammarPreset,
+  resolveGrammarForPath,
+  type GrammarPluginDescriptor,
+} from "../../ipc/grammars.ts";
+
 export type SyntaxLang = "plain" | "code" | "json" | "yaml" | "xml" | "markdown" | "csv";
 
 export type SyntaxTokenType =
@@ -15,11 +21,7 @@ export interface SyntaxToken {
   readonly type: SyntaxTokenType;
 }
 
-const CODE_EXTS = new Set([
-  "ts", "tsx", "js", "jsx", "mjs", "cjs", "rs", "py", "go", "java",
-  "c", "cc", "cpp", "h", "hpp", "cs", "swift", "kt", "kts", "rb",
-  "php", "sh", "bash", "zsh", "sql", "css", "scss", "toml", "ini",
-]);
+const FALLBACK_CODE_EXTS = new Set(["ini", "cfg", "conf"]);
 
 export function resolveSyntaxLang(formatName: string, filePath?: string): SyntaxLang {
   switch (formatName) {
@@ -40,17 +42,31 @@ export function resolveSyntaxLang(formatName: string, filePath?: string): Syntax
     default:
       break;
   }
+
+  const trimmedFormat = formatName.trim();
+  if (
+    trimmedFormat !== "" &&
+    trimmedFormat !== "Detected (Everything Else)" &&
+    trimmedFormat.toLowerCase() !== "default"
+  ) {
+    const namedPreset = getGrammarPreset(trimmedFormat);
+    if (namedPreset) {
+      return namedPreset.uiHighlightLang;
+    }
+  }
+
   if (!filePath) return "plain";
   const base = filePath.split(/[\\/]/).pop() ?? "";
   const dot = base.lastIndexOf(".");
   if (dot < 0) return "plain";
   const ext = base.slice(dot + 1).toLowerCase();
-  if (ext === "json" || ext === "jsonc") return "json";
-  if (ext === "yml" || ext === "yaml") return "yaml";
-  if (ext === "xml" || ext === "html" || ext === "htm" || ext === "svg") return "xml";
-  if (ext === "md" || ext === "markdown") return "markdown";
   if (ext === "csv" || ext === "tsv") return "csv";
-  if (CODE_EXTS.has(ext)) return "code";
+
+  const preset = resolveGrammarForPath(filePath);
+  if (preset) {
+    return preset.uiHighlightLang;
+  }
+  if (FALLBACK_CODE_EXTS.has(ext)) return "code";
   return "plain";
 }
 
@@ -70,12 +86,63 @@ function pushPlain(out: SyntaxToken[], start: number, end: number): void {
   if (end > start) out.push({ start, end, type: "plain" });
 }
 
+function escapeRegExp(literal: string): string {
+  return literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function resolveGrammarHint(
+  hint?: string | GrammarPluginDescriptor,
+): GrammarPluginDescriptor | undefined {
+  if (!hint) return undefined;
+  if (typeof hint === "object") return hint;
+  return getGrammarPreset(hint) ?? resolveGrammarForPath(hint);
+}
+
+function buildCodeScannerRegex(preset?: GrammarPluginDescriptor): RegExp {
+  const commentBranches: string[] = [];
+  if (preset && preset.comments.length > 0) {
+    for (const c of preset.comments) {
+      if (c.blockStart && c.blockEnd) {
+        commentBranches.push(`${escapeRegExp(c.blockStart)}.*?${escapeRegExp(c.blockEnd)}`);
+      }
+      if (c.linePrefix) {
+        commentBranches.push(`${escapeRegExp(c.linePrefix)}.*$`);
+      }
+    }
+  }
+  const commentGroup =
+    commentBranches.length > 0
+      ? `(${commentBranches.join("|")})`
+      : "(\\/\\/.*$|#.*$|\\/\\*.*?\\*\\/)";
+  const stringGroup = '("(?:\\\\.|[^"\\\\])*"|\'(?:\\\\.|[^\'\\\\])*\'|`(?:\\\\.|[^`\\\\])*`)';
+  const numberGroup = "\\b(0x[0-9a-fA-F]+|\\d+(?:\\.\\d+)?)\\b";
+  const identGroup = "\\b([A-Za-z_]\\w*)\\b";
+  return new RegExp(`${commentGroup}|${stringGroup}|${numberGroup}|${identGroup}`, "g");
+}
+
+function matchesKeyword(word: string, preset?: GrammarPluginDescriptor): boolean {
+  if (preset && preset.keywords.length > 0) {
+    if (preset.ignoreCase) {
+      const upper = word.toUpperCase();
+      return preset.keywords.some((k) => k.toUpperCase() === upper);
+    }
+    return preset.keywords.includes(word);
+  }
+  return CODE_KEYWORDS.has(word);
+}
+
 /**
  * Lightweight, zero-dependency single-line tokenizer for diff panes.
  * Operates on UTF-16 code units (matching JS string indices) and caps
  * work on very long minified lines so 60fps scrolling never degrades.
+ * Consults `GrammarPresetRegistry` when an optional `grammarHint` (preset id,
+ * file path, or descriptor) is supplied.
  */
-export function tokenizeLine(line: string, lang: SyntaxLang): SyntaxToken[] {
+export function tokenizeLine(
+  line: string,
+  lang: SyntaxLang,
+  grammarHint?: string | GrammarPluginDescriptor,
+): SyntaxToken[] {
   if (lang === "plain" || line.length === 0) {
     return line.length === 0 ? [] : [{ start: 0, end: line.length, type: "plain" }];
   }
@@ -162,16 +229,15 @@ export function tokenizeLine(line: string, lang: SyntaxLang): SyntaxToken[] {
     return tokens;
   }
 
-  // Default: "code"
-  scanRegex(
-    /(\/\/.*$|#.*$|\/\*.*?\*\/)|("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|\b(0x[0-9a-fA-F]+|\d+(?:\.\d+)?)\b|\b([A-Za-z_]\w*)\b/g,
-    (m) => {
-      if (m[1] !== undefined) return "comment";
-      if (m[2] !== undefined) return "string";
-      if (m[3] !== undefined) return "number";
-      if (m[4] !== undefined && CODE_KEYWORDS.has(m[4])) return "keyword";
-      return "plain";
-    },
-  );
+  // Default: "code" (driven by GrammarPresetRegistry when grammarHint resolves)
+  const preset = resolveGrammarHint(grammarHint);
+  const codeRegex = buildCodeScannerRegex(preset);
+  scanRegex(codeRegex, (m) => {
+    if (m[1] !== undefined) return "comment";
+    if (m[2] !== undefined) return "string";
+    if (m[3] !== undefined) return "number";
+    if (m[4] !== undefined && matchesKeyword(m[4], preset)) return "keyword";
+    return "plain";
+  });
   return tokens;
 }

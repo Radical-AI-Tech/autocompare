@@ -33,6 +33,10 @@ import {
   sideLineIndexToRowIndex,
   splitLineAt,
 } from "../utils/textBuffer";
+import {
+  GRAMMAR_REGISTRY_UPDATED_EVENT,
+  getGrammarPreset,
+} from "../../ipc/grammars";
 import { matchesUnderSessionRules } from "../utils/textReplacements";
 import { resolveSyntaxLang } from "../utils/syntaxHighlight";
 import { addManualAnchor, applyManualAnchors } from "../utils/manualAlign";
@@ -49,6 +53,7 @@ const DEFAULT_TEXT_RULES: TextSessionRules = {
   rightEncoding: "None",
   sameEncoding: true,
   eol: "UNIX",
+  convertFormat: false,
   ignoreWs: false,
   ignoreCase: false,
   ignoreBlank: false,
@@ -182,10 +187,17 @@ export default function V2TextCompare({
   const [filterMode, setFilterMode] = useState<FilterMode>("all");
   const [contextEnabled, setContextEnabled] = useState(true);
   const [rules, setRules] = useState<TextSessionRules>(() => loadDefaultRules());
+  const [grammarEpoch, setGrammarEpoch] = useState(0);
   const [detectedEncoding, setDetectedEncoding] = useState("UTF-8");
   const [detectedEol, setDetectedEol] = useState("UNIX");
   const rulesRef = useRef(rules);
   rulesRef.current = rules;
+
+  useEffect(() => {
+    const onGrammarUpdated = (): void => setGrammarEpoch((n) => n + 1);
+    window.addEventListener(GRAMMAR_REGISTRY_UPDATED_EVENT, onGrammarUpdated);
+    return () => window.removeEventListener(GRAMMAR_REGISTRY_UPDATED_EVENT, onGrammarUpdated);
+  }, []);
 
   const effectiveAlgorithm: "myers" | "patience" =
     rules.alignmentMode === "patience" ? "patience" : "myers";
@@ -286,6 +298,16 @@ export default function V2TextCompare({
             v !== "None" ? (v === "Current Locale (UTF-8)" ? "UTF-8" : v) : undefined;
           const leftEnc = normEnc(cur.leftEncoding);
           const rightEnc = cur.sameEncoding ? leftEnc : normEnc(cur.rightEncoding);
+          const presetCommentFallback =
+            cur.grammarPreset && cur.grammarPreset !== "auto"
+              ? getGrammarPreset(cur.grammarPreset)?.comments[0]
+              : getGrammarPreset(cur.leftFormat)?.comments[0];
+          const effLineComment =
+            cur.lineCommentPrefix?.trim() || presetCommentFallback?.linePrefix || undefined;
+          const effBlockStart =
+            cur.blockCommentStart?.trim() || presetCommentFallback?.blockStart || undefined;
+          const effBlockEnd =
+            cur.blockCommentEnd?.trim() || presetCommentFallback?.blockEnd || undefined;
           dto = await textCompare(l, r, {
             ignoreWhitespace: cur.ignoreWs,
             ignoreCase: cur.ignoreCase,
@@ -300,6 +322,10 @@ export default function V2TextCompare({
             leftEncoding: leftEnc,
             rightEncoding: rightEnc,
             eol: cur.eol,
+            convertFormat: cur.convertFormat === true,
+            lineCommentPrefix: effLineComment,
+            blockCommentStart: effBlockStart,
+            blockCommentEnd: effBlockEnd,
           });
         }
         setSummary(dto);
@@ -324,6 +350,11 @@ export default function V2TextCompare({
       rules.ignoreCase,
       rules.ignoreBlank,
       rules.minorEnabled,
+      rules.grammarPreset,
+      rules.lineCommentPrefix,
+      rules.blockCommentStart,
+      rules.blockCommentEnd,
+      rules.leftFormat,
       rules.alignmentMode,
       rules.neverAlignDifferences,
       rules.skewTolerance,
@@ -332,6 +363,7 @@ export default function V2TextCompare({
       rules.rightEncoding,
       rules.sameEncoding,
       rules.eol,
+      rules.convertFormat,
     ],
   );
 
@@ -341,11 +373,20 @@ export default function V2TextCompare({
 
   const leftSyntaxLang = useMemo(
     () => resolveSyntaxLang(rules.leftFormat, leftDraft),
-    [rules.leftFormat, leftDraft],
+    [rules.leftFormat, leftDraft, grammarEpoch],
   );
+  const rightEffectiveFormat = rules.sameFormat ? rules.leftFormat : rules.rightFormat;
   const rightSyntaxLang = useMemo(
-    () => resolveSyntaxLang(rules.sameFormat ? rules.leftFormat : rules.rightFormat, rightDraft),
-    [rules.sameFormat, rules.leftFormat, rules.rightFormat, rightDraft],
+    () => resolveSyntaxLang(rightEffectiveFormat, rightDraft),
+    [rightEffectiveFormat, rightDraft, grammarEpoch],
+  );
+  const leftGrammarHint = useMemo(
+    () => (getGrammarPreset(rules.leftFormat) ? rules.leftFormat : leftDraft),
+    [rules.leftFormat, leftDraft, grammarEpoch],
+  );
+  const rightGrammarHint = useMemo(
+    () => (getGrammarPreset(rightEffectiveFormat) ? rightEffectiveFormat : rightDraft),
+    [rightEffectiveFormat, rightDraft, grammarEpoch],
   );
 
   // Apply manual alignment anchors (F7 / Align With...) if any are active
@@ -1475,6 +1516,8 @@ export default function V2TextCompare({
                       isManualAnchor={manualAnchorRowIndices.has(row.index)}
                       leftSyntaxLang={leftSyntaxLang}
                       rightSyntaxLang={rightSyntaxLang}
+                      leftGrammarHint={leftGrammarHint}
+                      rightGrammarHint={rightGrammarHint}
                       alignPickTargetSide={
                         alignSource ? (alignSource.side === "left" ? "right" : "left") : null
                       }

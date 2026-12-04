@@ -7,6 +7,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
+    "build:wasm": "cargo run --manifest-path ../../Cargo.toml -p xtask -- wasm-bindgen --out-dir ../../apps/desktop/public/wasm",
     "preview": "vite preview",
     "test": "node --test src/v2/__tests__/*.test.ts",
     "test:e2e": "playwright test",

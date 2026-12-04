@@ -21,7 +21,7 @@
  * `VITE_MOCK_IPC=1` the client fixture below answers instead.
  */
 
-import { invoke } from "./client";
+import { invoke } from "./client.ts";
 
 /** Rust mirror: `commands::session::SessionTab` (engine passthrough). */
 export interface SessionTab {
@@ -54,6 +54,8 @@ export interface GrammarPreset {
   readonly block_comment_start: string | null;
   readonly block_comment_end: string | null;
   readonly ignore_case: boolean;
+  readonly keywords?: readonly string[];
+  readonly nested_blocks?: boolean;
 }
 
 /** Rust mirror: `commands::session::AppSettings` (engine passthrough). */

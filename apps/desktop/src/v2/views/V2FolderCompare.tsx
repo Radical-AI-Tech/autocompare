@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowLeft, ArrowRight, FileText, Folder, Trash2 } from "lucide-react";
+import { Archive, ArrowLeft, ArrowRight, FileText, Folder, Trash2 } from "lucide-react";
 import {
   folderCompare,
   folderCopyEntry,
@@ -7,12 +7,19 @@ import {
   folderGetTree,
 } from "../../ipc/folder";
 import type { FolderEntryDto } from "../../ipc/folder";
+import {
+  formatVfsUri,
+  joinVfsChildUri,
+  parseVfsUri,
+  type VfsSchemeSelector,
+} from "../../ipc/vfsAndFormats";
 import V2ErrorBanner from "../components/V2ErrorBanner";
 import V2ConfirmModal from "../components/V2ConfirmModal";
 import V2ReloadPromptBanner from "../components/V2ReloadPromptBanner";
 import V2DualPathBar from "../components/V2DualPathBar";
 import V2FolderRulesModal from "../components/folder/V2FolderRulesModal";
 import type { FolderRulesTab, FolderSessionRules } from "../components/folder/V2FolderRulesModal";
+import { browseArchiveOrSnapshot } from "../utils/dialog";
 import { isMissingFixtureError } from "../utils/demoGuard";
 import { useSplitPane } from "../hooks/useSplitPane";
 import { useVirtualRows } from "../hooks/useVirtualRows";
@@ -117,6 +124,125 @@ export default function V2FolderCompare({
     return () => window.removeEventListener("click", closeMenu);
   }, []);
 
+  const parsedLeft = useMemo(() => parseVfsUri(leftDraft), [leftDraft]);
+  const parsedRight = useMemo(() => parseVfsUri(rightDraft), [rightDraft]);
+
+  const handleBrowseArchive = useCallback(
+    async (side: "left" | "right"): Promise<void> => {
+      const picked = await browseArchiveOrSnapshot();
+      if (!picked) return;
+      const curParsed = side === "left" ? parsedLeft : parsedRight;
+      const formatted = formatVfsUri({
+        scheme: "auto",
+        targetPath: picked,
+        subpath: curParsed.subpath,
+      });
+      const nextL = side === "left" ? formatted : leftDraft;
+      const nextR = side === "right" ? formatted : rightDraft;
+      if (side === "left") setLeftDraft(formatted);
+      else setRightDraft(formatted);
+      onPathsChange(nextL.trim(), nextR.trim());
+    },
+    [parsedLeft, parsedRight, leftDraft, rightDraft, onPathsChange],
+  );
+
+  const updateSideVfsScheme = useCallback(
+    (side: "left" | "right", nextScheme: VfsSchemeSelector): void => {
+      const cur = side === "left" ? parsedLeft : parsedRight;
+      if (!cur.targetPath) return;
+      const nextUri = formatVfsUri({
+        scheme: nextScheme,
+        targetPath: cur.targetPath,
+        subpath: cur.subpath,
+      });
+      if (side === "left") {
+        setLeftDraft(nextUri);
+        onPathsChange(nextUri, rightDraft.trim());
+      } else {
+        setRightDraft(nextUri);
+        onPathsChange(leftDraft.trim(), nextUri);
+      }
+    },
+    [parsedLeft, parsedRight, leftDraft, rightDraft, onPathsChange],
+  );
+
+  const updateSideSubpathDraft = useCallback(
+    (side: "left" | "right", rawSubpath: string): void => {
+      const cur = side === "left" ? parsedLeft : parsedRight;
+      if (!cur.targetPath) return;
+      const nextUri = formatVfsUri({
+        scheme: cur.scheme,
+        targetPath: cur.targetPath,
+        subpath: rawSubpath,
+      });
+      if (side === "left") setLeftDraft(nextUri);
+      else setRightDraft(nextUri);
+    },
+    [parsedLeft, parsedRight],
+  );
+
+  const renderSideVfsControls = (side: "left" | "right"): React.JSX.Element => {
+    const parsed = side === "left" ? parsedLeft : parsedRight;
+    return (
+      <div
+        data-testid={`v2/folder-vfs-bar-${side}`}
+        className="flex w-full flex-wrap items-center gap-1.5"
+      >
+        <button
+          type="button"
+          data-testid={`v2/folder-browse-archive-${side}`}
+          title={`Browse ${side} archive (.zip, .tar.gz, .tgz) or snapshot (.bcss)`}
+          onClick={() => void handleBrowseArchive(side)}
+          className="v2-btn h-[20px] px-1.5 text-[10px]"
+        >
+          <Archive size={11} />
+          <span>Archive / .bcss</span>
+        </button>
+
+        <select
+          aria-label={`${side} VFS scheme`}
+          data-testid={`v2/folder-vfs-scheme-${side}`}
+          disabled={!parsed.targetPath}
+          value={parsed.scheme}
+          onChange={(e) => updateSideVfsScheme(side, e.target.value as VfsSchemeSelector)}
+          className="v2-mono h-[20px] rounded border border-[var(--v2-border)] bg-[var(--v2-bg)] px-1 text-[10px] text-[var(--v2-fg)] outline-none focus:border-[var(--v2-accent)] disabled:opacity-50"
+        >
+          <option value="auto">auto</option>
+          <option value="file">file://</option>
+          <option value="zip">zip://</option>
+          <option value="tar">tar://</option>
+          <option value="bcss">bcss://</option>
+        </select>
+
+        <input
+          type="text"
+          aria-label={`${side} archive or folder subpath`}
+          data-testid={`v2/folder-subpath-${side}`}
+          disabled={!parsed.targetPath}
+          value={parsed.subpath}
+          placeholder="#subpath (e.g. src/inner)"
+          onChange={(e) => updateSideSubpathDraft(side, e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              onPathsChange(leftDraft.trim(), rightDraft.trim());
+            }
+          }}
+          className="v2-mono h-[20px] min-w-[120px] flex-1 rounded border border-[var(--v2-border)] bg-[var(--v2-bg)] px-1.5 text-[10px] text-[var(--v2-fg)] outline-none focus:border-[var(--v2-accent)] disabled:opacity-50"
+        />
+
+        {parsed.readOnly ? (
+          <span
+            data-testid={`v2/folder-readonly-badge-${side}`}
+            className="rounded border border-[var(--v2-border)] bg-[var(--v2-surface-subtle)] px-1.5 py-0.5 text-[9.5px] font-medium text-[var(--v2-fg-muted)]"
+          >
+            Read-Only VFS
+          </span>
+        ) : null}
+      </div>
+    );
+  };
+
   const runCompare = useCallback(
     async (l: string, r: string): Promise<void> => {
       setLoading(true);
@@ -159,8 +285,11 @@ export default function V2FolderCompare({
   }, [leftPath, rightPath, runCompare]);
 
   const watchedPaths = useMemo(
-    () => [leftDraft.trim(), rightDraft.trim()].filter((p) => p.length > 0),
-    [leftDraft, rightDraft],
+    () =>
+      [parsedLeft, parsedRight]
+        .filter((p) => p.targetPath.length > 0 && !p.readOnly)
+        .map((p) => p.targetPath),
+    [parsedLeft, parsedRight],
   );
   const { changedPaths, dismiss: dismissReload, resetBaseline } = useExternalChangeWatch({
     paths: watchedPaths,
@@ -339,10 +468,12 @@ export default function V2FolderCompare({
         onRightChange={setRightDraft}
         onSubmit={onPathsChange}
         onRefresh={() => void runCompare(leftDraft, rightDraft)}
-        leftPlaceholder="Left folder or archive (.zip/.tar) path…"
-        rightPlaceholder="Right folder or archive (.zip/.tar) path…"
+        leftPlaceholder="Left folder, archive (.zip/.tar.gz), or .bcss#subpath…"
+        rightPlaceholder="Right folder, archive (.zip/.tar.gz), or .bcss#subpath…"
         directory
         splitPct={splitPct}
+        leftMeta={renderSideVfsControls("left")}
+        rightMeta={renderSideVfsControls("right")}
       />
 
       {/* P2 Dedicated Folder Toolbar: Expand/Collapse, Select, Inline File Filters */}
@@ -451,8 +582,14 @@ export default function V2FolderCompare({
             {selectedEntry.left !== null ? (
               <button
                 type="button"
+                disabled={parsedLeft.readOnly || parsedRight.readOnly}
+                title={
+                  parsedLeft.readOnly || parsedRight.readOnly
+                    ? "Copy unavailable on read-only archive/snapshot VFS"
+                    : undefined
+                }
                 onClick={() => void handleCopyEntry(selectedEntry, "leftToRight")}
-                className="v2-btn h-[21px] px-2 text-[11px]"
+                className="v2-btn h-[21px] px-2 text-[11px] disabled:opacity-45"
               >
                 Copy to Right <ArrowRight size={11} />
               </button>
@@ -460,8 +597,14 @@ export default function V2FolderCompare({
             {selectedEntry.right !== null ? (
               <button
                 type="button"
+                disabled={parsedLeft.readOnly || parsedRight.readOnly}
+                title={
+                  parsedLeft.readOnly || parsedRight.readOnly
+                    ? "Copy unavailable on read-only archive/snapshot VFS"
+                    : undefined
+                }
                 onClick={() => void handleCopyEntry(selectedEntry, "rightToLeft")}
-                className="v2-btn h-[21px] px-2 text-[11px]"
+                className="v2-btn h-[21px] px-2 text-[11px] disabled:opacity-45"
               >
                 <ArrowLeft size={11} /> Copy to Left
               </button>
@@ -469,8 +612,10 @@ export default function V2FolderCompare({
             {selectedEntry.left !== null ? (
               <button
                 type="button"
+                disabled={parsedLeft.readOnly}
+                title={parsedLeft.readOnly ? "Delete unavailable on read-only archive/snapshot VFS" : undefined}
                 onClick={() => void handleDeleteEntry(selectedEntry, "left")}
-                className="v2-btn h-[21px] px-2 text-[11px] text-[var(--v2-del-fg)]"
+                className="v2-btn h-[21px] px-2 text-[11px] text-[var(--v2-del-fg)] disabled:opacity-45"
               >
                 <Trash2 size={11} /> Delete L
               </button>
@@ -478,8 +623,10 @@ export default function V2FolderCompare({
             {selectedEntry.right !== null ? (
               <button
                 type="button"
+                disabled={parsedRight.readOnly}
+                title={parsedRight.readOnly ? "Delete unavailable on read-only archive/snapshot VFS" : undefined}
                 onClick={() => void handleDeleteEntry(selectedEntry, "right")}
-                className="v2-btn h-[21px] px-2 text-[11px] text-[var(--v2-del-fg)]"
+                className="v2-btn h-[21px] px-2 text-[11px] text-[var(--v2-del-fg)] disabled:opacity-45"
               >
                 <Trash2 size={11} /> Delete R
               </button>
@@ -540,8 +687,8 @@ export default function V2FolderCompare({
                 onDoubleClick={() => {
                   if (!entry.isDir && leftDraft && rightDraft) {
                     onOpenTextPair(
-                      `${leftDraft.replace(/\/$/, "")}/${entry.relPath}`,
-                      `${rightDraft.replace(/\/$/, "")}/${entry.relPath}`,
+                      joinVfsChildUri(leftDraft, entry.relPath),
+                      joinVfsChildUri(rightDraft, entry.relPath),
                       name,
                     );
                   }
@@ -665,7 +812,7 @@ export default function V2FolderCompare({
           className="fixed z-50 min-w-[190px] rounded-[7px] border border-[var(--v2-border)] bg-[var(--v2-chrome-elevated)] py-1 text-[12px] shadow-lg"
           onClick={(e) => e.stopPropagation()}
         >
-          {contextMenu.entry.left !== null ? (
+          {contextMenu.entry.left !== null && !parsedLeft.readOnly && !parsedRight.readOnly ? (
             <button
               type="button"
               onClick={() => void handleCopyEntry(contextMenu.entry, "leftToRight")}
@@ -674,7 +821,7 @@ export default function V2FolderCompare({
               <span>Copy to Right →</span>
             </button>
           ) : null}
-          {contextMenu.entry.right !== null ? (
+          {contextMenu.entry.right !== null && !parsedLeft.readOnly && !parsedRight.readOnly ? (
             <button
               type="button"
               onClick={() => void handleCopyEntry(contextMenu.entry, "rightToLeft")}
@@ -691,8 +838,8 @@ export default function V2FolderCompare({
                 const nm = e.relPath.split("/").pop() ?? e.relPath;
                 setContextMenu(null);
                 onOpenTextPair(
-                  `${leftDraft.replace(/\/$/, "")}/${e.relPath}`,
-                  `${rightDraft.replace(/\/$/, "")}/${e.relPath}`,
+                  joinVfsChildUri(leftDraft, e.relPath),
+                  joinVfsChildUri(rightDraft, e.relPath),
                   nm,
                 );
               }}
@@ -701,7 +848,7 @@ export default function V2FolderCompare({
               <span>Open in Text Compare</span>
             </button>
           ) : null}
-          {contextMenu.entry.left !== null ? (
+          {contextMenu.entry.left !== null && !parsedLeft.readOnly ? (
             <button
               type="button"
               onClick={() => void handleDeleteEntry(contextMenu.entry, "left")}
@@ -710,7 +857,7 @@ export default function V2FolderCompare({
               <span>Delete Left</span>
             </button>
           ) : null}
-          {contextMenu.entry.right !== null ? (
+          {contextMenu.entry.right !== null && !parsedRight.readOnly ? (
             <button
               type="button"
               onClick={() => void handleDeleteEntry(contextMenu.entry, "right")}
