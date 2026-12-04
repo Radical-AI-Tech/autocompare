@@ -3,7 +3,10 @@
 //! Subcommands:
 //! - `layers`: verifies strict layering rules (lower crates never depend on higher crates)
 //! - `secrets`: scans the repository tree for accidentally committed tokens and private keys
-//! - `wasm`: verifies L0 crates compile to wasm32-unknown-unknown
+//! - `wasm [--bindgen] [--out-dir <dir>]`: verifies `wasm32-unknown-unknown` compilation + clippy,
+//!   and optionally runs the `wasm-bindgen` Dedicated Worker artifact build
+//! - `wasm-bindgen [--out-dir <dir>]`: builds `autocompare-store-redb` for `wasm32-unknown-unknown`
+//!   and emits ES module JS + `.wasm` bindings via `wasm-bindgen`
 //! - `check-parity`: runs the deterministic parity harness round
 //! - `ci`: runs all verification checks
 
@@ -13,41 +16,143 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+/// Workspace crates verified against `wasm32-unknown-unknown` on every CI run.
+const WASM_CHECK_CRATES: &[&str] = &[
+    "autocompare-evidence",
+    "autocompare-store-api",
+    "autocompare-comparator-api",
+    "autocompare-grammar-api",
+    "autocompare-vfs-api",
+    "autocompare-format-api",
+    "autocompare-store-redb",
+];
+
+/// Default output directory where Vite serves prebuilt Wasm worker assets at `/wasm/*`.
+const DEFAULT_WASM_OUT_DIR: &str = "apps/desktop/public/wasm";
+
+/// Release `.wasm` artifact path produced by `cargo build --target wasm32-unknown-unknown --release -p autocompare-store-redb`.
+const STORE_REDB_RELEASE_WASM: &str =
+    "target/wasm32-unknown-unknown/release/autocompare_store_redb.wasm";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WasmOptions {
+    run_bindgen: bool,
+    optimize: bool,
+    out_dir: PathBuf,
+}
+
+impl Default for WasmOptions {
+    fn default() -> Self {
+        Self {
+            run_bindgen: false,
+            optimize: false,
+            out_dir: PathBuf::from(DEFAULT_WASM_OUT_DIR),
+        }
+    }
+}
+
+fn parse_wasm_args<I, S>(args: I, default_bindgen: bool) -> Result<WasmOptions, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut opts = WasmOptions {
+        run_bindgen: default_bindgen,
+        ..WasmOptions::default()
+    };
+    let mut iter = args.into_iter();
+    while let Some(raw) = iter.next() {
+        let arg = raw.as_ref();
+        match arg {
+            "--bindgen" => opts.run_bindgen = true,
+            "--optimize" | "--release-opt" => opts.optimize = true,
+            "--out-dir" => {
+                let next = iter
+                    .next()
+                    .ok_or_else(|| "missing path argument after '--out-dir'".to_string())?;
+                let val = next.as_ref().trim();
+                if val.is_empty() {
+                    return Err("'--out-dir' path must not be empty".to_string());
+                }
+                opts.out_dir = PathBuf::from(val);
+            }
+            other if other.starts_with("--out-dir=") => {
+                let val = other.trim_start_matches("--out-dir=").trim();
+                if val.is_empty() {
+                    return Err("'--out-dir' path must not be empty".to_string());
+                }
+                opts.out_dir = PathBuf::from(val);
+            }
+            other => {
+                return Err(format!(
+                    "unknown wasm flag '{other}' (supported: --bindgen, --out-dir <dir>, --optimize)"
+                ));
+            }
+        }
+    }
+    Ok(opts)
+}
+
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let cmd = match args.next() {
         Some(c) => c,
         None => {
-            eprintln!("usage: cargo run -p xtask -- <layers|secrets|wasm|check-parity|ci>");
+            eprintln!(
+                "usage: cargo run -p xtask -- <layers|secrets|wasm|wasm-bindgen|check-parity|ci>"
+            );
             return ExitCode::from(1);
         }
     };
 
+    let rest: Vec<String> = args.collect();
+
     match cmd.as_str() {
         "layers" => cmd_layers(),
         "secrets" => cmd_secrets(),
-        "wasm" => cmd_wasm(),
+        "wasm" => match parse_wasm_args(&rest, false) {
+            Ok(opts) => cmd_wasm(&opts),
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                ExitCode::from(1)
+            }
+        },
+        "wasm-bindgen" => match parse_wasm_args(&rest, true) {
+            Ok(opts) => cmd_wasm_bindgen(&opts),
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                ExitCode::from(1)
+            }
+        },
         "check-parity" => cmd_check_parity(),
         "ci" => cmd_ci(),
         other => {
             eprintln!("unknown subcommand: {other}");
-            eprintln!("available subcommands: layers, secrets, wasm, check-parity, ci");
+            eprintln!(
+                "available subcommands: layers, secrets, wasm, wasm-bindgen, check-parity, ci"
+            );
             ExitCode::from(1)
         }
     }
 }
 
-/// Identifies the layer of a crate according to PLAN.md section 3.1:
-/// - L0: autocompare-evidence, autocompare-diff
+/// Identifies the layer of a crate according to PLAN.md section 3.1 + plugin architecture:
+/// - L0: autocompare-evidence, autocompare-diff, autocompare-store-api, autocompare-comparator-api
 /// - L1: autocompare-vfs, autocompare-sessions, autocompare-reports
-/// - L2: autocompare-compare
-/// - L3: autocompare-cli, autocompare-desktop
+/// - L2: autocompare-compare, autocompare-store-redb (concrete backend plugins)
+/// - L3: autocompare-cli, autocompare-server, autocompare-desktop (host entrypoints)
 fn crate_layer(name: &str) -> Option<u8> {
     match name {
-        "autocompare-evidence" | "autocompare-diff" => Some(0),
+        "autocompare-evidence"
+        | "autocompare-diff"
+        | "autocompare-store-api"
+        | "autocompare-comparator-api"
+        | "autocompare-grammar-api"
+        | "autocompare-vfs-api"
+        | "autocompare-format-api" => Some(0),
         "autocompare-vfs" | "autocompare-sessions" | "autocompare-reports" => Some(1),
-        "autocompare-compare" => Some(2),
-        "autocompare-cli" | "autocompare-desktop" => Some(3),
+        "autocompare-compare" | "autocompare-store-redb" => Some(2),
+        "autocompare-cli" | "autocompare-server" | "autocompare-desktop" => Some(3),
         _ => None,
     }
 }
@@ -103,6 +208,13 @@ fn cmd_layers() -> ExitCode {
             if dep == "egui" || dep == "eframe" || dep == "rfd" {
                 violations.push(format!(
                     "legacy UI dependency '{dep}' forbidden in crate '{this_crate}' (layer {this_layer})"
+                ));
+            }
+
+            // Concrete storage plugins may only be wired at L3 host entrypoints
+            if dep == "autocompare-store-redb" && this_layer < 3 {
+                violations.push(format!(
+                    "plugin boundary violation: non-host crate '{this_crate}' (L{this_layer}) depends directly on concrete plugin '{dep}'; depend on 'autocompare-store-api' instead"
                 ));
             }
 
@@ -176,6 +288,27 @@ fn extract_dependencies(cargo_toml: &str) -> Vec<String> {
     deps
 }
 
+/// Reads the locked version of `pkg_name` from `Cargo.lock` content.
+fn extract_locked_package_version(cargo_lock: &str, pkg_name: &str) -> Option<String> {
+    let target_line = format!("name = \"{pkg_name}\"");
+    let mut matched_pkg = false;
+    for line in cargo_lock.lines() {
+        let trimmed = line.trim();
+        if trimmed == "[[package]]" {
+            matched_pkg = false;
+            continue;
+        }
+        if trimmed == target_line {
+            matched_pkg = true;
+            continue;
+        }
+        if matched_pkg && let Some(rest) = trimmed.strip_prefix("version = ") {
+            return Some(rest.trim().trim_matches('"').to_string());
+        }
+    }
+    None
+}
+
 fn cmd_secrets() -> ExitCode {
     let mut findings = Vec::new();
     let root = Path::new(".");
@@ -211,10 +344,12 @@ fn scan_dir_for_secrets(dir: &Path, findings: &mut Vec<(PathBuf, usize, String)>
         if name_str.starts_with('.')
             || name_str == "target"
             || name_str == "node_modules"
+            || name_str == "wasm"
             || name_str.ends_with(".bak")
             || name_str.ends_with(".png")
             || name_str.ends_with(".wav")
             || name_str.ends_with(".bin")
+            || name_str.ends_with(".wasm")
         {
             continue;
         }
@@ -289,39 +424,235 @@ fn has_long_prefixed_token(line: &str, prefix: &str) -> bool {
     false
 }
 
-fn cmd_wasm() -> ExitCode {
-    println!("checking wasm32-unknown-unknown target for L0 crates...");
-    let mut cmd = Command::new("cargo");
-    cmd.args([
-        "check",
-        "--target",
-        "wasm32-unknown-unknown",
-        "-p",
-        "autocompare-evidence",
-    ]);
-
+fn with_cargo_bin_path(cmd: &mut Command) {
     if let Ok(home) = std::env::var("HOME") {
         let cargo_bin = format!("{home}/.cargo/bin");
         if let Ok(path) = std::env::var("PATH") {
             cmd.env("PATH", format!("{cargo_bin}:{path}"));
         }
     }
+}
 
-    let status = cmd.status();
-    match status {
-        Ok(s) if s.success() => {
-            println!("wasm: ok");
-            ExitCode::SUCCESS
-        }
+fn wasm_check_cargo_args(subcmd: &str) -> Vec<String> {
+    let mut args = vec![
+        subcmd.to_string(),
+        "--target".to_string(),
+        "wasm32-unknown-unknown".to_string(),
+    ];
+    for pkg in WASM_CHECK_CRATES {
+        args.push("-p".to_string());
+        args.push((*pkg).to_string());
+    }
+    if subcmd == "clippy" {
+        args.push("--".to_string());
+        args.push("-D".to_string());
+        args.push("warnings".to_string());
+    }
+    args
+}
+
+fn wasm_bindgen_cli_args(wasm_input: &Path, out_dir: &Path) -> Vec<String> {
+    vec![
+        "--target".to_string(),
+        "web".to_string(),
+        "--out-dir".to_string(),
+        out_dir.to_string_lossy().to_string(),
+        "--out-name".to_string(),
+        "autocompare_store_redb".to_string(),
+        wasm_input.to_string_lossy().to_string(),
+    ]
+}
+
+fn cmd_wasm(opts: &WasmOptions) -> ExitCode {
+    println!(
+        "checking wasm32-unknown-unknown target + clippy for {} crates...",
+        WASM_CHECK_CRATES.len()
+    );
+
+    let check_args = wasm_check_cargo_args("check");
+    let mut check_cmd = Command::new("cargo");
+    check_cmd.args(&check_args);
+    with_cargo_bin_path(&mut check_cmd);
+
+    match check_cmd.status() {
+        Ok(s) if s.success() => {}
         Ok(s) => {
-            eprintln!("wasm check failed with exit code: {s}");
-            ExitCode::from(1)
+            eprintln!(
+                "wasm cargo check failed with exit code: {s}\n\
+                 hint: install target via `rustup target add wasm32-unknown-unknown`"
+            );
+            return ExitCode::from(1);
         }
         Err(err) => {
             eprintln!("failed to execute cargo check: {err}");
-            ExitCode::from(1)
+            return ExitCode::from(1);
         }
     }
+
+    let clippy_args = wasm_check_cargo_args("clippy");
+    let mut clippy_cmd = Command::new("cargo");
+    clippy_cmd.args(&clippy_args);
+    with_cargo_bin_path(&mut clippy_cmd);
+
+    match clippy_cmd.status() {
+        Ok(s) if s.success() => {}
+        Ok(s) => {
+            eprintln!("wasm cargo clippy failed with exit code: {s}");
+            return ExitCode::from(1);
+        }
+        Err(err) => {
+            eprintln!("failed to execute cargo clippy: {err}");
+            return ExitCode::from(1);
+        }
+    }
+
+    if opts.run_bindgen {
+        return cmd_wasm_bindgen(opts);
+    }
+
+    println!("wasm: ok");
+    ExitCode::SUCCESS
+}
+
+fn locked_wasm_bindgen_version_hint() -> String {
+    fs::read_to_string("Cargo.lock")
+        .ok()
+        .and_then(|s| extract_locked_package_version(&s, "wasm-bindgen"))
+        .unwrap_or_else(|| "0.2.130".to_string())
+}
+
+fn cmd_wasm_bindgen(opts: &WasmOptions) -> ExitCode {
+    let locked_ver = locked_wasm_bindgen_version_hint();
+    println!(
+        "building autocompare-store-redb (wasm32-unknown-unknown release) + wasm-bindgen (locked {locked_ver})..."
+    );
+
+    let mut build_cmd = Command::new("cargo");
+    build_cmd.args([
+        "build",
+        "--target",
+        "wasm32-unknown-unknown",
+        "--release",
+        "-p",
+        "autocompare-store-redb",
+    ]);
+    with_cargo_bin_path(&mut build_cmd);
+
+    match build_cmd.status() {
+        Ok(s) if s.success() => {}
+        Ok(s) => {
+            eprintln!(
+                "cargo build --target wasm32-unknown-unknown failed with exit code: {s}\n\
+                 hint: install target via `rustup target add wasm32-unknown-unknown`"
+            );
+            return ExitCode::from(1);
+        }
+        Err(err) => {
+            eprintln!("failed to execute cargo build: {err}");
+            return ExitCode::from(1);
+        }
+    }
+
+    let wasm_path = Path::new(STORE_REDB_RELEASE_WASM);
+    let wasm_meta = match fs::metadata(wasm_path) {
+        Ok(m) if m.len() > 0 => m,
+        Ok(_) => {
+            eprintln!("error: {} is empty (0 bytes)", wasm_path.display());
+            return ExitCode::from(1);
+        }
+        Err(err) => {
+            eprintln!(
+                "error: expected cdylib artifact '{}' not found: {err}",
+                wasm_path.display()
+            );
+            return ExitCode::from(1);
+        }
+    };
+    println!(
+        "compiled {} ({} bytes)",
+        wasm_path.display(),
+        wasm_meta.len()
+    );
+
+    if let Err(err) = fs::create_dir_all(&opts.out_dir) {
+        eprintln!(
+            "error: failed to create output directory '{}': {err}",
+            opts.out_dir.display()
+        );
+        return ExitCode::from(1);
+    }
+
+    let bindgen_args = wasm_bindgen_cli_args(wasm_path, &opts.out_dir);
+    let mut bindgen_cmd = Command::new("wasm-bindgen");
+    bindgen_cmd.args(&bindgen_args);
+    with_cargo_bin_path(&mut bindgen_cmd);
+
+    match bindgen_cmd.status() {
+        Ok(s) if s.success() => {}
+        Ok(s) => {
+            eprintln!(
+                "wasm-bindgen failed with exit code: {s}\n\
+                 hint: install matching CLI via `cargo install wasm-bindgen-cli --version {locked_ver} --locked`"
+            );
+            return ExitCode::from(1);
+        }
+        Err(err) => {
+            eprintln!(
+                "failed to execute `wasm-bindgen`: {err}\n\
+                 hint: install matching CLI via `cargo install wasm-bindgen-cli --version {locked_ver} --locked`"
+            );
+            return ExitCode::from(1);
+        }
+    }
+
+    let out_js = opts.out_dir.join("autocompare_store_redb.js");
+    let out_wasm = opts.out_dir.join("autocompare_store_redb_bg.wasm");
+
+    if opts.optimize {
+        let mut opt_cmd = Command::new("wasm-opt");
+        opt_cmd.args([
+            "-Oz",
+            "-o",
+            &out_wasm.to_string_lossy(),
+            &out_wasm.to_string_lossy(),
+        ]);
+        with_cargo_bin_path(&mut opt_cmd);
+        match opt_cmd.status() {
+            Ok(s) if s.success() => println!("wasm-opt -Oz applied to {}", out_wasm.display()),
+            Ok(s) => eprintln!("warning: wasm-opt exited with {s}; keeping unoptimized .wasm"),
+            Err(_) => eprintln!("note: wasm-opt not found on PATH; skipping size pass"),
+        }
+    }
+
+    let js_len = match fs::metadata(&out_js) {
+        Ok(m) if m.len() > 0 => m.len(),
+        _ => {
+            eprintln!(
+                "error: wasm-bindgen did not emit non-empty '{}'",
+                out_js.display()
+            );
+            return ExitCode::from(1);
+        }
+    };
+    let bg_wasm_len = match fs::metadata(&out_wasm) {
+        Ok(m) if m.len() > 0 => m.len(),
+        _ => {
+            eprintln!(
+                "error: wasm-bindgen did not emit non-empty '{}'",
+                out_wasm.display()
+            );
+            return ExitCode::from(1);
+        }
+    };
+
+    println!(
+        "wasm-bindgen: ok ({} = {} B, {} = {} B)",
+        out_js.display(),
+        js_len,
+        out_wasm.display(),
+        bg_wasm_len
+    );
+    ExitCode::SUCCESS
 }
 
 fn cmd_check_parity() -> ExitCode {
@@ -348,7 +679,7 @@ fn cmd_ci() -> ExitCode {
     if cmd_secrets() != ExitCode::SUCCESS {
         return ExitCode::from(1);
     }
-    if cmd_wasm() != ExitCode::SUCCESS {
+    if cmd_wasm(&WasmOptions::default()) != ExitCode::SUCCESS {
         return ExitCode::from(1);
     }
     println!("ci: ok");
@@ -363,9 +694,16 @@ mod tests {
     fn test_crate_layer_mapping() {
         assert_eq!(crate_layer("autocompare-evidence"), Some(0));
         assert_eq!(crate_layer("autocompare-diff"), Some(0));
+        assert_eq!(crate_layer("autocompare-store-api"), Some(0));
+        assert_eq!(crate_layer("autocompare-comparator-api"), Some(0));
+        assert_eq!(crate_layer("autocompare-grammar-api"), Some(0));
+        assert_eq!(crate_layer("autocompare-vfs-api"), Some(0));
+        assert_eq!(crate_layer("autocompare-format-api"), Some(0));
         assert_eq!(crate_layer("autocompare-vfs"), Some(1));
         assert_eq!(crate_layer("autocompare-compare"), Some(2));
+        assert_eq!(crate_layer("autocompare-store-redb"), Some(2));
         assert_eq!(crate_layer("autocompare-cli"), Some(3));
+        assert_eq!(crate_layer("autocompare-server"), Some(3));
         assert_eq!(crate_layer("autocompare-desktop"), Some(3));
         assert_eq!(crate_layer("autocompare-gui"), None);
         assert_eq!(crate_layer("unknown-crate"), None);
@@ -381,6 +719,66 @@ version = "0.1.0"
         assert_eq!(
             extract_package_name(manifest),
             Some("autocompare-test".to_string())
+        );
+    }
+
+    #[test]
+    fn test_extract_locked_package_version() {
+        let lock_sample = r#"
+[[package]]
+name = "wasm-bindgen-shared"
+version = "0.2.130"
+
+[[package]]
+name = "wasm-bindgen"
+version = "0.2.130"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+"#;
+        assert_eq!(
+            extract_locked_package_version(lock_sample, "wasm-bindgen"),
+            Some("0.2.130".to_string())
+        );
+        assert_eq!(
+            extract_locked_package_version(lock_sample, "missing-pkg"),
+            None
+        );
+    }
+
+    #[test]
+    fn test_parse_wasm_args_and_command_builders() {
+        let opts = parse_wasm_args(["--bindgen", "--out-dir", "dist/wasm", "--optimize"], false)
+            .unwrap_or_default();
+        assert!(opts.run_bindgen);
+        assert!(opts.optimize);
+        assert_eq!(opts.out_dir, PathBuf::from("dist/wasm"));
+
+        let eq_opts = parse_wasm_args(["--out-dir=custom/out"], true).unwrap_or_default();
+        assert!(eq_opts.run_bindgen);
+        assert_eq!(eq_opts.out_dir, PathBuf::from("custom/out"));
+
+        assert!(parse_wasm_args(["--unknown"], false).is_err());
+        assert!(parse_wasm_args(["--out-dir"], false).is_err());
+
+        let clippy_args = wasm_check_cargo_args("clippy");
+        assert!(clippy_args.contains(&"wasm32-unknown-unknown".to_string()));
+        assert!(clippy_args.contains(&"autocompare-store-redb".to_string()));
+        assert!(clippy_args.contains(&"-D".to_string()));
+
+        let bg_args = wasm_bindgen_cli_args(
+            Path::new("target/wasm32-unknown-unknown/release/autocompare_store_redb.wasm"),
+            Path::new("apps/desktop/public/wasm"),
+        );
+        assert_eq!(
+            bg_args,
+            vec![
+                "--target",
+                "web",
+                "--out-dir",
+                "apps/desktop/public/wasm",
+                "--out-name",
+                "autocompare_store_redb",
+                "target/wasm32-unknown-unknown/release/autocompare_store_redb.wasm",
+            ]
         );
     }
 

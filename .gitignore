@@ -9,6 +9,7 @@ GATES.md
 .tmp-waves/
 node_modules/
 dist/
+apps/desktop/public/wasm/
 apps/desktop/pnpm-lock.yaml
 apps/desktop/pnpm-workspace.yaml
 

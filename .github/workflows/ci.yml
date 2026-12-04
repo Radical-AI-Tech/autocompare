@@ -18,14 +18,71 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - uses: swatinem/rust-cache@v2
       - name: Install GUI system dependencies (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+      - name: Verify architecture layers & secret hygiene
+        run: |
+          cargo run -p xtask -- layers
+          cargo run -p xtask -- secrets
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      - name: Verify desktop minimal build without default store-redb feature
+        run: cargo test -p autocompare-desktop --no-default-features
+
+  wasm:
+    name: wasm32-unknown-unknown & wasm-bindgen
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
+      - uses: swatinem/rust-cache@v2
+      - name: Resolve locked wasm-bindgen version from Cargo.lock
+        id: wb_ver
+        run: |
+          VER="$(awk '/^name = "wasm-bindgen"$/{getline; gsub(/"/, "", $3); print $3; exit}' Cargo.lock)"
+          if [ -z "$VER" ]; then
+            echo "error: wasm-bindgen version not found in Cargo.lock" >&2
+            exit 1
+          fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+      - name: Cache wasm-bindgen-cli binary
+        id: cache_wb
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/wasm-bindgen
+          key: wasm-bindgen-cli-${{ runner.os }}-${{ steps.wb_ver.outputs.version }}
+      - name: Install exact wasm-bindgen-cli (${{ steps.wb_ver.outputs.version }})
+        if: steps.cache_wb.outputs.cache-hit != 'true'
+        run: cargo install wasm-bindgen-cli --version "${{ steps.wb_ver.outputs.version }}" --locked
+      - name: Run wasm32-unknown-unknown check, clippy & wasm-bindgen pipeline
+        run: cargo run -p xtask -- wasm --bindgen --out-dir apps/desktop/public/wasm
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+      - name: Build desktop frontend with staged Wasm OPFS bundle
+        working-directory: apps/desktop
+        run: |
+          npm ci --no-audit --no-fund
+          npm test
+          npm run build
+          test -s dist/wasm/autocompare_store_redb.js
+          test -s dist/wasm/autocompare_store_redb_bg.wasm
+      - name: Upload Wasm OPFS worker bindings
+        uses: actions/upload-artifact@v4
+        with:
+          name: autocompare-store-redb-wasm
+          path: apps/desktop/public/wasm/
+          if-no-files-found: error
 
   frontend:
     runs-on: ubuntu-latest
