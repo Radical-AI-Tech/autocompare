@@ -17,7 +17,7 @@ use autocompare_comparator_api::{ComparatorRegistry, CompareRequest, CompareVerd
 use autocompare_compare::{
     FolderOptions, SyncDirection, SyncOptions, TableOptions, TextOptions,
     compare_folder_uris_with_vfs, compare_table_files, compare_text_uris_with_vfs_and_formats,
-    default_comparator_registry, plan_sync, read_vfs_or_local_file_bytes,
+    default_comparator_registry, plan_sync, read_vfs_or_local_file_bytes, save_formats_toml_file,
 };
 use autocompare_diff::{Op, default_grammar_registry};
 use autocompare_format_api::FormatPluginRegistry;
@@ -166,6 +166,52 @@ fn grammar_descriptor_json(d: GrammarDescriptor) -> Value {
     })
 }
 
+fn format_descriptors_json(reg: &FormatPluginRegistry) -> Vec<Value> {
+    reg.descriptors()
+        .into_iter()
+        .map(|d| {
+            json!({
+                "id": d.id,
+                "name": d.name,
+                "extensions": d.extensions,
+                "kind": d.kind.as_str(),
+                "grammarPreset": d.grammar_preset,
+                "readOnly": d.read_only,
+                "priority": d.priority,
+            })
+        })
+        .collect()
+}
+
+fn req_toml_str(params: &Value) -> Result<&str, String> {
+    params
+        .get("toml")
+        .or_else(|| params.get("tomlText"))
+        .or_else(|| params.get("toml_text"))
+        .or_else(|| params.get("content"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing string parameter 'toml'".to_string())
+}
+
+/// Persists `autocompare.formats.toml` and hot-reloads the live [`crate::ServerConfig`] format registry.
+///
+/// # Errors
+///
+/// Returns an error message if `toml` is missing, malformed, or cannot be written.
+pub(crate) fn dispatch_format_save_config_on_server(
+    cfg: &crate::ServerConfig,
+    params: &Value,
+) -> Result<Value, String> {
+    let toml = req_toml_str(params)?;
+    let (rules_saved, reloaded, warnings) = cfg.save_and_reload_formats_toml(toml)?;
+    Ok(json!({
+        "configPath": cfg.format_config_path().display().to_string(),
+        "rulesSaved": rules_saved,
+        "formats": format_descriptors_json(&reloaded),
+        "warnings": warnings,
+    }))
+}
+
 /// Dispatches an RPC command using injected [`StorageBackend`], [`ComparatorRegistry`],
 /// and [`GrammarRegistry`] plugins alongside default VFS and format plugin registries.
 ///
@@ -249,24 +295,7 @@ pub fn dispatch_rpc_with_registries(
             let content = String::from_utf8_lossy(&bytes).into_owned();
             Ok(json!({ "path": path, "logical_path": logical_path, "content": content }))
         }
-        "format_list" => {
-            let list: Vec<Value> = formats
-                .descriptors()
-                .into_iter()
-                .map(|d| {
-                    json!({
-                        "id": d.id,
-                        "name": d.name,
-                        "extensions": d.extensions,
-                        "kind": d.kind.as_str(),
-                        "grammarPreset": d.grammar_preset,
-                        "readOnly": d.read_only,
-                        "priority": d.priority,
-                    })
-                })
-                .collect();
-            Ok(Value::Array(list))
-        }
+        "format_list" => Ok(Value::Array(format_descriptors_json(formats))),
         "format_convert" => {
             let path = req_str(params, "path")?;
             let content = req_str(params, "content")?;
@@ -281,6 +310,27 @@ pub fn dispatch_rpc_with_registries(
                 })),
                 Err(e) => Err(e.to_string()),
             }
+        }
+        "format_save_config" => {
+            let toml = req_toml_str(params)?;
+            let data_dir = crate::default_server_data_dir();
+            let target_path = params
+                .get("configPath")
+                .or_else(|| params.get("config_path"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| crate::default_server_format_config_path(&data_dir));
+            let rules_saved = save_formats_toml_file(&target_path, toml)?;
+            let (reloaded, warnings) =
+                crate::reload_server_format_registry(formats, &data_dir, &target_path);
+            Ok(json!({
+                "configPath": target_path.display().to_string(),
+                "rulesSaved": rules_saved,
+                "formats": format_descriptors_json(&reloaded),
+                "warnings": warnings,
+            }))
         }
         "compare_text" => {
             let left = req_str(params, "left")?;

@@ -1281,9 +1281,10 @@ pub fn text_compare(
     convertFormat: Option<bool>,
     convert_format: Option<bool>,
 ) -> Result<TextCompareDto, String> {
+    let formats = state.formats();
     text_compare_in(
         state.vfs(),
-        state.formats(),
+        &formats,
         left,
         right,
         ignoreWhitespace,

@@ -1,8 +1,9 @@
 //! Pure HTTP/1.1 request parser and router for `autocompare-server`.
 //!
 //! Operates on generic `Read`/`Write` streams so routing, token verification,
-//! static asset serving, [`StorageBackend`], [`ComparatorRegistry`], and
-//! [`GrammarRegistry`] RPC dispatch are unit-testable in memory without binding sockets.
+//! static asset serving, [`StorageBackend`], [`ComparatorRegistry`],
+//! [`GrammarRegistry`], [`VfsPluginRegistry`], and hot-reloadable
+//! [`FormatPluginRegistry`] RPC dispatch are unit-testable in memory.
 
 #![forbid(unsafe_code)]
 
@@ -11,10 +12,13 @@ use std::fmt;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use autocompare_comparator_api::ComparatorRegistry;
-use autocompare_compare::default_comparator_registry;
+use autocompare_compare::{
+    FORMATS_TOML_FILENAME, default_comparator_registry, default_format_plugin_registry,
+    save_formats_toml_file,
+};
 use autocompare_diff::default_grammar_registry;
 use autocompare_format_api::FormatPluginRegistry;
 use autocompare_grammar_api::GrammarRegistry;
@@ -23,7 +27,10 @@ use autocompare_vfs::default_vfs_plugin_registry;
 use autocompare_vfs_api::VfsPluginRegistry;
 use serde_json::json;
 
-use crate::rpc::{MAX_RPC_BODY_BYTES, RpcRequest, RpcResponse, dispatch_rpc_with_registries};
+use crate::rpc::{
+    MAX_RPC_BODY_BYTES, RpcRequest, RpcResponse, dispatch_format_save_config_on_server,
+    dispatch_rpc_with_registries,
+};
 
 /// Cloneable, `Debug`-friendly handle wrapping an injected `Box<dyn StorageBackend>`.
 #[derive(Clone)]
@@ -55,6 +62,49 @@ impl fmt::Debug for SharedStore {
     }
 }
 
+/// Thread-safe, hot-reloadable handle wrapping a [`FormatPluginRegistry`] across server threads.
+#[derive(Clone)]
+pub struct SharedFormatRegistry(Arc<RwLock<FormatPluginRegistry>>);
+
+impl SharedFormatRegistry {
+    /// Wraps a [`FormatPluginRegistry`] into a shareable, hot-reloadable handle.
+    #[must_use]
+    pub fn from_registry(reg: FormatPluginRegistry) -> Self {
+        Self(Arc::new(RwLock::new(reg)))
+    }
+
+    /// Returns a lock-free `Arc`-cloned snapshot of the active [`FormatPluginRegistry`].
+    #[must_use]
+    pub fn snapshot(&self) -> FormatPluginRegistry {
+        match self.0.read() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// Replaces the active [`FormatPluginRegistry`] atomically across all HTTP worker threads.
+    pub fn replace(&self, next: FormatPluginRegistry) {
+        match self.0.write() {
+            Ok(mut guard) => *guard = next,
+            Err(poisoned) => *poisoned.into_inner() = next,
+        }
+    }
+}
+
+impl Default for SharedFormatRegistry {
+    fn default() -> Self {
+        Self::from_registry(default_format_plugin_registry())
+    }
+}
+
+impl fmt::Debug for SharedFormatRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SharedFormatRegistry")
+            .field("len", &self.snapshot().len())
+            .finish()
+    }
+}
+
 /// Configuration and builder for the local AutoCompare HTTP RPC server.
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -74,14 +124,28 @@ pub struct ServerConfig {
     pub grammars: GrammarRegistry,
     /// Injected [`VfsPluginRegistry`] (`default_vfs_plugin_registry()` by default).
     pub vfs: VfsPluginRegistry,
-    /// Injected [`FormatPluginRegistry`] (`default_format_plugin_registry()` by default).
-    pub formats: FormatPluginRegistry,
+    /// Active server data directory used during format config discovery.
+    pub data_dir: PathBuf,
+    /// Target `autocompare.formats.toml` path written by `format_save_config`.
+    pub format_config_path: PathBuf,
+    /// Baseline compile-time [`FormatPluginRegistry`] preserved across TOML hot-reloads.
+    pub base_formats: FormatPluginRegistry,
+    /// Hot-reloadable [`FormatPluginRegistry`] shared across HTTP requests.
+    pub formats: SharedFormatRegistry,
 }
 
 impl ServerConfig {
     /// Creates a new server configuration with an in-memory default store and built-in plugins.
     #[must_use]
     pub fn new(host: impl Into<String>, port: u16, token: impl Into<String>) -> Self {
+        let data_dir = crate::default_server_data_dir();
+        let format_config_path = crate::default_server_format_config_path(&data_dir);
+        let base_formats = default_format_plugin_registry();
+        let (loaded_formats, warnings) =
+            crate::reload_server_format_registry(&base_formats, &data_dir, &format_config_path);
+        for warning in warnings {
+            eprintln!("server: format config warning: {warning}");
+        }
         Self {
             host: host.into(),
             port,
@@ -91,7 +155,10 @@ impl ServerConfig {
             comparators: default_comparator_registry(),
             grammars: default_grammar_registry(),
             vfs: default_vfs_plugin_registry(),
-            formats: crate::load_default_server_format_registry(),
+            data_dir,
+            format_config_path,
+            base_formats,
+            formats: SharedFormatRegistry::from_registry(loaded_formats),
         }
     }
 
@@ -126,7 +193,21 @@ impl ServerConfig {
     /// Injects a custom [`FormatPluginRegistry`] of `Box<dyn FormatConverterPlugin>` normalizers.
     #[must_use]
     pub fn with_formats(mut self, formats: FormatPluginRegistry) -> Self {
-        self.formats = formats;
+        self.base_formats = formats.clone();
+        self.formats = SharedFormatRegistry::from_registry(formats);
+        self
+    }
+
+    /// Overrides the server `data_dir` and `format_config_path` (`<data_dir>/autocompare.formats.toml`),
+    /// reloading `FormatPluginRegistry` from the new root.
+    #[must_use]
+    pub fn with_data_dir(mut self, data_dir: impl Into<PathBuf>) -> Self {
+        let dir = data_dir.into();
+        let target = dir.join(FORMATS_TOML_FILENAME);
+        let (reloaded, _) = crate::reload_server_format_registry(&self.base_formats, &dir, &target);
+        self.data_dir = dir;
+        self.format_config_path = target;
+        self.formats = SharedFormatRegistry::from_registry(reloaded);
         self
     }
 
@@ -161,10 +242,36 @@ impl ServerConfig {
         &self.vfs
     }
 
-    /// Borrows the active [`FormatPluginRegistry`].
+    /// Returns a lock-free `Arc`-cloned snapshot of the active [`FormatPluginRegistry`].
     #[must_use]
-    pub const fn formats(&self) -> &FormatPluginRegistry {
-        &self.formats
+    pub fn formats(&self) -> FormatPluginRegistry {
+        self.formats.snapshot()
+    }
+
+    /// Returns the target `autocompare.formats.toml` path written by `format_save_config`.
+    #[must_use]
+    pub fn format_config_path(&self) -> &Path {
+        &self.format_config_path
+    }
+
+    /// Validates and saves `toml_text` to [`Self::format_config_path`], then hot-reloads
+    /// the shared [`FormatPluginRegistry`] across all server threads.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string without mutating disk or registry state if `toml_text` is invalid.
+    pub fn save_and_reload_formats_toml(
+        &self,
+        toml_text: &str,
+    ) -> Result<(usize, FormatPluginRegistry, Vec<String>), String> {
+        let rules_saved = save_formats_toml_file(&self.format_config_path, toml_text)?;
+        let (reloaded, warnings) = crate::reload_server_format_registry(
+            &self.base_formats,
+            &self.data_dir,
+            &self.format_config_path,
+        );
+        self.formats.replace(reloaded.clone());
+        Ok((rules_saved, reloaded, warnings))
     }
 }
 
@@ -289,15 +396,22 @@ pub fn handle_http_stream<R: Read, W: Write>(
             }
         };
 
-        let response = match dispatch_rpc_with_registries(
-            &rpc_req.method,
-            &rpc_req.params,
-            cfg.store(),
-            cfg.comparators(),
-            cfg.grammars(),
-            cfg.vfs(),
-            cfg.formats(),
-        ) {
+        let formats_snapshot = cfg.formats();
+        let rpc_outcome = if rpc_req.method == "format_save_config" {
+            dispatch_format_save_config_on_server(cfg, &rpc_req.params)
+        } else {
+            dispatch_rpc_with_registries(
+                &rpc_req.method,
+                &rpc_req.params,
+                cfg.store(),
+                cfg.comparators(),
+                cfg.grammars(),
+                cfg.vfs(),
+                &formats_snapshot,
+            )
+        };
+
+        let response = match rpc_outcome {
             Ok(result) => RpcResponse {
                 id: rpc_req.id,
                 ok: true,
@@ -489,5 +603,58 @@ mod tests {
             .replace("\\r\\n", "\r\n"),
         );
         assert!(grm_resp.contains("\"id\":\"rust\""));
+    }
+
+    #[test]
+    fn http_format_save_config_persists_toml_and_hot_reloads_live_server() {
+        let dir =
+            std::env::temp_dir().join(format!("autocompare_http_fmt_save_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let cfg = ServerConfig::new("127.0.0.1", 0, "fmt-token")
+            .with_store(Box::new(MemoryStore::new()))
+            .with_data_dir(&dir);
+
+        let save_payload = json!({
+            "id": 10,
+            "method": "format_save_config",
+            "params": {
+                "toml": "[[format]]\nname = \"ARB Hot Reload\"\nextensions = [\"arb\"]\nkind = \"canonical_json\"\ngrammar = \"json\"\nsort_keys = true\n"
+            }
+        })
+        .to_string();
+        let save_resp = run_in_memory(
+            &cfg,
+            &format!(
+                "POST /rpc HTTP/1.1\r\nHost: localhost\r\nX-AutoCompare-Token: fmt-token\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{save_payload}",
+                save_payload.len()
+            ),
+        );
+        assert!(save_resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(save_resp.contains("\"rulesSaved\":1"));
+        assert!(cfg.format_config_path().is_file());
+
+        // Subsequent POST /rpc format_convert on the same server config immediately uses the hot-reloaded rule
+        let conv_payload = json!({
+            "id": 11,
+            "method": "format_convert",
+            "params": {
+                "path": "zip:///bundle.zip#l10n/app_en.arb",
+                "content": "{\"z\":1,\"a\":2}"
+            }
+        })
+        .to_string();
+        let conv_resp = run_in_memory(
+            &cfg,
+            &format!(
+                "POST /rpc HTTP/1.1\r\nHost: localhost\r\nX-AutoCompare-Token: fmt-token\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{conv_payload}",
+                conv_payload.len()
+            ),
+        );
+        assert!(conv_resp.contains("\"converted\":true"));
+        assert!(conv_resp.contains("\\\"a\\\": 2"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

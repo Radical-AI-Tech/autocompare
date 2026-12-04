@@ -194,6 +194,9 @@ pub fn builtin_format_plugins() -> Vec<Box<dyn FormatConverterPlugin>> {
 /// Canonical declarative converter rules filename auto-discovered on startup.
 pub const FORMATS_TOML_FILENAME: &str = "autocompare.formats.toml";
 
+/// Hard upper bound (512 KiB) on `autocompare.formats.toml` payloads accepted over IPC/RPC.
+pub const MAX_FORMATS_TOML_BYTES: usize = 512 * 1024;
+
 /// Constructs a [`FormatPluginRegistry`] pre-populated with all built-in [`FormatConverterPlugin`]s.
 #[must_use]
 pub fn default_format_plugin_registry() -> FormatPluginRegistry {
@@ -232,17 +235,69 @@ pub fn merge_formats_toml_into_registry(
     Ok(parsed.rules().len())
 }
 
-/// Builds a [`FormatPluginRegistry`] seeded with [`default_format_plugin_registry`] and overlays
-/// any existing `autocompare.formats.toml` files in `paths` in ascending precedence order
-/// (later paths receive higher priority so workspace/env configs override global app configs).
+/// Validates `toml_text` against [`FormatConverterRegistry::from_toml`] and atomically writes it
+/// to `config_path`, creating parent directories as needed.
 ///
-/// Missing files are silently skipped; unreadable or malformed files append a diagnostic warning
-/// without aborting host startup.
+/// Existing files are untouched if `toml_text` fails validation or exceeds [`MAX_FORMATS_TOML_BYTES`].
+///
+/// # Errors
+///
+/// Returns a human-readable error string if validation or disk I/O fails.
+pub fn save_formats_toml_file(
+    config_path: &std::path::Path,
+    toml_text: &str,
+) -> Result<usize, String> {
+    if toml_text.len() > MAX_FORMATS_TOML_BYTES {
+        return Err(format!(
+            "formats config exceeds maximum size of {MAX_FORMATS_TOML_BYTES} bytes"
+        ));
+    }
+    let parsed = FormatConverterRegistry::from_toml(toml_text).map_err(|e| e.to_string())?;
+    if let Some(parent) = config_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("creating config dir '{}' failed: {e}", parent.display()))?;
+    }
+
+    let tmp_name = format!(
+        "{}.tmp.{}",
+        config_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(FORMATS_TOML_FILENAME),
+        std::process::id()
+    );
+    let tmp_path = config_path.with_file_name(tmp_name);
+    std::fs::write(&tmp_path, toml_text.as_bytes()).map_err(|e| {
+        format!(
+            "writing temporary formats config '{}' failed: {e}",
+            tmp_path.display()
+        )
+    })?;
+
+    if let Err(rename_err) = std::fs::rename(&tmp_path, config_path) {
+        let fallback_res = std::fs::write(config_path, toml_text.as_bytes());
+        let _ = std::fs::remove_file(&tmp_path);
+        fallback_res.map_err(|write_err| {
+            format!(
+                "saving formats config '{}' failed (rename: {rename_err}; write: {write_err})",
+                config_path.display()
+            )
+        })?;
+    }
+
+    Ok(parsed.rules().len())
+}
+
+/// Builds a [`FormatPluginRegistry`] cloned from `base` and overlays any existing
+/// `autocompare.formats.toml` files in `paths` in ascending precedence order.
 #[must_use]
-pub fn load_format_plugin_registry_from_paths<P: AsRef<std::path::Path>>(
+pub fn load_format_plugin_registry_from_paths_with_base<P: AsRef<std::path::Path>>(
+    base: &FormatPluginRegistry,
     paths: &[P],
 ) -> (FormatPluginRegistry, Vec<String>) {
-    let mut reg = default_format_plugin_registry();
+    let mut reg = base.clone();
     let mut warnings = Vec::new();
     let mut seen = Vec::new();
     for (layer_idx, raw_path) in paths.iter().enumerate() {
@@ -273,6 +328,20 @@ pub fn load_format_plugin_registry_from_paths<P: AsRef<std::path::Path>>(
         }
     }
     (reg, warnings)
+}
+
+/// Builds a [`FormatPluginRegistry`] seeded with [`default_format_plugin_registry`] and overlays
+/// any existing `autocompare.formats.toml` files in `paths` in ascending precedence order
+/// (later paths receive higher priority so workspace/env configs override global app configs).
+///
+/// Missing files are silently skipped; unreadable or malformed files append a diagnostic warning
+/// without aborting host startup.
+#[must_use]
+pub fn load_format_plugin_registry_from_paths<P: AsRef<std::path::Path>>(
+    paths: &[P],
+) -> (FormatPluginRegistry, Vec<String>) {
+    let base = default_format_plugin_registry();
+    load_format_plugin_registry_from_paths_with_base(&base, paths)
 }
 
 /// Registry of declarative format conversion rules evaluated in registration order.
@@ -861,6 +930,39 @@ sort_keys = true
             String::from_utf8_lossy(&arb_out),
             "{\n  \"a\": 2,\n  \"z\": 1\n}\n"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saves_formats_toml_atomically_and_rejects_invalid_toml_without_overwriting() {
+        let dir =
+            std::env::temp_dir().join(format!("autocompare-formats-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg_path = dir.join("app-config").join(FORMATS_TOML_FILENAME);
+
+        let valid_toml = r#"
+[[format]]
+name = "INI Cleaner"
+extensions = ["ini", "conf"]
+kind = "normalize_eol"
+strip_trailing_whitespace = true
+"#;
+        let count = save_formats_toml_file(&cfg_path, valid_toml).expect("save valid toml");
+        assert_eq!(count, 1);
+        assert!(cfg_path.is_file());
+
+        // Invalid TOML must error without clobbering the existing saved file
+        let bad_res = save_formats_toml_file(&cfg_path, "invalid_key_before_header = true\n");
+        assert!(bad_res.is_err());
+
+        let (reg, warnings) = load_format_plugin_registry_from_paths(&[&cfg_path]);
+        assert!(warnings.is_empty());
+        let out = reg
+            .convert("service.ini", b"host = localhost   \r\n")
+            .expect("convert ini")
+            .expect("matched ini");
+        assert_eq!(out, b"host = localhost\n");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

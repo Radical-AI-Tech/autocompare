@@ -16,14 +16,18 @@
 //!
 //! `AppState` holds trait-object handles (`Arc<dyn StorageBackend>`,
 //! [`ComparatorRegistry`], [`GrammarRegistry`], [`VfsPluginRegistry`], and
-//! [`FormatPluginRegistry`]) injected once at startup. Command handlers never
-//! know which concrete storage, VFS, or converter implementation crate is active.
+//! hot-reloadable [`FormatPluginRegistry`]) injected at startup. Command
+//! handlers never know which concrete storage, VFS, or converter crate is active.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
 
 use autocompare_comparator_api::ComparatorRegistry;
-use autocompare_compare::default_comparator_registry;
+use autocompare_compare::{
+    FORMATS_TOML_FILENAME, default_comparator_registry, default_format_plugin_registry,
+    save_formats_toml_file,
+};
 use autocompare_diff::default_grammar_registry;
 use autocompare_format_api::FormatPluginRegistry;
 use autocompare_grammar_api::GrammarRegistry;
@@ -61,14 +65,17 @@ pub struct CachedSession {
 }
 
 /// Shared Tauri state holding active [`StorageBackend`], [`ComparatorRegistry`],
-/// [`GrammarRegistry`], [`VfsPluginRegistry`], [`FormatPluginRegistry`], and
-/// in-memory comparison session map.
+/// [`GrammarRegistry`], [`VfsPluginRegistry`], hot-reloadable [`FormatPluginRegistry`],
+/// and in-memory comparison session map.
 pub struct AppState {
     store: Arc<dyn StorageBackend>,
     comparators: ComparatorRegistry,
     grammars: GrammarRegistry,
     vfs: VfsPluginRegistry,
-    formats: FormatPluginRegistry,
+    data_dir: PathBuf,
+    format_config_path: PathBuf,
+    base_formats: FormatPluginRegistry,
+    formats: RwLock<FormatPluginRegistry>,
     sessions: Mutex<HashMap<SessionId, CachedSession>>,
 }
 
@@ -79,7 +86,8 @@ impl std::fmt::Debug for AppState {
             .field("comparators", &self.comparators.len())
             .field("grammars", &self.grammars.len())
             .field("vfs_providers", &self.vfs.len())
-            .field("formats", &self.formats.len())
+            .field("formats", &self.formats().len())
+            .field("format_config_path", &self.format_config_path)
             .finish_non_exhaustive()
     }
 }
@@ -114,28 +122,48 @@ impl AppState {
         comparators: ComparatorRegistry,
         grammars: GrammarRegistry,
     ) -> Self {
-        Self::with_registries(
-            store,
+        let data_dir = crate::default_desktop_data_dir();
+        let format_config_path = crate::default_desktop_format_config_path(&data_dir);
+        let base_formats = default_format_plugin_registry();
+        let (initial_formats, warnings) =
+            crate::reload_desktop_format_registry(&base_formats, &data_dir, &format_config_path);
+        for warning in warnings {
+            eprintln!("desktop: format config warning: {warning}");
+        }
+        Self {
+            store: Arc::from(store),
             comparators,
             grammars,
-            default_vfs_plugin_registry(),
-            crate::load_default_desktop_format_registry(),
-        )
+            vfs: default_vfs_plugin_registry(),
+            data_dir,
+            format_config_path,
+            base_formats,
+            formats: RwLock::new(initial_formats),
+            sessions: Mutex::new(HashMap::new()),
+        }
     }
 
-    /// Creates `AppState` auto-loading `autocompare.formats.toml` from `data_dir` (plus workspace/config).
+    /// Creates `AppState` auto-loading and saving `autocompare.formats.toml` under `data_dir`.
     #[must_use]
-    pub fn with_store_and_data_dir(
-        store: Box<dyn StorageBackend>,
-        data_dir: &std::path::Path,
-    ) -> Self {
-        Self::with_registries(
-            store,
-            default_comparator_registry(),
-            default_grammar_registry(),
-            default_vfs_plugin_registry(),
-            crate::load_desktop_format_registry(data_dir),
-        )
+    pub fn with_store_and_data_dir(store: Box<dyn StorageBackend>, data_dir: &Path) -> Self {
+        let format_config_path = data_dir.join(FORMATS_TOML_FILENAME);
+        let base_formats = default_format_plugin_registry();
+        let (initial_formats, warnings) =
+            crate::reload_desktop_format_registry(&base_formats, data_dir, &format_config_path);
+        for warning in warnings {
+            eprintln!("desktop: format config warning: {warning}");
+        }
+        Self {
+            store: Arc::from(store),
+            comparators: default_comparator_registry(),
+            grammars: default_grammar_registry(),
+            vfs: default_vfs_plugin_registry(),
+            data_dir: data_dir.to_path_buf(),
+            format_config_path,
+            base_formats,
+            formats: RwLock::new(initial_formats),
+            sessions: Mutex::new(HashMap::new()),
+        }
     }
 
     /// Creates `AppState` wired to all five explicitly injected compile-time plugin registries.
@@ -147,12 +175,17 @@ impl AppState {
         vfs: VfsPluginRegistry,
         formats: FormatPluginRegistry,
     ) -> Self {
+        let data_dir = crate::default_desktop_data_dir();
+        let format_config_path = crate::default_desktop_format_config_path(&data_dir);
         Self {
             store: Arc::from(store),
             comparators,
             grammars,
             vfs,
-            formats,
+            data_dir,
+            format_config_path,
+            base_formats: formats.clone(),
+            formats: RwLock::new(formats),
             sessions: Mutex::new(HashMap::new()),
         }
     }
@@ -181,10 +214,42 @@ impl AppState {
         &self.vfs
     }
 
-    /// Borrows the active [`FormatPluginRegistry`].
+    /// Returns a lock-free `Arc`-cloned snapshot of the active [`FormatPluginRegistry`].
     #[must_use]
-    pub const fn formats(&self) -> &FormatPluginRegistry {
-        &self.formats
+    pub fn formats(&self) -> FormatPluginRegistry {
+        match self.formats.read() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// Returns the target `autocompare.formats.toml` path written by `format_save_config`.
+    #[must_use]
+    pub fn format_config_path(&self) -> &Path {
+        &self.format_config_path
+    }
+
+    /// Validates and writes `toml_text` to [`Self::format_config_path`], then hot-reloads
+    /// the active [`FormatPluginRegistry`] in memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error message without modifying disk or registry state if `toml_text` is invalid.
+    pub fn save_and_reload_formats_toml(
+        &self,
+        toml_text: &str,
+    ) -> Result<(usize, FormatPluginRegistry, Vec<String>), String> {
+        let rules_saved = save_formats_toml_file(&self.format_config_path, toml_text)?;
+        let (reloaded, warnings) = crate::reload_desktop_format_registry(
+            &self.base_formats,
+            &self.data_dir,
+            &self.format_config_path,
+        );
+        match self.formats.write() {
+            Ok(mut guard) => *guard = reloaded.clone(),
+            Err(poisoned) => *poisoned.into_inner() = reloaded.clone(),
+        }
+        Ok((rules_saved, reloaded, warnings))
     }
 
     pub fn insert(&self, session: CachedSession) -> bool {
@@ -287,7 +352,7 @@ mod tests {
     }
 
     #[test]
-    fn app_state_auto_loads_formats_toml_from_data_dir() {
+    fn app_state_auto_loads_and_hot_reloads_formats_toml_from_data_dir() {
         let dir =
             std::env::temp_dir().join(format!("autocompare-appstate-fmt-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -314,6 +379,28 @@ mod tests {
             .ok()
             .flatten();
         assert_eq!(out, Some(b"k = v\n".to_vec()));
+
+        // Hot-reload via save_and_reload_formats_toml replaces `.ini` with `.arb` canonical JSON
+        let updated_toml = "[[format]]\nname = \"ARB Canonical\"\nextensions = [\"arb\"]\nkind = \"canonical_json\"\ngrammar = \"json\"\nsort_keys = true\n";
+        let res = state.save_and_reload_formats_toml(updated_toml);
+        assert!(res.is_ok());
+        assert!(
+            state
+                .formats()
+                .descriptor_for_path("settings.ini")
+                .is_none()
+        );
+        let arb_out = state
+            .formats()
+            .convert("intl_en.arb", br#"{"z":1,"a":2}"#)
+            .ok()
+            .flatten();
+        assert_eq!(arb_out, Some(b"{\n  \"a\": 2,\n  \"z\": 1\n}\n".to_vec()));
+
+        // Invalid TOML must reject cleanly without corrupting active registry
+        assert!(state.save_and_reload_formats_toml("broken = 1\n").is_err());
+        assert!(state.formats().descriptor_for_path("intl_en.arb").is_some());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

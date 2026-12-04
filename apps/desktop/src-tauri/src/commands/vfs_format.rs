@@ -70,6 +70,17 @@ pub struct FormatConvertDto {
     pub content: String,
 }
 
+/// Wire DTO returned by [`format_save_config`] after persisting `autocompare.formats.toml`
+/// and hot-reloading the active [`FormatPluginRegistry`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FormatSaveConfigDto {
+    pub config_path: String,
+    pub rules_saved: usize,
+    pub formats: Vec<FormatDescriptorDto>,
+    pub warnings: Vec<String>,
+}
+
 pub(crate) fn list_vfs_providers_in(reg: &VfsPluginRegistry) -> Vec<VfsProviderDto> {
     reg.descriptors()
         .into_iter()
@@ -102,6 +113,19 @@ pub(crate) fn convert_format_in(
     }
 }
 
+pub(crate) fn save_format_config_in(
+    state: &AppState,
+    toml: &str,
+) -> Result<FormatSaveConfigDto, String> {
+    let (rules_saved, reloaded, warnings) = state.save_and_reload_formats_toml(toml)?;
+    Ok(FormatSaveConfigDto {
+        config_path: state.format_config_path().display().to_string(),
+        rules_saved,
+        formats: list_formats_in(&reloaded),
+        warnings,
+    })
+}
+
 /// Lists all URI schemes registered in the active [`VfsPluginRegistry`].
 #[tauri::command]
 pub fn vfs_schemes(state: State<'_, AppState>) -> Vec<String> {
@@ -117,7 +141,8 @@ pub fn vfs_providers(state: State<'_, AppState>) -> Vec<VfsProviderDto> {
 /// Lists all [`FormatDescriptorDto`] records registered in the active [`FormatPluginRegistry`].
 #[tauri::command]
 pub fn format_list(state: State<'_, AppState>) -> Vec<FormatDescriptorDto> {
-    list_formats_in(state.formats())
+    let formats = state.formats();
+    list_formats_in(&formats)
 }
 
 /// Runs the matching [`autocompare_format_api::FormatConverterPlugin`] on `content` for `path`.
@@ -127,7 +152,18 @@ pub fn format_convert(
     path: String,
     content: String,
 ) -> Result<FormatConvertDto, String> {
-    convert_format_in(state.formats(), &path, &content)
+    let formats = state.formats();
+    convert_format_in(&formats, &path, &content)
+}
+
+/// Validates and writes `toml` to the app config `autocompare.formats.toml`, then hot-reloads
+/// the active [`FormatPluginRegistry`] in [`AppState`].
+#[tauri::command]
+pub fn format_save_config(
+    state: State<'_, AppState>,
+    toml: String,
+) -> Result<FormatSaveConfigDto, String> {
+    save_format_config_in(&state, &toml)
 }
 
 #[cfg(test)]
@@ -140,6 +176,7 @@ pub fn format_convert(
 mod tests {
     use super::*;
     use autocompare_compare::default_format_plugin_registry;
+    use autocompare_store_api::MemoryStore;
     use autocompare_vfs::default_vfs_plugin_registry;
 
     #[test]
@@ -162,5 +199,34 @@ mod tests {
         let passthrough = convert_format_in(&fmt_reg, "notes.txt", "raw").expect("passthrough");
         assert!(!passthrough.converted);
         assert_eq!(passthrough.content, "raw");
+    }
+
+    #[test]
+    fn save_format_config_writes_toml_and_hot_reloads_app_state() {
+        let dir =
+            std::env::temp_dir().join(format!("autocompare-vfs-fmt-cmd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let state = AppState::with_store_and_data_dir(Box::new(MemoryStore::new()), &dir);
+        let toml = r#"
+[[format]]
+name = "Clean Env"
+extensions = ["env"]
+kind = "normalize_eol"
+strip_trailing_whitespace = true
+"#;
+        let saved = save_format_config_in(&state, toml).expect("save_format_config_in");
+        assert_eq!(saved.rules_saved, 1);
+        assert!(saved.formats.iter().any(|f| f.extensions == vec!["env"]));
+        assert!(state.format_config_path().is_file());
+
+        let active = state.formats();
+        let res = convert_format_in(&active, "zip:///bundle.zip#.prod.env", "KEY=1   \r\n")
+            .expect("convert env");
+        assert!(res.converted);
+        assert_eq!(res.content, "KEY=1\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

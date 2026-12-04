@@ -20,11 +20,12 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use autocompare_compare::{
-    FORMATS_TOML_FILENAME, FormatPluginRegistry, load_format_plugin_registry_from_paths,
+    FORMATS_TOML_FILENAME, FormatPluginRegistry, default_format_plugin_registry,
+    load_format_plugin_registry_from_paths_with_base,
 };
 use autocompare_store_api::{MemoryStore, StorageBackend};
 
-pub use http::{ServerConfig, SharedStore, handle_http_stream};
+pub use http::{ServerConfig, SharedFormatRegistry, SharedStore, handle_http_stream};
 pub use rpc::{
     MAX_RPC_BODY_BYTES, RpcRequest, RpcResponse, dispatch_rpc, dispatch_rpc_with_all_plugins,
     dispatch_rpc_with_plugins, dispatch_rpc_with_registries, dispatch_rpc_with_store,
@@ -59,6 +60,25 @@ pub fn default_server_store_path() -> PathBuf {
     default_server_data_dir().join("store.redb")
 }
 
+/// Returns the writable app config `autocompare.formats.toml` path targeted by `format_save_config`:
+/// `AUTOCOMPARE_FORMATS_CONFIG` if set, `<AUTOCOMPARE_DATA_DIR>/autocompare.formats.toml` when
+/// `AUTOCOMPARE_DATA_DIR` is active, else `<config_dir>/autocompare/autocompare.formats.toml`
+/// (falling back to `<data_dir>/autocompare.formats.toml`).
+#[must_use]
+pub fn default_server_format_config_path(data_dir: &Path) -> PathBuf {
+    if let Some(custom) = std::env::var_os("AUTOCOMPARE_FORMATS_CONFIG")
+        && !custom.is_empty()
+    {
+        return PathBuf::from(custom);
+    }
+    if std::env::var_os("AUTOCOMPARE_DATA_DIR").is_some_and(|v| !v.is_empty()) {
+        return data_dir.join(FORMATS_TOML_FILENAME);
+    }
+    dirs::config_dir()
+        .map(|cfg| cfg.join("autocompare").join(FORMATS_TOML_FILENAME))
+        .unwrap_or_else(|| data_dir.join(FORMATS_TOML_FILENAME))
+}
+
 /// Collects candidate `autocompare.formats.toml` paths for `autocompare-server` in ascending
 /// precedence order: `<data_dir>/autocompare.formats.toml`, `<config_dir>/autocompare/autocompare.formats.toml`,
 /// `<cwd>/autocompare.formats.toml`, and `AUTOCOMPARE_FORMATS_CONFIG`.
@@ -79,12 +99,37 @@ pub fn discover_server_format_config_paths(data_dir: &Path) -> Vec<PathBuf> {
     paths
 }
 
+/// Rebuilds a server [`FormatPluginRegistry`] from `base` plus discovered config layers,
+/// ensuring `target_config_path` is included in the overlay stack.
+#[must_use]
+pub fn reload_server_format_registry(
+    base: &FormatPluginRegistry,
+    data_dir: &Path,
+    target_config_path: &Path,
+) -> (FormatPluginRegistry, Vec<String>) {
+    let mut paths = vec![data_dir.join(FORMATS_TOML_FILENAME)];
+    if let Some(cfg_root) = dirs::config_dir() {
+        paths.push(cfg_root.join("autocompare").join(FORMATS_TOML_FILENAME));
+    }
+    paths.push(target_config_path.to_path_buf());
+    if let Ok(cwd) = std::env::current_dir() {
+        paths.push(cwd.join(FORMATS_TOML_FILENAME));
+    }
+    if let Some(custom) = std::env::var_os("AUTOCOMPARE_FORMATS_CONFIG")
+        && !custom.is_empty()
+    {
+        paths.push(PathBuf::from(custom));
+    }
+    load_format_plugin_registry_from_paths_with_base(base, &paths)
+}
+
 /// Loads a [`FormatPluginRegistry`] seeded with built-ins plus any discovered `autocompare.formats.toml`
 /// rules under `data_dir`, OS app config dir, workspace cwd, or `AUTOCOMPARE_FORMATS_CONFIG`.
 #[must_use]
 pub fn load_server_format_registry(data_dir: &Path) -> FormatPluginRegistry {
-    let paths = discover_server_format_config_paths(data_dir);
-    let (reg, warnings) = load_format_plugin_registry_from_paths(&paths);
+    let target = default_server_format_config_path(data_dir);
+    let base = default_format_plugin_registry();
+    let (reg, warnings) = reload_server_format_registry(&base, data_dir, &target);
     for warning in warnings {
         eprintln!("server: format config warning: {warning}");
     }

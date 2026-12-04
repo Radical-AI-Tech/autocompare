@@ -694,7 +694,8 @@ pub fn script_run(
     script: String,
     dry_run: Option<bool>,
 ) -> Result<ScriptRunReport, String> {
-    script_run_in(state.vfs(), state.formats(), script, dry_run)
+    let formats = state.formats();
+    script_run_in(state.vfs(), &formats, script, dry_run)
 }
 
 #[cfg(test)]

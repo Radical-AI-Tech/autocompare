@@ -16,13 +16,13 @@ use std::path::{Path, PathBuf};
 
 use autocompare_comparator_api::ComparatorRegistry;
 use autocompare_compare::{
-    FORMATS_TOML_FILENAME, default_comparator_registry, load_format_plugin_registry_from_paths,
+    FORMATS_TOML_FILENAME, default_comparator_registry, default_format_plugin_registry,
+    load_format_plugin_registry_from_paths_with_base,
 };
 use autocompare_diff::default_grammar_registry;
 use autocompare_format_api::FormatPluginRegistry;
 use autocompare_grammar_api::GrammarRegistry;
 use autocompare_store_api::{MemoryStore, StorageBackend};
-use autocompare_vfs::default_vfs_plugin_registry;
 use autocompare_vfs_api::VfsPluginRegistry;
 use state::AppState;
 
@@ -55,6 +55,25 @@ pub fn default_desktop_store_path() -> PathBuf {
     default_desktop_data_dir().join("store.redb")
 }
 
+/// Returns the writable app config `autocompare.formats.toml` path targeted by `format_save_config`:
+/// `AUTOCOMPARE_FORMATS_CONFIG` if set, `<AUTOCOMPARE_DATA_DIR>/autocompare.formats.toml` when
+/// `AUTOCOMPARE_DATA_DIR` is active, else `<config_dir>/autocompare/autocompare.formats.toml`
+/// (falling back to `<data_dir>/autocompare.formats.toml`).
+#[must_use]
+pub fn default_desktop_format_config_path(data_dir: &Path) -> PathBuf {
+    if let Some(custom) = std::env::var_os("AUTOCOMPARE_FORMATS_CONFIG")
+        && !custom.is_empty()
+    {
+        return PathBuf::from(custom);
+    }
+    if std::env::var_os("AUTOCOMPARE_DATA_DIR").is_some_and(|v| !v.is_empty()) {
+        return data_dir.join(FORMATS_TOML_FILENAME);
+    }
+    dirs::config_dir()
+        .map(|cfg| cfg.join("autocompare").join(FORMATS_TOML_FILENAME))
+        .unwrap_or_else(|| data_dir.join(FORMATS_TOML_FILENAME))
+}
+
 /// Collects candidate `autocompare.formats.toml` paths in ascending precedence order:
 /// `<data_dir>/autocompare.formats.toml`, `<config_dir>/autocompare/autocompare.formats.toml`,
 /// `<cwd>/autocompare.formats.toml`, and optional `AUTOCOMPARE_FORMATS_CONFIG`.
@@ -75,12 +94,37 @@ pub fn discover_desktop_format_config_paths(data_dir: &Path) -> Vec<PathBuf> {
     paths
 }
 
+/// Rebuilds a desktop [`FormatPluginRegistry`] from `base` plus discovered config layers,
+/// ensuring `target_config_path` is included in the overlay stack.
+#[must_use]
+pub fn reload_desktop_format_registry(
+    base: &FormatPluginRegistry,
+    data_dir: &Path,
+    target_config_path: &Path,
+) -> (FormatPluginRegistry, Vec<String>) {
+    let mut paths = vec![data_dir.join(FORMATS_TOML_FILENAME)];
+    if let Some(cfg_root) = dirs::config_dir() {
+        paths.push(cfg_root.join("autocompare").join(FORMATS_TOML_FILENAME));
+    }
+    paths.push(target_config_path.to_path_buf());
+    if let Ok(cwd) = std::env::current_dir() {
+        paths.push(cwd.join(FORMATS_TOML_FILENAME));
+    }
+    if let Some(custom) = std::env::var_os("AUTOCOMPARE_FORMATS_CONFIG")
+        && !custom.is_empty()
+    {
+        paths.push(PathBuf::from(custom));
+    }
+    load_format_plugin_registry_from_paths_with_base(base, &paths)
+}
+
 /// Loads the desktop [`FormatPluginRegistry`] seeded with built-ins plus any discovered
 /// `autocompare.formats.toml` rules under `data_dir`, app config dir, workspace cwd, or env.
 #[must_use]
 pub fn load_desktop_format_registry(data_dir: &Path) -> FormatPluginRegistry {
-    let paths = discover_desktop_format_config_paths(data_dir);
-    let (reg, warnings) = load_format_plugin_registry_from_paths(&paths);
+    let target = default_desktop_format_config_path(data_dir);
+    let base = default_format_plugin_registry();
+    let (reg, warnings) = reload_desktop_format_registry(&base, data_dir, &target);
     for warning in warnings {
         eprintln!("desktop: format config warning: {warning}");
     }
@@ -214,6 +258,7 @@ pub const COMMANDS: &[&str] = &[
     "vfs_providers",
     "format_list",
     "format_convert",
+    "format_save_config",
     "report_export",
     "script_run",
     "sync_menu_states",
@@ -222,12 +267,10 @@ pub const COMMANDS: &[&str] = &[
 /// Starts the Tauri desktop shell with default configured plugin registries.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    run_with_registries(
+    run_with_all_plugins(
         open_default_store(),
         default_comparator_registry(),
         default_grammar_registry(),
-        default_vfs_plugin_registry(),
-        load_default_desktop_format_registry(),
     );
 }
 
@@ -251,13 +294,7 @@ pub fn run_with_all_plugins(
     comparators: ComparatorRegistry,
     grammars: GrammarRegistry,
 ) {
-    run_with_registries(
-        store,
-        comparators,
-        grammars,
-        default_vfs_plugin_registry(),
-        load_default_desktop_format_registry(),
-    );
+    run_with_state(AppState::with_all_plugins(store, comparators, grammars));
 }
 
 /// Starts the Tauri desktop shell using all five explicitly injected compile-time plugin registries.
@@ -268,17 +305,21 @@ pub fn run_with_registries(
     vfs: VfsPluginRegistry,
     formats: FormatPluginRegistry,
 ) {
+    run_with_state(AppState::with_registries(
+        store,
+        comparators,
+        grammars,
+        vfs,
+        formats,
+    ));
+}
+
+fn run_with_state(app_state: AppState) {
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
             use tauri::Manager;
-            app.manage(AppState::with_registries(
-                store,
-                comparators,
-                grammars,
-                vfs,
-                formats,
-            ));
+            app.manage(app_state);
             match menu::build_menu(app.handle()) {
                 Ok(menu) => {
                     let _ = app.set_menu(menu);
@@ -346,6 +387,7 @@ pub fn run_with_registries(
             commands::vfs_format::vfs_providers,
             commands::vfs_format::format_list,
             commands::vfs_format::format_convert,
+            commands::vfs_format::format_save_config,
             commands::session::report_export,
             commands::script::script_run,
             menu::sync_menu_states,
