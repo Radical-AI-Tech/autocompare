@@ -1,0 +1,9 @@
+[package]
+name = "autocompare-vfs-api"
+description = "Zero-dependency Virtual File System (VFS) trait and URI provider plugin socket for autocompare"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true

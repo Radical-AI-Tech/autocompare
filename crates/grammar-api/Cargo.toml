@@ -1,0 +1,9 @@
+[package]
+name = "autocompare-grammar-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency compile-time GrammarPlugin socket for syntax highlighting and comment/literal rules"
+
+[lints]
+workspace = true

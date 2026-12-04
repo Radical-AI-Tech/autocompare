@@ -1,0 +1,11 @@
+[package]
+name = "autocompare-comparator-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency compile-time ComparatorPlugin trait and registry for AutoCompare diff engines"
+
+[lints]
+workspace = true
+
+[dependencies]
