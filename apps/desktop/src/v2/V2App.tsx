@@ -14,12 +14,14 @@ import {
   syncGrammarPresetsFromBackend,
 } from "../ipc/grammars";
 import { settingsGet, settingsSet } from "../ipc/session";
+import { formatSaveConfig } from "../ipc/vfsAndFormats";
 import { computeNativeMenuEnabledMap, type PaneOrientation } from "./menus/menuSchema";
 import { registerBuiltinComparators } from "./plugins/builtins";
 import { getComparator, listComparators } from "./plugins/registry";
 import {
   DEFAULT_FILE_FORMATS,
   DEFAULT_VFS_PROFILES,
+  exportFormatsToToml,
   exportSettingsBundleJson,
   loadFileFormats,
   loadVfsProfiles,
@@ -264,6 +266,7 @@ export default function V2App(): React.JSX.Element {
     setRestoreDefaultsConfirmOpen(false);
     saveFileFormats(DEFAULT_FILE_FORMATS);
     saveVfsProfiles(DEFAULT_VFS_PROFILES);
+    void formatSaveConfig(exportFormatsToToml(DEFAULT_FILE_FORMATS)).catch(() => undefined);
     const defaultGrammars = BUILTIN_GRAMMAR_PRESETS.map((b) =>
       descriptorToSettingsPreset(b),
     );
@@ -580,6 +583,7 @@ export default function V2App(): React.JSX.Element {
               : parsed.fileFormats;
             saveFileFormats(syncedFormats);
             saveVfsProfiles(parsed.vfsProfiles);
+            void formatSaveConfig(exportFormatsToToml(syncedFormats)).catch(() => undefined);
             if (parsed.grammarPresets !== undefined || parsed.grammarPresetName !== undefined) {
               const patch: Record<string, unknown> = {};
               if (parsed.grammarPresetName !== undefined) {

@@ -171,9 +171,10 @@ export function exportFormatsToToml(formats: readonly FileFormatEntry[]): string
   ];
   for (const fmt of formats) {
     if (!fmt.enabled || fmt.conversion === "none") continue;
+    if (fmt.conversion === "external" && !fmt.externalProgram?.trim()) continue;
     const exts = extractExtensionsFromMask(fmt.mask);
     if (exts.length === 0) continue;
-    const extList = exts.map((e) => `"${e}"`).join(", ");
+    const extList = exts.map((e) => `"${e.replace(/"/g, "")}"`).join(", ");
     const lines = [
       "",
       "[[format]]",
@@ -193,11 +194,11 @@ export function exportFormatsToToml(formats: readonly FileFormatEntry[]): string
     } else if (fmt.conversion === "normalize_eol") {
       lines.push("strip_trailing_whitespace = false");
     } else if (fmt.conversion === "external" && fmt.externalProgram?.trim()) {
-      lines.push(`program = "${fmt.externalProgram.trim()}"`);
+      lines.push(`program = "${fmt.externalProgram.trim().replace(/"/g, "")}"`);
       const args = (fmt.externalArgs ?? "")
         .split(/\s+/)
         .filter(Boolean)
-        .map((a) => `"${a}"`)
+        .map((a) => `"${a.replace(/"/g, "")}"`)
         .join(", ");
       lines.push(`args = [${args}]`);
     }

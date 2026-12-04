@@ -204,6 +204,13 @@ export function joinVfsChildUri(rootUriOrPath: string, relChildPath: string): st
   return `${parsed.targetPath.replace(/\/$/, "")}/${child}`;
 }
 
+export interface FormatSaveConfigResultDto {
+  readonly configPath: string;
+  readonly rulesSaved: number;
+  readonly formats: readonly FormatConverterDescriptorDto[];
+  readonly warnings: readonly string[];
+}
+
 export function vfsSchemes(): Promise<string[]> {
   return invoke<string[]>("vfs_schemes");
 }
@@ -219,3 +226,8 @@ export function formatList(): Promise<FormatConverterDescriptorDto[]> {
 export function formatConvert(path: string, content: string): Promise<FormatConvertResultDto> {
   return invoke<FormatConvertResultDto>("format_convert", { path, content });
 }
+
+export function formatSaveConfig(toml: string): Promise<FormatSaveConfigResultDto> {
+  return invoke<FormatSaveConfigResultDto>("format_save_config", { toml });
+}
+

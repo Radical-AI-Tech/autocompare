@@ -7,6 +7,7 @@ import {
   FALLBACK_FORMAT_CONVERTERS,
   formatConvert,
   formatList,
+  formatSaveConfig,
   formatVfsProviderSummary,
   formatVfsUri,
   inferArchiveOrSnapshotScheme,
@@ -242,6 +243,32 @@ describe("formatsAndProfiles (BC File Formats, VFS Profiles & GrammarPreset bund
       );
       const localSave = await textSaveSide(convDto.session, "left", path.join(tmpDir, "saved.json"));
       assert.equal(localSave.side, "left");
+
+      // Verify formatSaveConfig persists exported autocompare.formats.toml and hot-reloads FormatPluginRegistry
+      const savedCfg = await formatSaveConfig(exportFormatsToToml(DEFAULT_FILE_FORMATS));
+      assert.ok(savedCfg.rulesSaved >= 4);
+      assert.ok(savedCfg.configPath.endsWith("autocompare.formats.toml"));
+      assert.ok(savedCfg.formats.some((f) => f.extensions.includes("arb") && f.kind === "canonical_json"));
+      assert.ok(savedCfg.formats.some((f) => f.extensions.includes("sh") && f.kind === "normalize_eol"));
+
+      const arbHotReloaded = await formatConvert(
+        "tar:///tmp/bundle.tar.gz#l10n/app_en.arb",
+        '{"z": 9, "a": 1}',
+      );
+      assert.equal(arbHotReloaded.converted, true);
+      assert.equal(arbHotReloaded.content, '{\n  "a": 1,\n  "z": 9\n}\n');
+
+      const shHotReloaded = await formatConvert("deploy.sh", "echo 1\r\necho 2\r\n");
+      assert.equal(shHotReloaded.converted, true);
+      assert.equal(shHotReloaded.content, "echo 1\necho 2\n");
+
+      // Invalid TOML must reject cleanly without corrupting active converters
+      await assert.rejects(
+        () => formatSaveConfig("orphan_key_before_header = true\n"),
+        /invalid format converter config/i,
+      );
+      const postErrorList = await formatList();
+      assert.ok(postErrorList.some((f) => f.extensions.includes("arb")));
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

@@ -104,6 +104,18 @@ test("V2FileFormatsModal: displays FormatPluginRegistry providers and runs live 
 
   await expect(page.getByTestId("v2/file-formats-preview-status")).toHaveText("Pass-through");
   await expect(sampleOutput).toHaveValue("unchanged plain text");
+
+  // Save & Hot-Reload persists autocompare.formats.toml and immediately activates `.arb` & `.sh` converters
+  await page.getByTestId("v2/file-formats-save-config").click();
+  await expect(page.getByTestId("v2/file-formats-note")).toContainText(
+    "autocompare.formats.toml & hot-reloaded FormatPluginRegistry",
+  );
+
+  await pathInput.fill("tar:///tmp/bundle.tar.gz#l10n/intl_en.arb");
+  await sampleInput.fill('{"z": 5, "a": 1}');
+  await runBtn.click();
+  await expect(page.getByTestId("v2/file-formats-preview-status")).toHaveText("Converted");
+  await expect(sampleOutput).toHaveValue('{\n  "a": 1,\n  "z": 5\n}\n');
   await expect(page.getByTestId("v2/error-banner")).toHaveCount(0);
 });
 

@@ -17,6 +17,7 @@ import {
   FALLBACK_FORMAT_CONVERTERS,
   formatConvert,
   formatList,
+  formatSaveConfig,
   type FormatConverterDescriptorDto,
 } from "../../ipc/vfsAndFormats";
 import V2Modal from "./V2Modal";
@@ -341,17 +342,33 @@ export default function V2FileFormatsModal({
     );
   };
 
-  const handleSave = async (): Promise<void> => {
+  const persistAndHotReload = async (closeAfterSave: boolean): Promise<void> => {
     setSaving(true);
     try {
       const finalFormats = syncFormatsWithCustomGrammars(formats, grammarPresets);
+      setFormats(finalFormats);
       saveFileFormats(finalFormats);
+      const toml = exportFormatsToToml(finalFormats);
+      const saved = await formatSaveConfig(toml);
+      const sorted = [...saved.formats].sort(
+        (a, b) => b.priority - a.priority || a.id.localeCompare(b.id),
+      );
+      setRegisteredConverters(sorted.length > 0 ? sorted : FALLBACK_FORMAT_CONVERTERS);
       if (grammarDirty) {
         const updated = await settingsSet({ grammar_presets: grammarPresets });
         hydrateClientGrammarFromSettings(updated);
+        setGrammarDirty(false);
       }
-      onSaved?.(`Saved ${finalFormats.length} file formats`);
-      onClose();
+      if (closeAfterSave) {
+        onSaved?.(
+          `Saved ${finalFormats.length} file formats (${saved.rulesSaved} active in autocompare.formats.toml)`,
+        );
+        onClose();
+      } else {
+        setNote(
+          `Saved ${saved.rulesSaved} rule(s) to autocompare.formats.toml & hot-reloaded FormatPluginRegistry`,
+        );
+      }
     } catch (err) {
       setNote(err instanceof Error ? err.message : String(err));
     } finally {
@@ -399,7 +416,17 @@ export default function V2FileFormatsModal({
               <Copy size={11} />
               Copy formats.toml
             </button>
-            {note ? <span className="text-[11px] text-[var(--v2-accent)]">{note}</span> : null}
+            <button
+              type="button"
+              data-testid="v2/file-formats-save-config"
+              disabled={saving}
+              onClick={() => void persistAndHotReload(false)}
+              className="v2-btn"
+            >
+              <RefreshCw size={11} className={saving ? "animate-spin" : ""} />
+              Save &amp; Hot-Reload
+            </button>
+            {note ? <span data-testid="v2/file-formats-note" className="text-[11px] text-[var(--v2-accent)]">{note}</span> : null}
           </div>
           <div className="flex items-center gap-2">
             <button type="button" onClick={onClose} className="v2-btn">
@@ -407,8 +434,9 @@ export default function V2FileFormatsModal({
             </button>
             <button
               type="button"
+              data-testid="v2/file-formats-save"
               disabled={saving}
-              onClick={() => void handleSave()}
+              onClick={() => void persistAndHotReload(true)}
               className="v2-btn v2-btn-primary"
             >
               {saving ? "Saving…" : "Save"}

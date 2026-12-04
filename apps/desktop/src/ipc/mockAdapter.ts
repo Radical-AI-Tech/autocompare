@@ -595,11 +595,214 @@ async function readMockFile(path: string): Promise<MockFileReadResult | null> {
   return null;
 }
 
+interface MockFormatPluginEntry {
+  readonly id: string;
+  readonly name: string;
+  readonly extensions: readonly string[];
+  readonly kind: "canonical_json" | "normalize_eol" | "external" | "custom";
+  readonly grammarPreset?: string;
+  readonly readOnly: boolean;
+  readonly priority: number;
+  readonly sortKeys?: boolean;
+  readonly stripTrailingWhitespace?: boolean;
+}
+
+const DEFAULT_MOCK_FORMAT_CONVERTER: MockFormatPluginEntry = {
+  id: "canonical-json",
+  name: "Canonical JSON",
+  extensions: ["json"],
+  kind: "canonical_json",
+  grammarPreset: "json",
+  readOnly: false,
+  priority: 20,
+  sortKeys: true,
+};
+
+let mockFormatConverters: MockFormatPluginEntry[] = [DEFAULT_MOCK_FORMAT_CONVERTER];
+
+function slugifyMockRuleId(name: string): string {
+  const slug = name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return slug || "custom-format";
+}
+
+function extractMockLogicalExtension(filePath: string): string | null {
+  const trimmed = filePath.trim();
+  const hashIdx = trimmed.indexOf("#");
+  const logical =
+    hashIdx >= 0 && trimmed.slice(hashIdx + 1).trim().replace(/^\/+/, "").length > 0
+      ? trimmed.slice(hashIdx + 1).trim().replace(/^\/+/, "")
+      : trimmed;
+  const fileName = logical.split(/[\\/]/).pop() ?? "";
+  const dot = fileName.lastIndexOf(".");
+  if (dot <= 0) return null;
+  return fileName.slice(dot + 1).toLowerCase();
+}
+
+function findMockFormatConverter(filePath: string): MockFormatPluginEntry | null {
+  const ext = extractMockLogicalExtension(filePath);
+  if (!ext) return null;
+  let best: MockFormatPluginEntry | null = null;
+  for (const conv of mockFormatConverters) {
+    if (conv.extensions.includes(ext)) {
+      if (best === null || conv.priority > best.priority) {
+        best = conv;
+      }
+    }
+  }
+  return best;
+}
+
+function applyMockFormatConverter(conv: MockFormatPluginEntry, raw: string): string {
+  if (conv.kind === "canonical_json") {
+    const sortDeep = (val: unknown): unknown => {
+      if (Array.isArray(val)) return val.map(sortDeep);
+      if (val && typeof val === "object") {
+        const sorted: Record<string, unknown> = {};
+        const keys = conv.sortKeys === false
+          ? Object.keys(val as Record<string, unknown>)
+          : Object.keys(val as Record<string, unknown>).sort();
+        for (const k of keys) {
+          sorted[k] = sortDeep((val as Record<string, unknown>)[k]);
+        }
+        return sorted;
+      }
+      return val;
+    };
+    const parsed = JSON.parse(raw) as unknown;
+    return `${JSON.stringify(sortDeep(parsed), null, 2)}\n`;
+  }
+  if (conv.kind === "normalize_eol") {
+    const norm = raw.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+    if (!conv.stripTrailingWhitespace) return norm;
+    const trailingNewline = norm.endsWith("\n");
+    const trimmed = norm
+      .split("\n")
+      .map((l) => l.replace(/[ \t]+$/, ""))
+      .join("\n");
+    return trailingNewline && !trimmed.endsWith("\n") ? `${trimmed}\n` : trimmed;
+  }
+  return raw;
+}
+
+function parseMockFormatsToml(tomlText: string): MockFormatPluginEntry[] {
+  const blocks: Array<Record<string, string>> = [];
+  let current: Record<string, string> | null = null;
+  const stripComment = (line: string): string => {
+    let inQuotes = false;
+    for (let i = 0; i < line.length; i += 1) {
+      const ch = line[i];
+      if (ch === '"') inQuotes = !inQuotes;
+      else if (ch === "#" && !inQuotes) return line.slice(0, i);
+    }
+    return line;
+  };
+  const unquote = (raw: string): string => {
+    const s = raw.trim();
+    if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) return s.slice(1, -1);
+    throw new Error(`invalid format converter config: expected quoted string, got '${s}'`);
+  };
+  const parseArr = (raw: string): string[] => {
+    const s = raw.trim();
+    if (!s.startsWith("[") || !s.endsWith("]")) {
+      throw new Error(`invalid format converter config: expected string array [...], got '${s}'`);
+    }
+    const inner = s.slice(1, -1).trim();
+    if (!inner) return [];
+    return inner
+      .split(",")
+      .map((p) => p.trim())
+      .filter(Boolean)
+      .map(unquote);
+  };
+  const parseBool = (raw: string): boolean => {
+    const s = raw.trim();
+    if (s === "true") return true;
+    if (s === "false") return false;
+    throw new Error(`invalid format converter config: expected boolean true/false, got '${s}'`);
+  };
+
+  const lines = tomlText.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = stripComment(lines[i] ?? "").trim();
+    if (!line) continue;
+    if (line === "[[format]]") {
+      if (current !== null) blocks.push(current);
+      current = {};
+      continue;
+    }
+    const eqIdx = line.indexOf("=");
+    if (eqIdx < 0) {
+      throw new Error(`invalid format converter config: line ${i + 1}: expected 'key = value'`);
+    }
+    const key = line.slice(0, eqIdx).trim();
+    const val = line.slice(eqIdx + 1).trim();
+    if (current === null) {
+      throw new Error(
+        `invalid format converter config: line ${i + 1}: key '${key}' appears before [[format]] header`,
+      );
+    }
+    current[key] = val;
+  }
+  if (current !== null) blocks.push(current);
+
+  const parsedRules = blocks.map((kv) => {
+    if (kv["name"] === undefined) throw new Error("invalid format converter config: missing 'name'");
+    if (kv["extensions"] === undefined) {
+      throw new Error("invalid format converter config: missing 'extensions'");
+    }
+    if (kv["kind"] === undefined) throw new Error("invalid format converter config: missing 'kind'");
+    const name = unquote(kv["name"]);
+    const extensions = parseArr(kv["extensions"]).map((e) => e.replace(/^\.+/, "").toLowerCase());
+    const kindRaw = unquote(kv["kind"]);
+    if (kindRaw !== "canonical_json" && kindRaw !== "normalize_eol" && kindRaw !== "external") {
+      throw new Error(`invalid format converter config: unsupported converter kind '${kindRaw}'`);
+    }
+    if (kindRaw === "external") {
+      if (kv["program"] === undefined || !unquote(kv["program"]).trim()) {
+        throw new Error("invalid format converter config: external converter requires 'program'");
+      }
+    }
+    const grammarPreset =
+      kv["grammar"] !== undefined ? unquote(kv["grammar"]).trim().toLowerCase() || undefined : undefined;
+    const readOnly = kv["read_only"] !== undefined ? parseBool(kv["read_only"]) : false;
+    const sortKeys = kv["sort_keys"] !== undefined ? parseBool(kv["sort_keys"]) : true;
+    const stripTrailingWhitespace =
+      kv["strip_trailing_whitespace"] !== undefined ? parseBool(kv["strip_trailing_whitespace"]) : false;
+    return {
+      name,
+      extensions,
+      kind: kindRaw as "canonical_json" | "normalize_eol" | "external",
+      ...(grammarPreset ? { grammarPreset } : {}),
+      readOnly,
+      sortKeys,
+      stripTrailingWhitespace,
+    };
+  });
+
+  const total = parsedRules.length;
+  return parsedRules.map((rule, idx) => ({
+    id: `cfg1-${slugifyMockRuleId(rule.name)}-${idx + 1}`,
+    name: rule.name,
+    extensions: rule.extensions,
+    kind: rule.kind,
+    ...(rule.grammarPreset ? { grammarPreset: rule.grammarPreset } : {}),
+    readOnly: rule.readOnly,
+    priority: 100 + (total - idx),
+    sortKeys: rule.sortKeys,
+    stripTrailingWhitespace: rule.stripTrailingWhitespace,
+  }));
+}
+
 export function __mockTextEditResetForTests(): void {
   mockTextEdits.clear();
   mockSuppressedLines.clear();
   mockTextSessions.clear();
   activeMockTextSessionId = "mock-text-1";
+  mockFormatConverters = [DEFAULT_MOCK_FORMAT_CONVERTER];
 }
 
 const mockScopedKv = new Map<string, Map<string, string>>();
@@ -708,41 +911,49 @@ export async function mockInvoke<T>(cmd: string, _args?: Record<string, unknown>
   }
 
   if (cmd === "format_list") {
-    return [
-      {
-        id: "canonical-json",
-        name: "Canonical JSON",
-        extensions: ["json"],
-        kind: "canonical_json",
-        grammarPreset: "json",
-        readOnly: false,
-        priority: 20,
-      },
-    ] as unknown as T;
+    return mockFormatConverters.map((c) => ({
+      id: c.id,
+      name: c.name,
+      extensions: [...c.extensions],
+      kind: c.kind,
+      ...(c.grammarPreset ? { grammarPreset: c.grammarPreset } : {}),
+      readOnly: c.readOnly,
+      priority: c.priority,
+    })) as unknown as T;
   }
 
   if (cmd === "format_convert") {
     const path = strArg(args, ["path"], "");
     const content = strArg(args, ["content"], "");
-    if (path.toLowerCase().endsWith(".json")) {
-      const sortDeep = (val: unknown): unknown => {
-        if (Array.isArray(val)) return val.map(sortDeep);
-        if (val && typeof val === "object") {
-          const sorted: Record<string, unknown> = {};
-          for (const k of Object.keys(val as Record<string, unknown>).sort()) {
-            sorted[k] = sortDeep((val as Record<string, unknown>)[k]);
-          }
-          return sorted;
-        }
-        return val;
-      };
-      const parsed = JSON.parse(content) as unknown;
+    const matched = findMockFormatConverter(path);
+    if (matched) {
       return {
         converted: true,
-        content: `${JSON.stringify(sortDeep(parsed), null, 2)}\n`,
+        content: applyMockFormatConverter(matched, content),
       } as unknown as T;
     }
     return { converted: false, content } as unknown as T;
+  }
+
+  if (cmd === "format_save_config") {
+    const toml = strArg(args, ["toml", "tomlText", "toml_text", "content"], "");
+    const overlay = parseMockFormatsToml(toml);
+    mockFormatConverters = [DEFAULT_MOCK_FORMAT_CONVERTER, ...overlay];
+    const descriptors = mockFormatConverters.map((c) => ({
+      id: c.id,
+      name: c.name,
+      extensions: [...c.extensions],
+      kind: c.kind,
+      ...(c.grammarPreset ? { grammarPreset: c.grammarPreset } : {}),
+      readOnly: c.readOnly,
+      priority: c.priority,
+    }));
+    return {
+      configPath: "/mock-app-config/autocompare/autocompare.formats.toml",
+      rulesSaved: overlay.length,
+      formats: descriptors,
+      warnings: [],
+    } as unknown as T;
   }
 
   if (cmd === "grammar_list") {
@@ -1034,21 +1245,10 @@ export async function mockInvoke<T>(cmd: string, _args?: Record<string, unknown>
         for (const idx of supp) mockSuppressedLines.add(idx);
       }
 
-      const maybeCanonicalizeJson = (filePath: string, raw: string): string => {
-        if (!convertFmt || !filePath.toLowerCase().endsWith(".json")) return raw;
-        const sortDeep = (val: unknown): unknown => {
-          if (Array.isArray(val)) return val.map(sortDeep);
-          if (val && typeof val === "object") {
-            const sorted: Record<string, unknown> = {};
-            for (const k of Object.keys(val as Record<string, unknown>).sort()) {
-              sorted[k] = sortDeep((val as Record<string, unknown>)[k]);
-            }
-            return sorted;
-          }
-          return val;
-        };
-        const parsed = JSON.parse(raw) as unknown;
-        return `${JSON.stringify(sortDeep(parsed), null, 2)}\n`;
+      const maybeConvertMockContent = (filePath: string, raw: string): string => {
+        if (!convertFmt) return raw;
+        const matched = findMockFormatConverter(filePath);
+        return matched ? applyMockFormatConverter(matched, raw) : raw;
       };
 
       let rows: readonly DumpedTextRow[];
@@ -1060,8 +1260,8 @@ export async function mockInvoke<T>(cmd: string, _args?: Record<string, unknown>
       let rightMeta: { readonly bytes?: number; readonly mtimeUnix?: number } | undefined;
 
       if (leftRes !== null && rightRes !== null) {
-        const lContent = maybeCanonicalizeJson(leftPath, leftRes.content);
-        const rContent = maybeCanonicalizeJson(rightPath, rightRes.content);
+        const lContent = maybeConvertMockContent(leftPath, leftRes.content);
+        const rContent = maybeConvertMockContent(rightPath, rightRes.content);
         const lLines = splitMockLines(lContent);
         const rLines = splitMockLines(rContent);
         leftLines = lLines.length;
@@ -1119,15 +1319,16 @@ export async function mockInvoke<T>(cmd: string, _args?: Record<string, unknown>
       base["rightMeta"] = rightMeta ?? { bytes: 24480, mtimeUnix: 1795803600 };
 
       if (hasIgnoreFlags) {
-        const isJsonPair =
-          leftPath.toLowerCase().endsWith(".json") || rightPath.toLowerCase().endsWith(".json");
+        const matchedConv = convertFmt
+          ? findMockFormatConverter(leftPath) ?? findMockFormatConverter(rightPath)
+          : null;
         const applied: Record<string, unknown> = {
           ignoreWhitespace: ws,
           ignoreCase: cs,
           minorUnimportant: minor,
           convertFormat: convertFmt,
         };
-        if (convertFmt && isJsonPair) applied.convertedFormatId = "canonical-json";
+        if (matchedConv) applied.convertedFormatId = matchedConv.id;
         if (enc !== undefined) applied.encoding = enc;
         if (eol !== undefined) applied.eol = eol;
         if (supp !== undefined) applied.suppressedLines = supp;
