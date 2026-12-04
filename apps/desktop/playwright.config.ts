@@ -15,7 +15,7 @@ export default defineConfig({
     baseURL: `http://localhost:${port}`,
   },
   webServer: {
-    command: `pnpm exec vite --port ${port}`,
+    command: `npx vite --port ${port}`,
     url: `http://localhost:${port}`,
     reuseExistingServer: !process.env.PORT,
     env: {
@@ -23,14 +23,29 @@ export default defineConfig({
       VITE_UI_VERSION: process.env.VITE_UI_VERSION || "v2",
     },
   },
-  projects: [
-    {
-      name: "webkit",
-      use: {
-        ...devices["Desktop Safari"],
-        viewport: { width: 1280, height: 800 },
-        deviceScaleFactor: 2,
-      },
-    },
-  ],
+  projects:
+    process.env.PLAYWRIGHT_BROWSER === "chromium"
+      ? [
+          {
+            name: "chromium",
+            use: {
+              ...devices["Desktop Chrome"],
+              viewport: { width: 1280, height: 800 },
+              deviceScaleFactor: 2,
+              launchOptions: {
+                args: ["--no-sandbox", "--disable-setuid-sandbox", "--single-process"],
+              },
+            },
+          },
+        ]
+      : [
+          {
+            name: "webkit",
+            use: {
+              ...devices["Desktop Safari"],
+              viewport: { width: 1280, height: 800 },
+              deviceScaleFactor: 2,
+            },
+          },
+        ],
 });

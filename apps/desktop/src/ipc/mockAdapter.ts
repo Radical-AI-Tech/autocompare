@@ -1403,6 +1403,32 @@ export async function mockInvoke<T>(cmd: string, _args?: Record<string, unknown>
       });
       return diffResult.rows.length as unknown as T;
     }
+    case "text_save_side": {
+      const sessId = strArg(args, ["session"], activeMockTextSessionId);
+      const side = strArg(args, ["side"], "left");
+      const targetPath = strArg(args, ["path"], "");
+      const lower = targetPath.trim().toLowerCase();
+      const isReadOnlyVfs =
+        lower.startsWith("zip://") ||
+        lower.startsWith("tar://") ||
+        lower.startsWith("tgz://") ||
+        lower.startsWith("bcss://") ||
+        lower.includes(".zip#") ||
+        lower.includes(".tar.gz#") ||
+        lower.includes(".tgz#") ||
+        lower.includes(".tar#") ||
+        lower.includes(".bcss#");
+      if (isReadOnlyVfs) {
+        throw new Error(`cannot save to read-only VFS target '${targetPath}'`);
+      }
+      return {
+        session: sessId,
+        side,
+        path: targetPath,
+        lines: 10,
+        bytes: 256,
+      } as unknown as T;
+    }
     case "folder_compare": {
       const masks = typeof args["masks"] === "string" ? (args["masks"] as string) : null;
       mockFolderMasks = masks;

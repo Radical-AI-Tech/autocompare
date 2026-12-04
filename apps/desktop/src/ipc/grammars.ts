@@ -479,7 +479,10 @@ export class GrammarPresetRegistry {
 
   resolveForPath(filePath?: string): GrammarPluginDescriptor | undefined {
     if (!filePath) return undefined;
-    const base = filePath.split(/[\\/]/).pop() ?? "";
+    const hashIdx = filePath.indexOf("#");
+    const sub = hashIdx >= 0 ? filePath.slice(hashIdx + 1).trim().replace(/^\/+/, "") : "";
+    const effective = sub.length > 0 ? sub : filePath;
+    const base = effective.split(/[\\/]/).pop() ?? "";
     const dot = base.lastIndexOf(".");
     if (dot < 0 || dot === base.length - 1) return undefined;
     return this.resolveForExtension(base.slice(dot + 1));

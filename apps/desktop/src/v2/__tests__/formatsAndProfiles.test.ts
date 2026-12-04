@@ -15,7 +15,9 @@ import {
   vfsProviders,
   vfsSchemes,
 } from "../../ipc/vfsAndFormats.ts";
-import { textCompare, textGetRows } from "../../ipc/text.ts";
+import { resolveGrammarForPath } from "../../ipc/grammars.ts";
+import { textCompare, textGetRows, textSaveSide } from "../../ipc/text.ts";
+import { resolveSyntaxLang } from "../utils/syntaxHighlight.ts";
 import {
   DEFAULT_FILE_FORMATS,
   DEFAULT_VFS_PROFILES,
@@ -167,6 +169,12 @@ describe("formatsAndProfiles (BC File Formats, VFS Profiles & GrammarPreset bund
       joinVfsChildUri("/workspace/left/", "src/main.rs"),
       "/workspace/left/src/main.rs",
     );
+    assert.equal(resolveGrammarForPath("zip:///tmp/archive.zip#src/lib.rs")?.id, "rust");
+    assert.equal(resolveGrammarForPath("zip:///tmp/archive.zip#Makefile"), undefined);
+    assert.equal(
+      resolveSyntaxLang("Detected (Everything Else)", "tar:///tmp/pkg.tar.gz#cfg/app.json"),
+      "json",
+    );
   });
 
   it("queries vfsProviders, vfsSchemes, formatList, formatConvert, and textCompare convertFormat", async () => {
@@ -219,6 +227,21 @@ describe("formatsAndProfiles (BC File Formats, VFS Profiles & GrammarPreset bund
       const convPage = await textGetRows(convDto.session, 0, 50);
       assert.ok(convPage.rows.length > 0);
       assert.ok(convPage.rows.every((r) => r.kind === "equal"));
+
+      // Verify formatConvert on VFS #subpath URIs and textSaveSide read-only VFS guard
+      const archiveConverted = await formatConvert(
+        "zip:///tmp/release.zip#config/settings.json",
+        '{"z": 10, "a": 1}',
+      );
+      assert.equal(archiveConverted.converted, true);
+      assert.equal(archiveConverted.content, '{\n  "a": 1,\n  "z": 10\n}\n');
+
+      await assert.rejects(
+        () => textSaveSide(convDto.session, "left", "zip:///tmp/release.zip#config/settings.json"),
+        /read-only VFS/i,
+      );
+      const localSave = await textSaveSide(convDto.session, "left", path.join(tmpDir, "saved.json"));
+      assert.equal(localSave.side, "left");
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

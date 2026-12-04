@@ -37,6 +37,7 @@ import {
   GRAMMAR_REGISTRY_UPDATED_EVENT,
   getGrammarPreset,
 } from "../../ipc/grammars";
+import { parseVfsUri } from "../../ipc/vfsAndFormats";
 import { matchesUnderSessionRules } from "../utils/textReplacements";
 import { resolveSyntaxLang } from "../utils/syntaxHighlight";
 import { addManualAnchor, applyManualAnchors } from "../utils/manualAlign";
@@ -247,9 +248,18 @@ export default function V2TextCompare({
   const redoStackRef = useRef<Array<{ rows: readonly TextRowDto[]; label: string }>>([]);
   const { containerRef, splitPct, dragging, startDrag, resetSplit } = useSplitPane(50);
 
+  const parsedLeftVfs = useMemo(() => parseVfsUri(leftDraft), [leftDraft]);
+  const parsedRightVfs = useMemo(() => parseVfsUri(rightDraft), [rightDraft]);
+
   const watchedPaths = useMemo(
-    () => [leftDraft.trim(), rightDraft.trim()].filter((p) => p.length > 0),
-    [leftDraft, rightDraft],
+    () =>
+      [
+        { raw: leftDraft.trim(), parsed: parsedLeftVfs },
+        { raw: rightDraft.trim(), parsed: parsedRightVfs },
+      ]
+        .filter((x) => x.raw.length > 0 && !x.parsed.readOnly)
+        .map((x) => x.raw),
+    [leftDraft, rightDraft, parsedLeftVfs, parsedRightVfs],
   );
   const { changedPaths, dismiss: dismissReload, resetBaseline } = useExternalChangeWatch({
     paths: watchedPaths,
@@ -1075,6 +1085,11 @@ export default function V2TextCompare({
         setNotice(`No file path set for ${side} side.`);
         return;
       }
+      const parsedTarget = side === "left" ? parsedLeftVfs : parsedRightVfs;
+      if (parsedTarget.readOnly) {
+        setError(`Cannot save directly into read-only VFS URI (${targetPath}).`);
+        return;
+      }
       try {
         const saved = await textSaveSide(summary.session, side, targetPath);
         if (side === "left") setDirtyLeft(false);
@@ -1086,7 +1101,7 @@ export default function V2TextCompare({
         setError(e instanceof Error ? e.message : String(e));
       }
     },
-    [summary, leftDraft, rightDraft, onDirtyChange, flushActiveEdit, resetBaseline],
+    [summary, leftDraft, rightDraft, parsedLeftVfs, parsedRightVfs, dirtyLeft, dirtyRight, onDirtyChange, flushActiveEdit, resetBaseline],
   );
 
   const handleCopyHunkSync = useCallback(
@@ -1265,6 +1280,11 @@ export default function V2TextCompare({
         }
         leftMeta={
           <>
+            {parsedLeftVfs.readOnly ? (
+              <span data-testid="v2/text-readonly-badge-left" className="rounded border border-[var(--v2-border)] bg-[var(--v2-surface-subtle)] px-1.5 py-0.5 text-[9.5px] font-medium text-[var(--v2-fg-muted)]">
+                Read-Only VFS
+              </span>
+            ) : null}
             {dirtyLeft ? (
               <span data-testid="v2/modified-left" className="rounded bg-[var(--v2-chg-bg)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--v2-chg-fg)]">
                 Modified
@@ -1279,6 +1299,11 @@ export default function V2TextCompare({
         }
         rightMeta={
           <>
+            {parsedRightVfs.readOnly ? (
+              <span data-testid="v2/text-readonly-badge-right" className="rounded border border-[var(--v2-border)] bg-[var(--v2-surface-subtle)] px-1.5 py-0.5 text-[9.5px] font-medium text-[var(--v2-fg-muted)]">
+                Read-Only VFS
+              </span>
+            ) : null}
             {dirtyRight ? (
               <span data-testid="v2/modified-right" className="rounded bg-[var(--v2-chg-bg)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--v2-chg-fg)]">
                 Modified

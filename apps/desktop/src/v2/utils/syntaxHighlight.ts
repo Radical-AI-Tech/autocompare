@@ -56,13 +56,16 @@ export function resolveSyntaxLang(formatName: string, filePath?: string): Syntax
   }
 
   if (!filePath) return "plain";
-  const base = filePath.split(/[\\/]/).pop() ?? "";
+  const hashIdx = filePath.indexOf("#");
+  const sub = hashIdx >= 0 ? filePath.slice(hashIdx + 1).trim().replace(/^\/+/, "") : "";
+  const effectivePath = sub.length > 0 ? sub : filePath;
+  const base = effectivePath.split(/[\\/]/).pop() ?? "";
   const dot = base.lastIndexOf(".");
   if (dot < 0) return "plain";
   const ext = base.slice(dot + 1).toLowerCase();
   if (ext === "csv" || ext === "tsv") return "csv";
 
-  const preset = resolveGrammarForPath(filePath);
+  const preset = resolveGrammarForPath(effectivePath);
   if (preset) {
     return preset.uiHighlightLang;
   }
