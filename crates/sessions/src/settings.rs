@@ -1,3 +1,8 @@
+use autocompare_diff::default_grammar_registry;
+use autocompare_grammar_api::{
+    CommentSyntax, GrammarDescriptor, GrammarPlugin, GrammarRegistry, StaticGrammarPlugin,
+    StringSyntax, SyntaxFamily,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
@@ -7,7 +12,7 @@ use crate::error::SessionError;
 /// The current schema version for AppSettings.
 pub const CURRENT_SETTINGS_SCHEMA_VERSION: u32 = 1;
 
-/// Syntax grammar preset defining comment syntax, file associations, and case sensitivity.
+/// Syntax grammar preset defining comment syntax, keywords, file associations, and case sensitivity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GrammarPreset {
     /// Name of the grammar preset (e.g. "rust", "python", "c_cpp", "html_xml", "sql", "default").
@@ -27,6 +32,12 @@ pub struct GrammarPreset {
     /// Whether case differences are considered unimportant under this grammar.
     #[serde(default)]
     pub ignore_case: bool,
+    /// Optional syntax keywords highlighted under this grammar preset.
+    #[serde(default)]
+    pub keywords: Vec<String>,
+    /// Whether block comments nest (e.g. `/* /* ... */ */`).
+    #[serde(default)]
+    pub nested_blocks: bool,
 }
 
 impl GrammarPreset {
@@ -39,6 +50,8 @@ impl GrammarPreset {
             block_comment_start: None,
             block_comment_end: None,
             ignore_case: false,
+            keywords: Vec::new(),
+            nested_blocks: false,
         }
     }
 
@@ -67,64 +80,52 @@ impl GrammarPreset {
         self
     }
 
+    /// Builder method to set highlighted language keywords.
+    pub fn with_keywords(mut self, keywords: Vec<String>) -> Self {
+        self.keywords = keywords;
+        self
+    }
+
+    /// Builder method to enable nested block comments.
+    pub fn with_nested_blocks(mut self, nested: bool) -> Self {
+        self.nested_blocks = nested;
+        self
+    }
+
     /// Default generic grammar preset with no special comment syntax.
     pub fn default_preset() -> Self {
-        Self {
-            name: "default".to_string(),
-            extensions: Vec::new(),
-            line_comment_prefix: None,
-            block_comment_start: None,
-            block_comment_end: None,
-            ignore_case: false,
-        }
+        Self::new("default")
     }
 
     /// C/C++/Java/Rust/JavaScript/Go style comments (`//` and `/* ... */`).
     pub fn c_style(name: impl Into<String>, extensions: Vec<String>) -> Self {
-        Self {
-            name: name.into(),
-            extensions,
-            line_comment_prefix: Some("//".to_string()),
-            block_comment_start: Some("/*".to_string()),
-            block_comment_end: Some("*/".to_string()),
-            ignore_case: false,
-        }
+        Self::new(name)
+            .with_extensions(extensions)
+            .with_line_comment("//")
+            .with_block_comment("/*", "*/")
     }
 
     /// Python/Shell/Ruby/YAML style line comments (`#`).
     pub fn hash_style(name: impl Into<String>, extensions: Vec<String>) -> Self {
-        Self {
-            name: name.into(),
-            extensions,
-            line_comment_prefix: Some("#".to_string()),
-            block_comment_start: None,
-            block_comment_end: None,
-            ignore_case: false,
-        }
+        Self::new(name)
+            .with_extensions(extensions)
+            .with_line_comment("#")
     }
 
     /// SQL style comments (`--` and `/* ... */`).
     pub fn sql_style(name: impl Into<String>, extensions: Vec<String>) -> Self {
-        Self {
-            name: name.into(),
-            extensions,
-            line_comment_prefix: Some("--".to_string()),
-            block_comment_start: Some("/*".to_string()),
-            block_comment_end: Some("*/".to_string()),
-            ignore_case: true,
-        }
+        Self::new(name)
+            .with_extensions(extensions)
+            .with_line_comment("--")
+            .with_block_comment("/*", "*/")
+            .with_ignore_case(true)
     }
 
     /// HTML / XML style comments (`<!-- ... -->`).
     pub fn xml_style(name: impl Into<String>, extensions: Vec<String>) -> Self {
-        Self {
-            name: name.into(),
-            extensions,
-            line_comment_prefix: None,
-            block_comment_start: Some("<!--".to_string()),
-            block_comment_end: Some("-->".to_string()),
-            ignore_case: false,
-        }
+        Self::new(name)
+            .with_extensions(extensions)
+            .with_block_comment("<!--", "-->")
     }
 
     /// Checks whether this grammar preset handles the given file extension.
@@ -161,75 +162,94 @@ impl GrammarPreset {
         }
     }
 
-    /// Standard suite of built-in grammar presets for common languages.
+    /// Converts a compile-time [`GrammarDescriptor`] into a serializable [`GrammarPreset`].
+    #[must_use]
+    pub fn from_descriptor(desc: &GrammarDescriptor) -> Self {
+        let primary = desc.primary_comment();
+        Self {
+            name: desc.id.clone(),
+            extensions: desc.extensions.clone(),
+            line_comment_prefix: primary.and_then(|c| c.line_prefix.clone()),
+            block_comment_start: primary.and_then(|c| c.block_start.clone()),
+            block_comment_end: primary.and_then(|c| c.block_end.clone()),
+            ignore_case: desc.ignore_case,
+            keywords: desc.keywords.clone(),
+            nested_blocks: primary.is_some_and(|c| c.nested_blocks),
+        }
+    }
+
+    /// Converts this [`GrammarPreset`] into a [`GrammarDescriptor`] for [`GrammarRegistry`] registration.
+    #[must_use]
+    pub fn to_descriptor(&self) -> GrammarDescriptor {
+        let mut comments = Vec::new();
+        let has_line = self
+            .line_comment_prefix
+            .as_deref()
+            .is_some_and(|s| !s.is_empty());
+        let has_block = self
+            .block_comment_start
+            .as_deref()
+            .is_some_and(|s| !s.is_empty())
+            && self
+                .block_comment_end
+                .as_deref()
+                .is_some_and(|s| !s.is_empty());
+        if has_line || has_block {
+            comments.push(CommentSyntax {
+                line_prefix: self.line_comment_prefix.clone().filter(|s| !s.is_empty()),
+                block_start: if has_block {
+                    self.block_comment_start.clone()
+                } else {
+                    None
+                },
+                block_end: if has_block {
+                    self.block_comment_end.clone()
+                } else {
+                    None
+                },
+                nested_blocks: self.nested_blocks
+                    || matches!(self.name.as_str(), "rust" | "swift" | "kotlin"),
+            });
+        }
+        let family = if self.name == "default" && self.extensions.is_empty() {
+            SyntaxFamily::Plain
+        } else {
+            match self.name.as_str() {
+                "json" => SyntaxFamily::Json,
+                "yaml" => SyntaxFamily::Yaml,
+                "html_xml" | "xml" | "html" => SyntaxFamily::Xml,
+                "markdown" => SyntaxFamily::Markdown,
+                "sql" => SyntaxFamily::Sql,
+                "toml" => SyntaxFamily::Toml,
+                "shell" => SyntaxFamily::Shell,
+                "diff" => SyntaxFamily::Diff,
+                _ => SyntaxFamily::Code,
+            }
+        };
+        GrammarDescriptor::new(self.name.clone(), self.name.clone())
+            .with_family(family)
+            .with_extensions(self.extensions.iter().map(String::as_str))
+            .with_comments(comments)
+            .with_strings([StringSyntax::double_quoted(), StringSyntax::single_quoted()])
+            .with_keywords(self.keywords.iter().map(String::as_str))
+            .with_ignore_case(self.ignore_case)
+            .with_priority(25)
+    }
+
+    /// Wraps this preset into a boxed [`GrammarPlugin`].
+    #[must_use]
+    pub fn into_plugin(&self) -> Box<dyn GrammarPlugin> {
+        Box::new(StaticGrammarPlugin::new(self.to_descriptor()))
+    }
+
+    /// Standard suite of built-in grammar presets sourced from [`default_grammar_registry`].
+    #[must_use]
     pub fn builtin_presets() -> Vec<Self> {
-        vec![
-            Self::default_preset(),
-            Self::c_style(
-                "c_cpp",
-                vec![
-                    "c".to_string(),
-                    "cpp".to_string(),
-                    "cc".to_string(),
-                    "h".to_string(),
-                    "hpp".to_string(),
-                    "cxx".to_string(),
-                    "hxx".to_string(),
-                ],
-            ),
-            Self::c_style("rust", vec!["rs".to_string()]),
-            Self::c_style(
-                "javascript",
-                vec![
-                    "js".to_string(),
-                    "jsx".to_string(),
-                    "ts".to_string(),
-                    "tsx".to_string(),
-                    "mjs".to_string(),
-                    "cjs".to_string(),
-                ],
-            ),
-            Self::c_style("java", vec!["java".to_string()]),
-            Self::c_style("csharp", vec!["cs".to_string()]),
-            Self::c_style("go", vec!["go".to_string()]),
-            Self::c_style("swift", vec!["swift".to_string()]),
-            Self::c_style("kotlin", vec!["kt".to_string(), "kts".to_string()]),
-            Self::c_style("php", vec!["php".to_string(), "phtml".to_string()]),
-            Self::hash_style(
-                "python",
-                vec!["py".to_string(), "pyw".to_string(), "pyi".to_string()],
-            ),
-            Self::hash_style(
-                "shell",
-                vec![
-                    "sh".to_string(),
-                    "bash".to_string(),
-                    "zsh".to_string(),
-                    "fish".to_string(),
-                ],
-            ),
-            Self::hash_style("ruby", vec!["rb".to_string()]),
-            Self::hash_style("yaml", vec!["yaml".to_string(), "yml".to_string()]),
-            Self::hash_style("toml", vec!["toml".to_string()]),
-            Self::sql_style("sql", vec!["sql".to_string()]),
-            Self::xml_style(
-                "html_xml",
-                vec![
-                    "html".to_string(),
-                    "htm".to_string(),
-                    "xml".to_string(),
-                    "svg".to_string(),
-                    "xhtml".to_string(),
-                ],
-            ),
-            Self::c_style(
-                "css",
-                vec!["css".to_string(), "scss".to_string(), "less".to_string()],
-            ),
-            Self::default_preset().with_extensions(vec!["json".to_string()]),
-            Self::hash_style("markdown", vec!["md".to_string(), "markdown".to_string()]),
-            Self::default_preset().with_extensions(vec!["diff".to_string(), "patch".to_string()]),
-        ]
+        default_grammar_registry()
+            .descriptors()
+            .iter()
+            .map(Self::from_descriptor)
+            .collect()
     }
 }
 
@@ -428,6 +448,26 @@ impl AppSettings {
     pub fn with_grammar_presets(mut self, presets: Vec<GrammarPreset>) -> Self {
         self.grammar_presets = presets;
         self
+    }
+
+    /// Builds a [`GrammarRegistry`] combining [`default_grammar_registry`] with user-configured presets.
+    #[must_use]
+    pub fn grammar_registry(&self) -> GrammarRegistry {
+        let mut reg = default_grammar_registry();
+        for preset in &self.grammar_presets {
+            if reg
+                .descriptor_by_id(&preset.name)
+                .is_some_and(|b| Self::from_descriptor_matches(b, preset))
+            {
+                continue;
+            }
+            let _ = reg.register(preset.into_plugin());
+        }
+        reg
+    }
+
+    fn from_descriptor_matches(desc: &GrammarDescriptor, preset: &GrammarPreset) -> bool {
+        &GrammarPreset::from_descriptor(desc) == preset
     }
 
     /// Returns true if the settings document is locked.

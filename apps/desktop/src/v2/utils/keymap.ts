@@ -1,8 +1,13 @@
+import { uiPrefsStore, type ScopedStoreClient } from "../../ipc/store.ts";
+import {
+  PREF_DESCRIPTORS,
+  readPrefRaw,
+  writePrefRaw,
+} from "./prefsStoreBridge.ts";
+
 export type KeymapPreset = "default" | "bc" | "vim" | "emacs";
 
 export type KeymapAction = "nextSection" | "prevSection" | "openFind" | "copyLeft" | "copyRight" | null;
-
-const KEYMAP_STORAGE_KEY = "autocompare:v2:keymap";
 
 export function normalizeKeymapPreset(raw: unknown): KeymapPreset {
   if (raw === "bc" || raw === "vim" || raw === "emacs" || raw === "default") return raw;
@@ -10,22 +15,21 @@ export function normalizeKeymapPreset(raw: unknown): KeymapPreset {
 }
 
 export function loadKeymapPreset(): KeymapPreset {
-  try {
-    if (typeof window === "undefined" || !window.localStorage) return "default";
-    return normalizeKeymapPreset(window.localStorage.getItem(KEYMAP_STORAGE_KEY));
-  } catch {
-    return "default";
-  }
+  return normalizeKeymapPreset(readPrefRaw(PREF_DESCRIPTORS.keymap));
 }
 
 export function saveKeymapPreset(preset: KeymapPreset): void {
-  try {
-    if (typeof window === "undefined" || !window.localStorage) return;
-    window.localStorage.setItem(KEYMAP_STORAGE_KEY, preset);
-    window.dispatchEvent(new CustomEvent("autocompare:keymap-changed", { detail: preset }));
-  } catch {
-    // Ignore storage errors
+  const safe = normalizeKeymapPreset(preset);
+  writePrefRaw(PREF_DESCRIPTORS.keymap, safe);
+  if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+    window.dispatchEvent(new CustomEvent("autocompare:keymap-changed", { detail: safe }));
   }
+}
+
+export async function loadKeymapPresetAsync(
+  store: ScopedStoreClient = uiPrefsStore,
+): Promise<KeymapPreset> {
+  return normalizeKeymapPreset(await store.getRaw(PREF_DESCRIPTORS.keymap.storeKey));
 }
 
 export interface KeyEventLike {

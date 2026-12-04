@@ -1,3 +1,9 @@
+import {
+  getGrammarPreset,
+  resolveGrammarForPath,
+  type GrammarPluginDescriptor,
+} from "../../ipc/grammars.ts";
+
 export interface TextReplacementRule {
   readonly id: string;
   readonly left: string;
@@ -46,6 +52,49 @@ export const DEFAULT_UNIMPORTANT_PRESETS: readonly Omit<UnimportantRule, "id">[]
     enabled: true,
   },
 ];
+
+function escapeRegexLiteral(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Builds `UnimportantRule` comment matchers directly from a `GrammarPluginDescriptor`
+ * (or a preset id / file path resolved via `GrammarPresetRegistry`).
+ */
+export function unimportantRulesFromGrammar(
+  grammarOrPath: GrammarPluginDescriptor | string,
+): UnimportantRule[] {
+  const desc =
+    typeof grammarOrPath === "object"
+      ? grammarOrPath
+      : getGrammarPreset(grammarOrPath) ?? resolveGrammarForPath(grammarOrPath);
+  if (!desc || desc.comments.length === 0) return [];
+
+  const rules: UnimportantRule[] = [];
+  desc.comments.forEach((comment, idx) => {
+    if (comment.linePrefix) {
+      rules.push({
+        id: `grammar-${desc.id}-line-${idx}`,
+        name: `${desc.title} Line Comments (${comment.linePrefix})`,
+        pattern: `${escapeRegexLiteral(comment.linePrefix)}.*$`,
+        regex: true,
+        caseSensitive: !desc.ignoreCase,
+        enabled: true,
+      });
+    }
+    if (comment.blockStart && comment.blockEnd) {
+      rules.push({
+        id: `grammar-${desc.id}-block-${idx}`,
+        name: `${desc.title} Block Comments (${comment.blockStart}...${comment.blockEnd})`,
+        pattern: `${escapeRegexLiteral(comment.blockStart)}.*?${escapeRegexLiteral(comment.blockEnd)}`,
+        regex: true,
+        caseSensitive: !desc.ignoreCase,
+        enabled: true,
+      });
+    }
+  });
+  return rules;
+}
 
 /**
  * Strips all enabled unimportant text / grammar spans from a line.

@@ -29,6 +29,7 @@ import {
   loadHomeSidebarPrefs,
   saveHomeSidebarPrefs,
 } from "../utils/homePrefs";
+import { PREFS_HYDRATED_EVENT } from "../utils/prefsStoreBridge";
 import {
   loadPinnedSessionIds,
   savePinnedSessionIds,
@@ -106,6 +107,19 @@ export default function V2Home({
     void refreshSessions();
     setPinnedIds(loadPinnedSessionIds());
   }, [refreshSignal]);
+
+  useEffect(() => {
+    const onHydrated = (): void => {
+      const nextSidebar = loadHomeSidebarPrefs();
+      setSidebarOpen(nextSidebar.open);
+      setSidebarWidth(nextSidebar.width);
+      sidebarWidthRef.current = nextSidebar.width;
+      sidebarOpenRef.current = nextSidebar.open;
+      setPinnedIds(loadPinnedSessionIds());
+    };
+    window.addEventListener(PREFS_HYDRATED_EVENT, onHydrated);
+    return () => window.removeEventListener(PREFS_HYDRATED_EVENT, onHydrated);
+  }, []);
 
   // Persist dock open/collapsed state immediately
   useEffect(() => {

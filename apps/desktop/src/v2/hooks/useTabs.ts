@@ -4,6 +4,7 @@ import { sessionSave } from "../../ipc/session";
 import type { SessionKind, V2Tab } from "../types";
 import { getComparator, inferComparatorForPaths } from "../plugins/registry";
 import { inferDropKind } from "../utils/dropKind";
+import { PREFS_HYDRATED_EVENT } from "../utils/prefsStoreBridge";
 import {
   isRestoreLastSessionEnabled,
   loadLastSessionSnapshot,
@@ -66,6 +67,31 @@ export function useTabs({ onResetCommands }: UseTabsOptions) {
   const activeTab = tabs.find((t) => t.id === activeId) ?? HOME_TAB;
   const activeTabRef = useRef<V2Tab>(activeTab);
   activeTabRef.current = activeTab;
+
+  useEffect(() => {
+    const onHydrated = (): void => {
+      setTabs((prev) => {
+        if (prev.length > 1 || !isRestoreLastSessionEnabled()) return prev;
+        const snap = loadLastSessionSnapshot();
+        if (!snap) return prev;
+        const restoredId = `restored-${snap.kind}`;
+        setActiveId(restoredId);
+        return [
+          HOME_TAB,
+          {
+            id: restoredId,
+            kind: snap.kind,
+            title: snap.title,
+            leftPath: snap.leftPath,
+            rightPath: snap.rightPath,
+            dirty: false,
+          },
+        ];
+      });
+    };
+    window.addEventListener(PREFS_HYDRATED_EVENT, onHydrated);
+    return () => window.removeEventListener(PREFS_HYDRATED_EVENT, onHydrated);
+  }, []);
 
   useEffect(() => {
     if (activeTab.kind !== "home") {

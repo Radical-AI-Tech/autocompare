@@ -1,9 +1,14 @@
-import type { SessionKind } from "../types";
-
-const PINNED_KEY = "autocompare:v2:pinnedSessions";
-const RESTORE_ENABLED_KEY = "autocompare:v2:restoreLastSession";
-const LAST_SESSION_KEY = "autocompare:v2:lastSession";
-const FILE_WATCH_MODE_KEY = "autocompare:v2:fileWatchMode";
+import {
+  ephemeralSessionStore,
+  uiPrefsStore,
+  type ScopedStoreClient,
+} from "../../ipc/store.ts";
+import type { SessionKind } from "../types.ts";
+import {
+  PREF_DESCRIPTORS,
+  readPrefRaw,
+  writePrefRaw,
+} from "./prefsStoreBridge.ts";
 
 export type FileWatchMode = "prompt" | "auto" | "off";
 
@@ -14,25 +19,33 @@ export interface LastSessionSnapshot {
   readonly title: string;
 }
 
-export function loadPinnedSessionIds(): string[] {
+function parsePinnedIds(raw: string | null): string[] {
+  if (!raw) return [];
   try {
-    if (typeof window === "undefined" || !window.localStorage) return [];
-    const raw = window.localStorage.getItem(PINNED_KEY);
-    if (!raw) return [];
     const parsed: unknown = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === "string") : [];
+    return Array.isArray(parsed)
+      ? parsed.filter((v): v is string => typeof v === "string")
+      : [];
   } catch {
     return [];
   }
 }
 
+export function loadPinnedSessionIds(): string[] {
+  return parsePinnedIds(readPrefRaw(PREF_DESCRIPTORS.pinnedSessions));
+}
+
 export function savePinnedSessionIds(ids: readonly string[]): void {
-  try {
-    if (typeof window === "undefined" || !window.localStorage) return;
-    window.localStorage.setItem(PINNED_KEY, JSON.stringify(Array.from(new Set(ids))));
-  } catch {
-    // Ignore storage errors
-  }
+  writePrefRaw(
+    PREF_DESCRIPTORS.pinnedSessions,
+    JSON.stringify(Array.from(new Set(ids))),
+  );
+}
+
+export async function loadPinnedSessionIdsAsync(
+  store: ScopedStoreClient = uiPrefsStore,
+): Promise<string[]> {
+  return parsePinnedIds(await store.getRaw(PREF_DESCRIPTORS.pinnedSessions.storeKey));
 }
 
 export function togglePinnedId(current: readonly string[], id: string): string[] {
@@ -54,37 +67,20 @@ export function sortSessionsWithPins<T extends { readonly id: string }>(
 }
 
 export function isRestoreLastSessionEnabled(): boolean {
-  try {
-    if (typeof window === "undefined" || !window.localStorage) return false;
-    return window.localStorage.getItem(RESTORE_ENABLED_KEY) === "1";
-  } catch {
-    return false;
-  }
+  return readPrefRaw(PREF_DESCRIPTORS.restoreLastSession) === "1";
 }
 
 export function setRestoreLastSessionEnabled(enabled: boolean): void {
-  try {
-    if (typeof window === "undefined" || !window.localStorage) return;
-    window.localStorage.setItem(RESTORE_ENABLED_KEY, enabled ? "1" : "0");
-  } catch {
-    // Ignore storage errors
-  }
+  writePrefRaw(PREF_DESCRIPTORS.restoreLastSession, enabled ? "1" : "0");
 }
 
 export function saveLastSessionSnapshot(snapshot: LastSessionSnapshot): void {
-  try {
-    if (typeof window === "undefined" || !window.localStorage) return;
-    window.localStorage.setItem(LAST_SESSION_KEY, JSON.stringify(snapshot));
-  } catch {
-    // Ignore storage errors
-  }
+  writePrefRaw(PREF_DESCRIPTORS.lastSession, JSON.stringify(snapshot));
 }
 
-export function loadLastSessionSnapshot(): LastSessionSnapshot | null {
+function parseLastSessionSnapshot(raw: string | null): LastSessionSnapshot | null {
+  if (!raw) return null;
   try {
-    if (typeof window === "undefined" || !window.localStorage) return null;
-    const raw = window.localStorage.getItem(LAST_SESSION_KEY);
-    if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<LastSessionSnapshot>;
     if (!parsed || typeof parsed.kind !== "string" || typeof parsed.title !== "string") {
       return null;
@@ -100,26 +96,31 @@ export function loadLastSessionSnapshot(): LastSessionSnapshot | null {
   }
 }
 
+export function loadLastSessionSnapshot(): LastSessionSnapshot | null {
+  return parseLastSessionSnapshot(readPrefRaw(PREF_DESCRIPTORS.lastSession));
+}
+
+export async function loadLastSessionSnapshotAsync(
+  store: ScopedStoreClient = ephemeralSessionStore,
+): Promise<LastSessionSnapshot | null> {
+  return parseLastSessionSnapshot(
+    await store.getRaw(PREF_DESCRIPTORS.lastSession.storeKey),
+  );
+}
+
 export function normalizeFileWatchMode(raw: unknown): FileWatchMode {
   if (raw === "auto" || raw === "off" || raw === "prompt") return raw;
   return "prompt";
 }
 
 export function loadFileWatchMode(): FileWatchMode {
-  try {
-    if (typeof window === "undefined" || !window.localStorage) return "prompt";
-    return normalizeFileWatchMode(window.localStorage.getItem(FILE_WATCH_MODE_KEY));
-  } catch {
-    return "prompt";
-  }
+  return normalizeFileWatchMode(readPrefRaw(PREF_DESCRIPTORS.fileWatchMode));
 }
 
 export function saveFileWatchMode(mode: FileWatchMode): void {
-  try {
-    if (typeof window === "undefined" || !window.localStorage) return;
-    window.localStorage.setItem(FILE_WATCH_MODE_KEY, mode);
-    window.dispatchEvent(new CustomEvent("autocompare:filewatch-changed", { detail: mode }));
-  } catch {
-    // Ignore storage errors
+  const safe = normalizeFileWatchMode(mode);
+  writePrefRaw(PREF_DESCRIPTORS.fileWatchMode, safe);
+  if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+    window.dispatchEvent(new CustomEvent("autocompare:filewatch-changed", { detail: safe }));
   }
 }

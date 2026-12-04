@@ -1,0 +1,28 @@
+[package]
+name = "autocompare-store-redb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Compile-time StorageBackend plugin backed by upstream cberner/redb (native files, RAM, and Wasm OPFS)"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[[bench]]
+name = "store_bench"
+harness = false
+
+[lints]
+workspace = true
+
+[dependencies]
+autocompare-store-api = { path = "../store-api" }
+redb = "5.0.1"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+web-sys = { version = "0.3", features = ["FileSystemReadWriteOptions", "FileSystemSyncAccessHandle"] }
+
+[dev-dependencies]
+tempfile = "3"

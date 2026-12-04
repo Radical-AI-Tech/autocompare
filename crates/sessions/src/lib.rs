@@ -1,6 +1,7 @@
 //! Session, workspace, and application settings persistence layer for AutoCompare.
 //!
-//! Provides schema-versioned serialization, deserialization, and safe migrations
+//! Provides schema-versioned serialization, deserialization, safe migrations,
+//! and backend-agnostic [`SessionStore`] persistence over [`autocompare_store_api::StorageBackend`]
 //! for:
 //! - [`SessionDocument`] / [`SessionConfig`]: Multi-tab compare sessions with paths and options.
 //! - [`WorkspaceDocument`] / [`WorkspaceConfig`]: Multi-session workspace definitions and window layout state.
@@ -13,6 +14,7 @@ pub mod event_log;
 pub mod options;
 pub mod session;
 pub mod settings;
+pub mod store;
 pub mod workspace;
 
 pub use error::SessionError;
@@ -47,6 +49,13 @@ pub use session::{
 pub use settings::{
     AppSettings, CURRENT_SETTINGS_SCHEMA_VERSION, GrammarPreset, default_grammar_presets,
     migrate_settings,
+};
+pub use store::{
+    LegacyMigrationReport, SessionStore, StoredSessionEntry, delete_session_in,
+    has_legacy_json_artifacts, is_valid_record_id, kv_del_in, kv_get_in, kv_list_in, kv_put_in,
+    list_sessions_in, load_event_log_in, load_session_in, load_settings_in, load_workspace_in,
+    migrate_legacy_dir_into_store, migrate_legacy_roots_into_store, save_event_log_in,
+    save_session_in, save_settings_in, save_workspace_in,
 };
 pub use workspace::{
     CURRENT_WORKSPACE_SCHEMA_VERSION, WindowLayout, WorkspaceConfig, WorkspaceDocument,

@@ -1,12 +1,16 @@
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
+import { getBrowserOpfsBridge, isStorageIpcCommand } from "./opfsBridge.ts";
 
 /**
  * Unified frontend IPC transport.
  *
  * Transport resolution order:
  * 1. HTTP JSON-RPC (`window.__AUTOCOMPARE_RPC__` or `VITE_RPC_URL` for `autocompare web`)
- * 2. Mock / browser preview (`VITE_MOCK_IPC=1` or running outside Tauri without RPC config)
- * 3. Native Tauri desktop IPC (`@tauri-apps/api/core` `invoke`)
+ * 2. Browser OPFS Dedicated Web Worker (`opfsStoreWorker.ts` -> Wasm `RedbStore` / OPFS `SyncAccessHandle`)
+ *    for `store_*`, `session_*`, and `settings_*` when running in a browser outside Tauri
+ *    with `VITE_MOCK_IPC !== "1"`
+ * 3. Mock / browser preview (`VITE_MOCK_IPC=1` or non-storage commands outside Tauri)
+ * 4. Native Tauri desktop IPC (`@tauri-apps/api/core` `invoke`)
  */
 export interface HttpRpcConfig {
   url: string;
@@ -58,24 +62,22 @@ function getHttpRpcConfig(): HttpRpcConfig | null {
       return w.__AUTOCOMPARE_RPC__;
     }
   }
-  const envUrl = import.meta.env.VITE_RPC_URL as string | undefined;
+  const envUrl = import.meta.env?.VITE_RPC_URL as string | undefined;
   if (envUrl && envUrl.trim().length > 0) {
-    const envToken = import.meta.env.VITE_RPC_TOKEN as string | undefined;
+    const envToken = import.meta.env?.VITE_RPC_TOKEN as string | undefined;
     return { url: envUrl.trim(), token: envToken };
   }
   return null;
 }
 
-function isMockIpc(): boolean {
-  if (import.meta.env.VITE_MOCK_IPC === "1") return true;
-  if (getHttpRpcConfig() !== null) return false;
-  if (typeof window !== "undefined") {
-    const w = window as unknown as Record<string, unknown>;
-    if (w["__TAURI_INTERNALS__"] === undefined && w["__TAURI__"] === undefined) {
-      return true;
-    }
-  }
-  return false;
+function isOutsideTauri(): boolean {
+  if (typeof window === "undefined") return true;
+  const w = window as unknown as Record<string, unknown>;
+  return w["__TAURI_INTERNALS__"] === undefined && w["__TAURI__"] === undefined;
+}
+
+function isForcedMockIpc(): boolean {
+  return import.meta.env?.VITE_MOCK_IPC === "1";
 }
 
 async function httpRpcInvoke<T>(
@@ -106,11 +108,17 @@ async function httpRpcInvoke<T>(
 
 export async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   const rpcCfg = getHttpRpcConfig();
-  if (rpcCfg !== null && import.meta.env.VITE_MOCK_IPC !== "1") {
+  if (rpcCfg !== null && !isForcedMockIpc()) {
     return httpRpcInvoke<T>(rpcCfg, cmd, args);
   }
-  if (isMockIpc()) {
-    const mod = await import("./mockAdapter");
+  if (!isForcedMockIpc() && isOutsideTauri() && isStorageIpcCommand(cmd)) {
+    const opfs = await getBrowserOpfsBridge();
+    if (opfs !== null) {
+      return opfs.invoke<T>(cmd, args);
+    }
+  }
+  if (isForcedMockIpc() || isOutsideTauri()) {
+    const mod = await import("./mockAdapter.ts");
     return mod.mockInvoke<T>(cmd, args);
   }
   return tauriInvoke<T>(cmd, args);
@@ -118,6 +126,6 @@ export async function invoke<T>(cmd: string, args?: Record<string, unknown>): Pr
 
 /** Test-only helper forwarded to the lazy mock adapter. */
 export async function __mockTextEditResetForTests(): Promise<void> {
-  const mod = await import("./mockAdapter");
+  const mod = await import("./mockAdapter.ts");
   mod.__mockTextEditResetForTests();
 }
