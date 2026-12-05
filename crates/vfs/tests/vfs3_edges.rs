@@ -12,10 +12,12 @@ use std::path::PathBuf;
 use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
 
+#[cfg(unix)]
+use autocompare_vfs::{LocalFs, WalkOptions};
 use autocompare_vfs::{
-    LocalFs, SnapshotFs, TarGzFs, Vfs, VfsError, VfsPath, WalkOptions, ZipFs,
-    archive_tar::create_tar_gz_archive, archive_zip::create_zip_archive, deserialize_bcss,
-    serialize_bcss_compressed, serialize_bcss_json,
+    SnapshotFs, TarGzFs, Vfs, VfsError, VfsPath, ZipFs, archive_tar::create_tar_gz_archive,
+    archive_zip::create_zip_archive, deserialize_bcss, serialize_bcss_compressed,
+    serialize_bcss_json,
 };
 
 /// Returns an isolated scratch directory for the calling edge test.

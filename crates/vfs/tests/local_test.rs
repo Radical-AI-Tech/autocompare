@@ -7,7 +7,9 @@ use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::symlink;
 
-use autocompare_vfs::{LocalFs, Vfs, VfsError, VfsPath, WalkOptions};
+#[cfg(unix)]
+use autocompare_vfs::WalkOptions;
+use autocompare_vfs::{LocalFs, Vfs, VfsError, VfsPath};
 
 #[test]
 fn test_local_fs_basic_operations() {
