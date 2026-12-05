@@ -98,9 +98,12 @@ jobs:
 
       - name: Install desktop frontend dependencies & Tauri CLI
         working-directory: apps/desktop
+        shell: bash
         run: |
+          set -euo pipefail
           npm ci --no-audit --no-fund
-          npm install -g --no-audit --no-fund @tauri-apps/cli@^2
+          npm install --prefix "${RUNNER_TEMP}/tauri-cli" --no-audit --no-fund @tauri-apps/cli@^2
+          node -e 'const fs=require("node:fs"),p=require("node:path");fs.appendFileSync(process.env.GITHUB_PATH,p.join(process.env.RUNNER_TEMP,"tauri-cli","node_modules",".bin")+"\n");'
 
       - name: Run Rust workspace tests
         run: cargo test --workspace
@@ -150,6 +153,7 @@ jobs:
           name: AutoCompare ${{ steps.meta.outputs.tag }}
           target_commitish: ${{ github.sha }}
           draft: false
+          prerelease: ${{ contains(steps.meta.outputs.tag, '-') }}
           generate_release_notes: true
           files: |
             dist/AutoCompare-*-macos-*.dmg

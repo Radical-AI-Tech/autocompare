@@ -28,6 +28,23 @@ const DEFAULT_STAGED_WASM_BG = "/wasm/autocompare_store_redb_bg.wasm";
 
 let hostPromise: Promise<OpfsWorkerHost> | null = null;
 
+function resolveDefaultStagedWasmUrls(): { jsUrl: string; bgUrl: string } {
+  const href =
+    typeof self !== "undefined" && typeof self.location?.href === "string"
+      ? self.location.href
+      : "";
+  if (href.includes("/assets/")) {
+    return {
+      jsUrl: new URL("../wasm/autocompare_store_redb.js", href).href,
+      bgUrl: new URL("../wasm/autocompare_store_redb_bg.wasm", href).href,
+    };
+  }
+  return {
+    jsUrl: DEFAULT_STAGED_WASM_JS,
+    bgUrl: DEFAULT_STAGED_WASM_BG,
+  };
+}
+
 /**
  * Probes whether the `WasmOpfsStore` JS/Wasm bundle is available before touching
  * any OPFS file handle. Any runtime error raised later when opening the database
@@ -41,14 +58,16 @@ async function probeWasmStoreFactory(): Promise<WasmStoreBoundFactory | null> {
     return g.__AUTOCOMPARE_WASM_STORE_FACTORY__;
   }
 
+  const defaults = resolveDefaultStagedWasmUrls();
   const configuredJs = (import.meta.env?.VITE_STORE_REDB_WASM_JS as string | undefined)?.trim();
-  const wasmJsUrl = configuredJs && configuredJs.length > 0 ? configuredJs : DEFAULT_STAGED_WASM_JS;
+  const isDefaultJs = !configuredJs || configuredJs.length === 0;
+  const wasmJsUrl = isDefaultJs ? defaults.jsUrl : configuredJs;
 
   try {
     const mod = (await import(/* @vite-ignore */ wasmJsUrl)) as WasmRedbModule;
     if (typeof mod.default === "function") {
-      if (wasmJsUrl === DEFAULT_STAGED_WASM_JS) {
-        await mod.default(DEFAULT_STAGED_WASM_BG);
+      if (isDefaultJs) {
+        await mod.default(defaults.bgUrl);
       } else {
         await mod.default();
       }

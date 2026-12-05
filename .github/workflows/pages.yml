@@ -7,6 +7,8 @@ on:
       - "apps/desktop/**"
       - "crates/store-api/**"
       - "crates/store-redb/**"
+      - "xtask/**"
+      - "Cargo.lock"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 

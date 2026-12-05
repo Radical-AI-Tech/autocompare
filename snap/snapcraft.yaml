@@ -15,7 +15,7 @@ apps:
 parts:
   autocompare:
     plugin: nil
-    override-pull: |
+    override-build: |
       craftctl default
       DEB_FILE="${DEB_PATH:-$CRAFT_PROJECT_DIR/snap/local/autocompare.deb}"
       if [ ! -f "$DEB_FILE" ]; then
@@ -23,6 +23,3 @@ parts:
         exit 1
       fi
       dpkg-deb -x "$DEB_FILE" "$CRAFT_PART_INSTALL/"
-    stage-packages:
-      - libwebkit2gtk-4.1-0
-      - libgtk-3-0
