@@ -9,9 +9,7 @@ jobs:
   check:
     strategy:
       matrix:
-        # Windows is excluded until the folder tests' symlink cases are
-        # written with cfg guards; tracked in docs/study.md verification.
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

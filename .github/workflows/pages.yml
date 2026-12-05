@@ -5,6 +5,8 @@ on:
     branches: [main]
     paths:
       - "apps/desktop/**"
+      - "crates/store-api/**"
+      - "crates/store-redb/**"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 
@@ -19,9 +21,29 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: swatinem/rust-cache@v2
+      - name: Resolve locked wasm-bindgen version
+        id: wb_ver
+        run: |
+          VER="$(awk '/^name = "wasm-bindgen"$/{getline; gsub(/"/, "", $3); print $3; exit}' Cargo.lock)"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+      - name: Cache wasm-bindgen-cli binary
+        id: cache_wb
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/wasm-bindgen
+          key: wasm-bindgen-cli-${{ runner.os }}-${{ steps.wb_ver.outputs.version }}
+      - name: Install exact wasm-bindgen-cli
+        if: steps.cache_wb.outputs.cache-hit != 'true'
+        run: cargo install wasm-bindgen-cli --version "${{ steps.wb_ver.outputs.version }}" --locked
+      - name: Stage Wasm OPFS redb bundle
+        run: cargo run -p xtask -- wasm-bindgen --out-dir apps/desktop/public/wasm
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -30,11 +52,15 @@ jobs:
       - name: Install desktop frontend dependencies
         working-directory: apps/desktop
         run: npm ci --no-audit --no-fund
-      - name: Build static mock-mode bundle
+      - name: Build static mock-mode bundle with Wasm OPFS redb worker
         working-directory: apps/desktop
         env:
           VITE_MOCK_IPC: "1"
-        run: npm run build
+          VITE_UI_VERSION: "v2"
+        run: |
+          npm run build
+          test -s dist/wasm/autocompare_store_redb.js
+          test -s dist/wasm/autocompare_store_redb_bg.wasm
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:
@@ -42,7 +68,7 @@ jobs:
 
   deploy:
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}

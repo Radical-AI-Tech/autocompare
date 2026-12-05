@@ -9,12 +9,12 @@
 #     and emits a `.sha256` checksum.
 #
 # Usage:
-#   scripts/build-macos-dmg.sh [--arch native|aarch64|x86_64|universal] [--skip-tests] [--open]
+#   scripts/build-macos-dmg.sh [--arch native|aarch64|x86_64|universal] [--version X.Y.Z] [--skip-tests] [--open]
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DESK="$ROOT/apps/desktop"
-VERSION="$(grep '^version = ' "$ROOT/Cargo.toml" | head -1 | cut -d'"' -f2)"
+VERSION="${RELEASE_VERSION:-$(grep '^version = ' "$ROOT/Cargo.toml" | head -1 | cut -d'"' -f2)}"
 HOST_ARCH="$(uname -m)"
 ARCH_MODE="native"
 SKIP_TESTS=0
@@ -24,6 +24,10 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --arch)
       ARCH_MODE="${2:-native}"
+      shift 2
+      ;;
+    --version)
+      VERSION="${2#v}"
       shift 2
       ;;
     --skip-tests)
@@ -47,19 +51,23 @@ done
 
 TARGET_ARGS=()
 OUT_ARCH="$HOST_ARCH"
+TARGET_TRIPLE=""
 case "$ARCH_MODE" in
   native)
     ;;
   aarch64|arm64)
-    TARGET_ARGS=(--target aarch64-apple-darwin)
+    TARGET_TRIPLE="aarch64-apple-darwin"
+    TARGET_ARGS=(--target "$TARGET_TRIPLE")
     OUT_ARCH="aarch64"
     ;;
   x86_64)
-    TARGET_ARGS=(--target x86_64-apple-darwin)
+    TARGET_TRIPLE="x86_64-apple-darwin"
+    TARGET_ARGS=(--target "$TARGET_TRIPLE")
     OUT_ARCH="x86_64"
     ;;
   universal)
-    TARGET_ARGS=(--target universal-apple-darwin)
+    TARGET_TRIPLE="universal-apple-darwin"
+    TARGET_ARGS=(--target "$TARGET_TRIPLE")
     OUT_ARCH="universal"
     ;;
   *)
@@ -68,9 +76,17 @@ case "$ARCH_MODE" in
     ;;
 esac
 
-TAURI_BIN="$(command -v cargo-tauri 2>/dev/null || echo "$HOME/.cargo/bin/cargo-tauri")"
-if [ ! -x "$TAURI_BIN" ]; then
-  echo "ERROR: cargo-tauri not found at $TAURI_BIN (install via: cargo install tauri-cli)" >&2
+TAURI_CMD=()
+if command -v cargo-tauri >/dev/null 2>&1; then
+  TAURI_CMD=("$(command -v cargo-tauri)" tauri)
+elif [ -x "$HOME/.cargo/bin/cargo-tauri" ]; then
+  TAURI_CMD=("$HOME/.cargo/bin/cargo-tauri" tauri)
+elif [ -x "$DESK/node_modules/.bin/tauri" ]; then
+  TAURI_CMD=("$DESK/node_modules/.bin/tauri")
+elif command -v tauri >/dev/null 2>&1; then
+  TAURI_CMD=("$(command -v tauri)")
+else
+  echo "ERROR: Tauri CLI not found (install cargo-tauri or @tauri-apps/cli)" >&2
   exit 1
 fi
 
@@ -97,18 +113,26 @@ echo "==> Building AutoCompare v2 frontend..."
 echo "==> Building AutoCompare.app ($OUT_ARCH)..."
 (
   cd "$DESK"
-  TAURI_SKIP_UPDATE_CHECK=1 "$TAURI_BIN" tauri build \
+  TAURI_SKIP_UPDATE_CHECK=1 "${TAURI_CMD[@]}" build \
     --bundles app --ci \
-    "${TARGET_ARGS[@]}" \
+    "${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"}" \
     -c '{"build": {"beforeBuildCommand": ""}}'
 )
 
+CANDIDATES=()
+if [ -n "$TARGET_TRIPLE" ]; then
+  CANDIDATES+=(
+    "$ROOT/target/$TARGET_TRIPLE/release/bundle/macos/AutoCompare.app"
+    "$DESK/src-tauri/target/$TARGET_TRIPLE/release/bundle/macos/AutoCompare.app"
+  )
+fi
+CANDIDATES+=(
+  "$ROOT/target/release/bundle/macos/AutoCompare.app"
+  "$DESK/src-tauri/target/release/bundle/macos/AutoCompare.app"
+)
+
 APP_BUNDLE=""
-for candidate in \
-  "$ROOT/target/release/bundle/macos/AutoCompare.app" \
-  "$ROOT/target/${OUT_ARCH}-apple-darwin/release/bundle/macos/AutoCompare.app" \
-  "$ROOT/target/universal-apple-darwin/release/bundle/macos/AutoCompare.app" \
-  "$DESK/src-tauri/target/release/bundle/macos/AutoCompare.app"; do
+for candidate in "${CANDIDATES[@]}"; do
   if [ -d "$candidate" ]; then
     APP_BUNDLE="$candidate"
     break

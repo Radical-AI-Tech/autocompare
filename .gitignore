@@ -12,6 +12,8 @@ dist/
 apps/desktop/public/wasm/
 apps/desktop/pnpm-lock.yaml
 apps/desktop/pnpm-workspace.yaml
+snap/local/
+*.snap
 
 # dev-support (local only, not source artifacts)
 PLAN.md
