@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import { describe, it } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { comparatorList, comparatorRun } from "../../ipc/comparators.ts";
 import { mockInvoke } from "../../ipc/mockAdapter.ts";
 import {
@@ -483,5 +486,84 @@ describe("Task 3 — Dedicated Web Worker Wasm OPFS Bridge", () => {
         err.message.includes("all ACOP superblock slots failed"),
     );
     assert.equal(bothPayloadsCorrupt.writes, writesBeforeOpen);
+  });
+
+  it("executes real compiled WasmOpfsStore redb MVCC B+tree over SyncAccessHandle when public/wasm bundle is staged", async () => {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const stagedJsPath = path.resolve(here, "../../../public/wasm/autocompare_store_redb.js");
+    const stagedWasmPath = path.resolve(here, "../../../public/wasm/autocompare_store_redb_bg.wasm");
+    if (!fs.existsSync(stagedJsPath) || !fs.existsSync(stagedWasmPath)) {
+      return;
+    }
+
+    const wasmBytes = fs.readFileSync(stagedWasmPath);
+    assert.ok(wasmBytes.byteLength > 10_000, "compiled redb .wasm binary must be non-trivial");
+
+    const wasmMod = (await import(pathToFileURL(stagedJsPath).href)) as {
+      default?: (input?: unknown) => Promise<unknown>;
+      initSync?: (input: unknown) => unknown;
+      WasmOpfsStore: {
+        new (handle: SyncAccessHandleLike): WasmOpfsStoreBindings;
+        openInMemory(): WasmOpfsStoreBindings;
+      };
+    };
+    if (typeof wasmMod.initSync === "function") {
+      wasmMod.initSync({ module: wasmBytes });
+    } else if (typeof wasmMod.default === "function") {
+      await wasmMod.default({ module_or_path: wasmBytes });
+    }
+
+    const memStore = wasmMod.WasmOpfsStore.openInMemory();
+    memStore.putUtf8("ui_prefs", "probe", "ok");
+    assert.equal(memStore.getUtf8("ui_prefs", "probe"), "ok");
+    memStore.free?.();
+
+    const opfsDir = new MemoryOpfsDirectory();
+    const engine1 = await openOpfsWorkerEngine(
+      opfsDir,
+      (handle) => new wasmMod.WasmOpfsStore(handle),
+    );
+    assert.equal(engine1.engineKind, "wasm-redb");
+    const host1 = new OpfsWorkerHost(engine1);
+    const bridge1 = connectBridgeToHost(host1);
+
+    await bridge1.invoke("store_put", {
+      scope: "ui_prefs",
+      key: "v2.wasm.verified",
+      value: "true",
+    });
+    const savedId = await bridge1.invoke<string>("session_save", {
+      descriptor: {
+        schema_version: 1,
+        name: "Real Wasm redb OPFS Session",
+        locked: false,
+        active_tab_index: 0,
+        tabs: [],
+      },
+    });
+    bridge1.dispose();
+
+    const persistedRedb = opfsDir.files.get(OPFS_WASM_REDB_FILENAME);
+    assert.ok(persistedRedb && persistedRedb.byteLength >= 4096);
+    assert.deepEqual(persistedRedb.subarray(0, REDB_MAGIC_BYTES.length), REDB_MAGIC_BYTES);
+
+    const engine2 = await openOpfsWorkerEngine(
+      opfsDir,
+      (handle) => new wasmMod.WasmOpfsStore(handle),
+    );
+    const host2 = new OpfsWorkerHost(engine2);
+    const bridge2 = connectBridgeToHost(host2);
+    assert.equal(
+      await bridge2.invoke<string | null>("store_get", {
+        scope: "ui_prefs",
+        key: "v2.wasm.verified",
+      }),
+      "true",
+    );
+    const sessions = await bridge2.invoke<SessionEntry[]>("session_list", {});
+    assert.equal(sessions.length, 1);
+    assert.equal(sessions[0]?.id, savedId);
+    assert.equal(sessions[0]?.name, "Real Wasm redb OPFS Session");
+    bridge2.dispose();
   });
 });

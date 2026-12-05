@@ -425,11 +425,25 @@ fn has_long_prefixed_token(line: &str, prefix: &str) -> bool {
 }
 
 fn with_cargo_bin_path(cmd: &mut Command) {
+    let mut prefixes = Vec::new();
     if let Ok(home) = std::env::var("HOME") {
-        let cargo_bin = format!("{home}/.cargo/bin");
-        if let Ok(path) = std::env::var("PATH") {
-            cmd.env("PATH", format!("{cargo_bin}:{path}"));
-        }
+        prefixes.push(format!("{home}/.cargo/bin"));
+    }
+    let brew_rustup = Path::new("/opt/homebrew/opt/rustup/bin");
+    if brew_rustup.join("rustup").is_file()
+        && Command::new(brew_rustup.join("rustup"))
+            .args(["which", "rustc"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    {
+        prefixes.push(brew_rustup.to_string_lossy().to_string());
+    }
+    if !prefixes.is_empty()
+        && let Ok(path) = std::env::var("PATH")
+    {
+        cmd.env("PATH", format!("{}:{path}", prefixes.join(":")));
     }
 }
 
