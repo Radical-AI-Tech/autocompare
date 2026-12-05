@@ -6,6 +6,9 @@ import tailwindcss from "@tailwindcss/vite";
 // `src-tauri/tauri.conf.json`. `strictPort` makes a clash fail loudly
 // instead of silently picking another port the shell is not serving.
 export default defineConfig({
+  // Relative asset paths so the static build works from any
+  // sub-path (e.g. https://<org>.github.io/autocompare/).
+  base: "./",
   plugins: [
     react({
       babel: {
