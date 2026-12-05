@@ -2009,11 +2009,14 @@ mod tests {
         write_file(&keep.join("file.txt"), "k\n");
         let link_dir = base.join("links");
         fs::create_dir_all(&link_dir).expect("create link dir");
-        if cfg!(unix) {
+        #[cfg(unix)]
+        {
             let outside = base.join("outside.txt");
             write_file(&outside, "secret\n");
             std::os::unix::fs::symlink(&outside, link_dir.join("lnk")).expect("symlink");
-        } else {
+        }
+        #[cfg(not(unix))]
+        {
             write_file(&link_dir.join("placeholder.txt"), "p\n");
         }
 
@@ -2022,7 +2025,8 @@ mod tests {
         assert!(!base.join("a").exists(), "empty chain pruned");
         assert!(keep.join("file.txt").exists(), "non-empty survives");
         assert!(link_dir.exists(), "symlink dir survives");
-        if cfg!(unix) {
+        #[cfg(unix)]
+        {
             assert!(
                 fs::symlink_metadata(link_dir.join("lnk")).is_ok(),
                 "symlink itself survives"

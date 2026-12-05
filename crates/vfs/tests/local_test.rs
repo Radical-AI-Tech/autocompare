@@ -4,6 +4,7 @@
 
 use std::fs::{self, File};
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
 
 use autocompare_vfs::{LocalFs, Vfs, VfsError, VfsPath, WalkOptions};
@@ -62,6 +63,7 @@ fn test_local_fs_basic_operations() {
     let _ = fs::remove_dir_all(&temp_dir);
 }
 
+#[cfg(unix)]
 #[test]
 fn test_local_fs_symlink_cycle_refusal() {
     let temp_dir = std::env::temp_dir().join(format!("vfs_test_symlink_{}", std::process::id()));
@@ -96,6 +98,7 @@ fn test_local_fs_symlink_cycle_refusal() {
     let _ = fs::remove_dir_all(&temp_dir);
 }
 
+#[cfg(unix)]
 #[test]
 fn test_local_fs_traversal_escaping_refusal() {
     let base_temp = std::env::temp_dir();

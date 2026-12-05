@@ -5,6 +5,7 @@
 
 use std::fs;
 use std::io::{Cursor, Write};
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;
 
@@ -18,10 +19,12 @@ use autocompare_vfs::{
 };
 
 /// Returns an isolated scratch directory for the calling edge test.
+#[cfg(unix)]
 fn scratch_dir(case: &str) -> PathBuf {
     std::env::temp_dir().join(format!("vfs3_edge_{case}_{}", std::process::id()))
 }
 
+#[cfg(unix)]
 #[test]
 fn local_self_loop_cycle_is_refused() {
     let base = scratch_dir("selfloop");
@@ -47,6 +50,7 @@ fn local_self_loop_cycle_is_refused() {
     let _ = fs::remove_dir_all(&base);
 }
 
+#[cfg(unix)]
 #[test]
 fn local_dangling_symlink_is_tolerated() {
     let base = scratch_dir("dangling");
@@ -70,6 +74,7 @@ fn local_dangling_symlink_is_tolerated() {
     let _ = fs::remove_dir_all(&base);
 }
 
+#[cfg(unix)]
 #[test]
 fn local_refuse_cycles_false_tolerates_loop() {
     let base = scratch_dir("nocycle");
@@ -89,6 +94,7 @@ fn local_refuse_cycles_false_tolerates_loop() {
     let _ = fs::remove_dir_all(&base);
 }
 
+#[cfg(unix)]
 #[test]
 fn local_delete_symlink_keeps_outside_target() {
     let base = scratch_dir("delsym");
@@ -114,6 +120,7 @@ fn local_delete_symlink_keeps_outside_target() {
     let _ = fs::remove_dir_all(&outside);
 }
 
+#[cfg(unix)]
 #[test]
 fn local_in_root_symlink_read_succeeds() {
     let base = scratch_dir("inlink");
