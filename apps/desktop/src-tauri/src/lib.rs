@@ -94,14 +94,10 @@ pub fn discover_desktop_format_config_paths(data_dir: &Path) -> Vec<PathBuf> {
     paths
 }
 
-/// Rebuilds a desktop [`FormatPluginRegistry`] from `base` plus discovered config layers,
+/// Collects candidate `autocompare.formats.toml` paths in ascending precedence order,
 /// ensuring `target_config_path` is included in the overlay stack.
 #[must_use]
-pub fn reload_desktop_format_registry(
-    base: &FormatPluginRegistry,
-    data_dir: &Path,
-    target_config_path: &Path,
-) -> (FormatPluginRegistry, Vec<String>) {
+pub fn desktop_format_candidate_paths(data_dir: &Path, target_config_path: &Path) -> Vec<PathBuf> {
     let mut paths = vec![data_dir.join(FORMATS_TOML_FILENAME)];
     if let Some(cfg_root) = dirs::config_dir() {
         paths.push(cfg_root.join("autocompare").join(FORMATS_TOML_FILENAME));
@@ -115,6 +111,28 @@ pub fn reload_desktop_format_registry(
     {
         paths.push(PathBuf::from(custom));
     }
+    paths
+}
+
+/// Reads the highest-precedence valid `autocompare.formats.toml` from desktop candidate paths.
+#[must_use]
+pub fn load_desktop_effective_formats_toml(
+    data_dir: &Path,
+    target_config_path: &Path,
+) -> (Option<(PathBuf, String)>, Vec<String>) {
+    let paths = desktop_format_candidate_paths(data_dir, target_config_path);
+    autocompare_compare::read_effective_formats_toml_from_paths(&paths)
+}
+
+/// Rebuilds a desktop [`FormatPluginRegistry`] from `base` plus discovered config layers,
+/// ensuring `target_config_path` is included in the overlay stack.
+#[must_use]
+pub fn reload_desktop_format_registry(
+    base: &FormatPluginRegistry,
+    data_dir: &Path,
+    target_config_path: &Path,
+) -> (FormatPluginRegistry, Vec<String>) {
+    let paths = desktop_format_candidate_paths(data_dir, target_config_path);
     load_format_plugin_registry_from_paths_with_base(base, &paths)
 }
 
@@ -259,6 +277,7 @@ pub const COMMANDS: &[&str] = &[
     "format_list",
     "format_convert",
     "format_save_config",
+    "format_load_config",
     "report_export",
     "script_run",
     "sync_menu_states",
@@ -388,6 +407,7 @@ fn run_with_state(app_state: AppState) {
             commands::vfs_format::format_list,
             commands::vfs_format::format_convert,
             commands::vfs_format::format_save_config,
+            commands::vfs_format::format_load_config,
             commands::session::report_export,
             commands::script::script_run,
             menu::sync_menu_states,

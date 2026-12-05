@@ -81,6 +81,20 @@ pub struct FormatSaveConfigDto {
     pub warnings: Vec<String>,
 }
 
+/// Wire DTO returned by [`format_load_config`] after reading external `autocompare.formats.toml`
+/// from disk and hot-reloading the active [`FormatPluginRegistry`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FormatLoadConfigDto {
+    pub config_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<String>,
+    pub exists: bool,
+    pub toml: String,
+    pub formats: Vec<FormatDescriptorDto>,
+    pub warnings: Vec<String>,
+}
+
 pub(crate) fn list_vfs_providers_in(reg: &VfsPluginRegistry) -> Vec<VfsProviderDto> {
     reg.descriptors()
         .into_iter()
@@ -126,6 +140,19 @@ pub(crate) fn save_format_config_in(
     })
 }
 
+pub(crate) fn load_format_config_in(state: &AppState) -> FormatLoadConfigDto {
+    let (source_path, toml, reloaded, warnings) = state.load_and_reload_formats_toml();
+    let exists = source_path.is_some();
+    FormatLoadConfigDto {
+        config_path: state.format_config_path().display().to_string(),
+        source_path: source_path.map(|p| p.display().to_string()),
+        exists,
+        toml,
+        formats: list_formats_in(&reloaded),
+        warnings,
+    }
+}
+
 /// Lists all URI schemes registered in the active [`VfsPluginRegistry`].
 #[tauri::command]
 pub fn vfs_schemes(state: State<'_, AppState>) -> Vec<String> {
@@ -164,6 +191,13 @@ pub fn format_save_config(
     toml: String,
 ) -> Result<FormatSaveConfigDto, String> {
     save_format_config_in(&state, &toml)
+}
+
+/// Reads the highest-precedence external `autocompare.formats.toml` from disk and hot-reloads
+/// [`AppState`] so external edits sync into `V2FileFormatsModal` on open.
+#[tauri::command]
+pub fn format_load_config(state: State<'_, AppState>) -> FormatLoadConfigDto {
+    load_format_config_in(&state)
 }
 
 #[cfg(test)]
@@ -226,6 +260,30 @@ strip_trailing_whitespace = true
             .expect("convert env");
         assert!(res.converted);
         assert_eq!(res.content, "KEY=1\n");
+
+        // External edit on disk is picked up and hot-reloaded by load_format_config_in
+        let external_toml = r#"
+[[format]]
+name = "External Properties"
+extensions = ["properties"]
+kind = "normalize_eol"
+strip_trailing_whitespace = true
+"#;
+        std::fs::write(state.format_config_path(), external_toml).expect("external write");
+        let loaded = load_format_config_in(&state);
+        assert!(loaded.exists);
+        assert!(loaded.toml.contains("External Properties"));
+        assert!(
+            loaded
+                .formats
+                .iter()
+                .any(|f| f.extensions == vec!["properties"])
+        );
+        let reloaded_active = state.formats();
+        let prop_res = convert_format_in(&reloaded_active, "app.properties", "a=1   \r\n")
+            .expect("convert properties");
+        assert!(prop_res.converted);
+        assert_eq!(prop_res.content, "a=1\n");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

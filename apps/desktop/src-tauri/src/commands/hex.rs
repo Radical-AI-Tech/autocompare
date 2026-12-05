@@ -33,7 +33,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use autocompare_compare::{
+    MAX_VFS_BINARY_STREAM_BYTES, is_read_only_vfs_target, open_vfs_or_local_stream,
+};
+use autocompare_vfs_api::VfsPluginRegistry;
 use serde::{Deserialize, Serialize};
+use tauri::State;
+
+use crate::state::AppState;
 
 /// Maximum bytes served per side by one [`hex_get_page`] call.
 pub const MAX_PAGE_LEN: u64 = 4096;
@@ -106,8 +113,8 @@ pub struct HexSaveReceipt {
 /// File bytes are never cached here; only user-edited offsets live in memory until saved.
 #[derive(Debug, Clone)]
 struct HexSession {
-    left: PathBuf,
-    right: PathBuf,
+    left: String,
+    right: String,
     left_size: u64,
     right_size: u64,
     left_edits: HashMap<u64, u8>,
@@ -179,22 +186,20 @@ fn put_session(id: &str, session: HexSession) -> Result<(), String> {
     }
 }
 
-/// Streams both files and reports `(left_size, right_size,
-/// first_diff, equal)`. Stops at the first difference: hunks are a
-/// later wave's job, summaries only need the first offset.
-fn summarize_paths(left: &Path, right: &Path) -> Result<(u64, u64, Option<u64>, bool), String> {
-    let left_size = file_len(left)?;
-    let right_size = file_len(right)?;
-    let left_file = match File::open(left) {
-        Ok(f) => f,
-        Err(err) => return Err(open_msg(left, &err)),
-    };
-    let right_file = match File::open(right) {
-        Ok(f) => f,
-        Err(err) => return Err(open_msg(right, &err)),
-    };
-    let mut lreader = BufReader::with_capacity(CHUNK, left_file);
-    let mut rreader = BufReader::with_capacity(CHUNK, right_file);
+/// Streams both local paths or VFS `#file` URIs and reports `(left_size, right_size, first_diff, equal)`.
+fn summarize_uris(
+    vfs_reg: &VfsPluginRegistry,
+    left: &str,
+    right: &str,
+) -> Result<(u64, u64, Option<u64>, bool), String> {
+    let (left_stream, left_size, _) =
+        open_vfs_or_local_stream(vfs_reg, left, MAX_VFS_BINARY_STREAM_BYTES)
+            .map_err(|e| e.to_string())?;
+    let (right_stream, right_size, _) =
+        open_vfs_or_local_stream(vfs_reg, right, MAX_VFS_BINARY_STREAM_BYTES)
+            .map_err(|e| e.to_string())?;
+    let mut lreader = BufReader::with_capacity(CHUNK, left_stream);
+    let mut rreader = BufReader::with_capacity(CHUNK, right_stream);
     let mut base: u64 = 0;
     let mut first_diff: Option<u64> = None;
 
@@ -202,11 +207,11 @@ fn summarize_paths(left: &Path, right: &Path) -> Result<(u64, u64, Option<u64>, 
         let (llen, rlen, mismatch) = {
             let lb = match lreader.fill_buf() {
                 Ok(buf) => buf,
-                Err(err) => return Err(io_msg(left, &err)),
+                Err(err) => return Err(format!("reading {left} failed: {err}")),
             };
             let rb = match rreader.fill_buf() {
                 Ok(buf) => buf,
-                Err(err) => return Err(io_msg(right, &err)),
+                Err(err) => return Err(format!("reading {right} failed: {err}")),
             };
             let at = lb.iter().zip(rb.iter()).position(|(a, b)| a != b);
             (lb.len(), rb.len(), at)
@@ -223,7 +228,6 @@ fn summarize_paths(left: &Path, right: &Path) -> Result<(u64, u64, Option<u64>, 
             break;
         }
         if llen == 0 || rlen == 0 {
-            // One file is a strict prefix of the other.
             if first_diff.is_none() {
                 first_diff = Some(base);
             }
@@ -239,27 +243,48 @@ fn summarize_paths(left: &Path, right: &Path) -> Result<(u64, u64, Option<u64>, 
     Ok((left_size, right_size, first_diff, equal))
 }
 
-/// Reads up to `len` bytes at `offset` (clamped to [`MAX_PAGE_LEN`]).
-fn read_window(path: &Path, offset: u64, len: u64) -> Result<Vec<u8>, String> {
+/// Reads up to `len` bytes at `offset` (clamped to [`MAX_PAGE_LEN`]) over local `Seek` or VFS stream.
+fn read_window_uri(
+    vfs_reg: &VfsPluginRegistry,
+    uri_or_path: &str,
+    offset: u64,
+    len: u64,
+) -> Result<Vec<u8>, String> {
     let take = len.min(MAX_PAGE_LEN);
     let count = match usize::try_from(take) {
         Ok(n) => n,
         Err(_) => return Err(format!("page length out of range: {take}")),
     };
-    let file = match File::open(path) {
-        Ok(f) => f,
-        Err(err) => return Err(open_msg(path, &err)),
-    };
-    let mut cursor = file;
-    match cursor.seek(SeekFrom::Start(offset)) {
-        Ok(_) => {}
-        Err(err) => return Err(io_msg(path, &err)),
+    let trimmed = uri_or_path.trim();
+    if !vfs_reg.is_virtual_or_scoped_uri(trimmed) {
+        let path = Path::new(trimmed);
+        let mut cursor = File::open(path).map_err(|err| open_msg(path, &err))?;
+        cursor
+            .seek(SeekFrom::Start(offset))
+            .map_err(|err| io_msg(path, &err))?;
+        let mut buf = Vec::new();
+        cursor
+            .take(count as u64)
+            .read_to_end(&mut buf)
+            .map_err(|err| io_msg(path, &err))?;
+        return Ok(buf);
     }
-    let mut buf = Vec::new();
-    match cursor.take(count as u64).read_to_end(&mut buf) {
-        Ok(_) => Ok(buf),
-        Err(err) => Err(io_msg(path, &err)),
+    let (mut stream, total_len, _) =
+        open_vfs_or_local_stream(vfs_reg, trimmed, MAX_VFS_BINARY_STREAM_BYTES)
+            .map_err(|e| e.to_string())?;
+    if offset >= total_len || count == 0 {
+        return Ok(Vec::new());
     }
+    if offset > 0 {
+        std::io::copy(&mut (&mut stream).take(offset), &mut std::io::sink())
+            .map_err(|err| format!("seeking {trimmed} failed: {err}"))?;
+    }
+    let mut buf = Vec::with_capacity(count);
+    stream
+        .take(count as u64)
+        .read_to_end(&mut buf)
+        .map_err(|err| format!("reading {trimmed} failed: {err}"))?;
+    Ok(buf)
 }
 
 fn hex_val(c: char) -> Option<u8> {
@@ -299,29 +324,46 @@ fn parse_needle_hex(raw: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Streams the left file from `from` and reports the first needle offset.
-fn find_in_file(path: &Path, needle: &[u8], from: u64) -> Result<Option<u64>, String> {
+/// Streams the file or VFS `#file` URI from `from` and reports the first needle offset.
+fn find_in_uri(
+    vfs_reg: &VfsPluginRegistry,
+    uri_or_path: &str,
+    needle: &[u8],
+    from: u64,
+) -> Result<Option<u64>, String> {
     if needle.is_empty() {
         return Err("empty hex needle".to_string());
     }
-    let file = match File::open(path) {
-        Ok(f) => f,
-        Err(err) => return Err(open_msg(path, &err)),
+    let trimmed = uri_or_path.trim();
+    let mut reader: Box<dyn Read + Send> = if !vfs_reg.is_virtual_or_scoped_uri(trimmed) {
+        let path = Path::new(trimmed);
+        let mut file = File::open(path).map_err(|err| open_msg(path, &err))?;
+        file.seek(SeekFrom::Start(from))
+            .map_err(|err| io_msg(path, &err))?;
+        Box::new(file)
+    } else {
+        let (mut stream, total_len, _) =
+            open_vfs_or_local_stream(vfs_reg, trimmed, MAX_VFS_BINARY_STREAM_BYTES)
+                .map_err(|e| e.to_string())?;
+        if from >= total_len {
+            return Ok(None);
+        }
+        if from > 0 {
+            std::io::copy(&mut (&mut stream).take(from), &mut std::io::sink())
+                .map_err(|err| format!("seeking {trimmed} failed: {err}"))?;
+        }
+        stream
     };
-    let mut cursor = file;
-    match cursor.seek(SeekFrom::Start(from)) {
-        Ok(_) => {}
-        Err(err) => return Err(io_msg(path, &err)),
-    }
+
     let keep = needle.len().saturating_sub(1);
     let mut tail: Vec<u8> = Vec::new();
     let mut base = from;
     loop {
         let mut chunk = Vec::new();
-        match (&mut cursor).take(CHUNK as u64).read_to_end(&mut chunk) {
-            Ok(_) => {}
-            Err(err) => return Err(io_msg(path, &err)),
-        }
+        (&mut reader)
+            .take(CHUNK as u64)
+            .read_to_end(&mut chunk)
+            .map_err(|err| format!("reading {trimmed} failed: {err}"))?;
         if chunk.is_empty() {
             return Ok(None);
         }
@@ -339,10 +381,6 @@ fn find_in_file(path: &Path, needle: &[u8], from: u64) -> Result<Option<u64>, St
     }
 }
 
-/// Compares two files byte by byte and opens a hex session.
-///
-/// Returns sizes, the first-difference offset and the equality flag.
-/// Never returns file bytes; page them with [`hex_get_page`].
 fn overlay_edits(buf: &mut [u8], base_offset: u64, edits: &HashMap<u64, u8>) {
     for (&off, &val) in edits {
         if off >= base_offset {
@@ -356,17 +394,20 @@ fn overlay_edits(buf: &mut [u8], base_offset: u64, edits: &HashMap<u64, u8>) {
     }
 }
 
-#[tauri::command]
-pub fn hex_compare(left: String, right: String) -> Result<HexSummary, String> {
-    let left_path = Path::new(left.as_str());
-    let right_path = Path::new(right.as_str());
-    let (left_size, right_size, first_diff, equal) = summarize_paths(left_path, right_path)?;
+/// Core binary/hex comparison backed by an injected [`VfsPluginRegistry`].
+pub fn hex_compare_in(
+    vfs_reg: &VfsPluginRegistry,
+    left: String,
+    right: String,
+) -> Result<HexSummary, String> {
+    let (left_size, right_size, first_diff, equal) =
+        summarize_uris(vfs_reg, left.as_str(), right.as_str())?;
     let session_id = new_session_id("hex");
     put_session(
         session_id.as_str(),
         HexSession {
-            left: left_path.to_path_buf(),
-            right: right_path.to_path_buf(),
+            left,
+            right,
             left_size,
             right_size,
             left_edits: HashMap::new(),
@@ -382,16 +423,26 @@ pub fn hex_compare(left: String, right: String) -> Result<HexSummary, String> {
     })
 }
 
-/// Serves one bounded byte window over both session files, overlaying any staged edits.
-///
-/// `len` is clamped to [`MAX_PAGE_LEN`]. Offsets past EOF yield empty
-/// sides with `truncated == false`.
 #[tauri::command]
-pub fn hex_get_page(session: String, offset: u64, len: u64) -> Result<HexPage, String> {
+pub fn hex_compare(
+    state: State<'_, AppState>,
+    left: String,
+    right: String,
+) -> Result<HexSummary, String> {
+    hex_compare_in(state.vfs(), left, right)
+}
+
+/// Core paged hex byte window reader backed by an injected [`VfsPluginRegistry`].
+pub fn hex_get_page_in(
+    vfs_reg: &VfsPluginRegistry,
+    session: String,
+    offset: u64,
+    len: u64,
+) -> Result<HexPage, String> {
     let snapshot = get_session(session.as_str())?;
     let take = len.min(MAX_PAGE_LEN);
-    let mut left = read_window(snapshot.left.as_path(), offset, take)?;
-    let mut right = read_window(snapshot.right.as_path(), offset, take)?;
+    let mut left = read_window_uri(vfs_reg, snapshot.left.as_str(), offset, take)?;
+    let mut right = read_window_uri(vfs_reg, snapshot.right.as_str(), offset, take)?;
     overlay_edits(left.as_mut_slice(), offset, &snapshot.left_edits);
     overlay_edits(right.as_mut_slice(), offset, &snapshot.right_edits);
     let total = snapshot.left_size.max(snapshot.right_size);
@@ -406,6 +457,17 @@ pub fn hex_get_page(session: String, offset: u64, len: u64) -> Result<HexPage, S
         total,
         truncated,
     })
+}
+
+/// Serves one bounded byte window over both session files, overlaying any staged edits.
+#[tauri::command]
+pub fn hex_get_page(
+    state: State<'_, AppState>,
+    session: String,
+    offset: u64,
+    len: u64,
+) -> Result<HexPage, String> {
+    hex_get_page_in(state.vfs(), session, offset, len)
 }
 
 /// Stages a single byte patch in memory for `side` (`"left"` or `"right"`).
@@ -446,19 +508,45 @@ pub fn hex_apply_edit(
     })
 }
 
-/// Persists all staged byte edits for `side` to `path` on disk and clears the staged map.
-#[tauri::command]
-pub fn hex_save_side(
+/// Core implementation of [`hex_save_side`] refusing read-only VFS targets and streaming
+/// VFS sources when saving to a new local path.
+pub fn hex_save_side_in(
+    vfs_reg: &VfsPluginRegistry,
     session: String,
     side: String,
     path: String,
 ) -> Result<HexSaveReceipt, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("path must not be empty".to_string());
+    }
+    if is_read_only_vfs_target(vfs_reg, trimmed) {
+        return Err(format!(
+            "cannot save directly to read-only VFS URI '{trimmed}'"
+        ));
+    }
+    let target = if vfs_reg.is_virtual_or_scoped_uri(trimmed) {
+        let parsed = vfs_reg.parse_uri(trimmed).map_err(|e| e.to_string())?;
+        if parsed.scheme != "file" {
+            return Err(format!(
+                "cannot save directly to non-local VFS URI '{trimmed}'"
+            ));
+        }
+        if parsed.subpath.is_root() {
+            PathBuf::from(parsed.target)
+        } else {
+            Path::new(&parsed.target).join(parsed.subpath.as_str())
+        }
+    } else {
+        PathBuf::from(trimmed)
+    };
+
     let is_left = match side.as_str() {
         "left" => true,
         "right" => false,
         other => return Err(format!("invalid hex side: {other}")),
     };
-    let (source_path, edits_vec) = {
+    let (source_uri, edits_vec) = {
         let guard = SESSIONS.lock().map_err(|_| store_msg())?;
         let entry = guard
             .get(session.as_str())
@@ -474,9 +562,16 @@ pub fn hex_save_side(
         (src.clone(), pairs)
     };
 
-    let target = PathBuf::from(path.as_str());
-    if target != source_path {
-        std::fs::copy(source_path.as_path(), target.as_path())
+    if vfs_reg.is_virtual_or_scoped_uri(source_uri.trim()) {
+        let (mut stream, _, _) =
+            open_vfs_or_local_stream(vfs_reg, &source_uri, MAX_VFS_BINARY_STREAM_BYTES)
+                .map_err(|e| e.to_string())?;
+        let mut dest = File::create(target.as_path())
+            .map_err(|err| format!("creating {} failed: {err}", target.display()))?;
+        std::io::copy(&mut stream, &mut dest)
+            .map_err(|err| format!("copying stream to {} failed: {err}", target.display()))?;
+    } else if target.as_path() != Path::new(source_uri.as_str()) {
+        std::fs::copy(Path::new(source_uri.as_str()), target.as_path())
             .map_err(|err| format!("copying to {} failed: {err}", target.display()))?;
     }
 
@@ -501,12 +596,13 @@ pub fn hex_save_side(
     if let Ok(mut guard) = SESSIONS.lock()
         && let Some(entry) = guard.get_mut(session.as_str())
     {
+        let updated_target = target.display().to_string();
         if is_left {
-            entry.left = target;
+            entry.left = updated_target;
             entry.left_size = bytes_written;
             entry.left_edits.clear();
         } else {
-            entry.right = target;
+            entry.right = updated_target;
             entry.right_size = bytes_written;
             entry.right_edits.clear();
         }
@@ -521,22 +617,148 @@ pub fn hex_save_side(
     })
 }
 
-/// Finds the first occurrence of `needle_hex` in the session's left
-/// file at or after `from_offset`. Returns `Ok(None)` when absent.
+/// Persists all staged byte edits for `side` to `path` on disk and clears the staged map.
 #[tauri::command]
-pub fn hex_find(
+pub fn hex_save_side(
+    state: State<'_, AppState>,
+    session: String,
+    side: String,
+    path: String,
+) -> Result<HexSaveReceipt, String> {
+    hex_save_side_in(state.vfs(), session, side, path)
+}
+
+/// Core needle search backed by an injected [`VfsPluginRegistry`].
+pub fn hex_find_in(
+    vfs_reg: &VfsPluginRegistry,
     session: String,
     needle_hex: String,
     from_offset: u64,
 ) -> Result<Option<u64>, String> {
     let snapshot = get_session(session.as_str())?;
     let needle = parse_needle_hex(needle_hex.as_str())?;
-    find_in_file(snapshot.left.as_path(), needle.as_slice(), from_offset)
+    find_in_uri(
+        vfs_reg,
+        snapshot.left.as_str(),
+        needle.as_slice(),
+        from_offset,
+    )
+}
+
+/// Finds the first occurrence of `needle_hex` in the session's left
+/// file at or after `from_offset`. Returns `Ok(None)` when absent.
+#[tauri::command]
+pub fn hex_find(
+    state: State<'_, AppState>,
+    session: String,
+    needle_hex: String,
+    from_offset: u64,
+) -> Result<Option<u64>, String> {
+    hex_find_in(state.vfs(), session, needle_hex, from_offset)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use autocompare_vfs::{
+        VfsPath, create_tar_gz_archive, create_zip_archive, default_vfs_plugin_registry,
+    };
+
+    fn hex_compare(left: String, right: String) -> Result<HexSummary, String> {
+        hex_compare_in(&default_vfs_plugin_registry(), left, right)
+    }
+
+    fn hex_get_page(session: String, offset: u64, len: u64) -> Result<HexPage, String> {
+        hex_get_page_in(&default_vfs_plugin_registry(), session, offset, len)
+    }
+
+    fn hex_save_side(
+        session: String,
+        side: String,
+        path: String,
+    ) -> Result<HexSaveReceipt, String> {
+        hex_save_side_in(&default_vfs_plugin_registry(), session, side, path)
+    }
+
+    fn hex_find(
+        session: String,
+        needle_hex: String,
+        from_offset: u64,
+    ) -> Result<Option<u64>, String> {
+        hex_find_in(
+            &default_vfs_plugin_registry(),
+            session,
+            needle_hex,
+            from_offset,
+        )
+    }
+
+    #[test]
+    fn hex_compare_page_find_and_save_as_over_zip_and_tar_gz_streams() -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!("hex-vfs-stream-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+
+        let vp = VfsPath::new("bin/rom.bin").map_err(|e| e.to_string())?;
+        let zip_path = dir.join("left.zip");
+        let tar_path = dir.join("right.tar.gz");
+        std::fs::write(
+            &zip_path,
+            create_zip_archive(&[(&vp, &[0x10, 0x20, 0xDE, 0xAD, 0x50])])
+                .map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        std::fs::write(
+            &tar_path,
+            create_tar_gz_archive(&[(&vp, &[0x10, 0x20, 0xDE, 0xBE, 0x50])])
+                .map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+
+        let left_uri = format!("zip://{}#bin/rom.bin", zip_path.display());
+        let right_uri = format!("tar://{}#bin/rom.bin", tar_path.display());
+        let vfs = default_vfs_plugin_registry();
+
+        let summary = hex_compare_in(&vfs, left_uri.clone(), right_uri)?;
+        assert!(!summary.equal);
+        assert_eq!(summary.first_diff, Some(3));
+
+        let page = hex_get_page_in(&vfs, summary.session_id.clone(), 2, 3)?;
+        assert_eq!(page.left, vec![0xDE, 0xAD, 0x50]);
+        assert_eq!(page.right, vec![0xDE, 0xBE, 0x50]);
+
+        let hit = hex_find_in(&vfs, summary.session_id.clone(), "DEAD".to_string(), 0)?;
+        assert_eq!(hit, Some(2));
+
+        // Saving back onto read-only zip:// URI fails cleanly
+        assert!(
+            hex_save_side_in(
+                &vfs,
+                summary.session_id.clone(),
+                "left".to_string(),
+                left_uri
+            )
+            .is_err()
+        );
+
+        // Staging an edit and saving to a new local file streams out of zip:// + patches byte!
+        hex_apply_edit(summary.session_id.clone(), "left".to_string(), 3, 0xFF)?;
+        let exported = dir.join("patched.bin");
+        let receipt = hex_save_side_in(
+            &vfs,
+            summary.session_id,
+            "left".to_string(),
+            exported.display().to_string(),
+        )?;
+        assert_eq!(receipt.edits_applied, 1);
+        assert_eq!(
+            std::fs::read(&exported).map_err(|e| e.to_string())?,
+            vec![0x10, 0x20, 0xDE, 0xFF, 0x50]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
 
     fn temp_path(tag: &str) -> PathBuf {
         let n = NEXT_ID.fetch_add(1, Ordering::Relaxed);

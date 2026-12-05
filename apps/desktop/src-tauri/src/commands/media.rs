@@ -14,15 +14,19 @@
 
 #![forbid(unsafe_code)]
 
-use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use autocompare_compare::{MAX_VFS_TEXT_FILE_BYTES, read_vfs_or_local_file_bytes};
 use autocompare_diff::media_tags::{diff_media_tags, read_media_tags};
 use autocompare_diff::{
     PcmAudio, PictureOptions as DiffPictureOptions, decode_audio, decode_image,
     diff_pictures_with_options, encode_png, picture_heatmap_with_options,
 };
+use autocompare_vfs_api::VfsPluginRegistry;
 use serde::{Deserialize, Serialize};
+use tauri::State;
+
+use crate::state::AppState;
 
 /// Maximum diff-sample entries returned over IPC. Longer runs set the
 /// DTO's `truncated` flag instead of growing the payload.
@@ -171,18 +175,6 @@ pub struct AudioSummary {
     pub tag_diffs: Vec<AudioTagDiff>,
 }
 
-/// Reads a file's bytes; a missing path is a `Missing`-style string, any
-/// other failure an `Io`-style string.
-fn read_bytes(path: &Path) -> Result<Vec<u8>, String> {
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(bytes),
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
-            Err(format!("path not found: {}", path.display()))
-        }
-        Err(source) => Err(format!("reading {} failed: {source}", path.display())),
-    }
-}
-
 /// Minted receipt ids are process-unique (`pic-<n>` / `aud-<n>`).
 fn next_receipt(prefix: &str) -> String {
     let n = NEXT_RECEIPT.fetch_add(1, Ordering::Relaxed);
@@ -294,8 +286,9 @@ fn encode_base64(input: &[u8]) -> String {
 /// pixel-level similarity, difference bounding box, and an inline PNG
 /// difference heatmap. Falls back cleanly to byte-level comparison when
 /// either file is an undecodable/synthetic payload.
-#[tauri::command]
-pub fn picture_compare(
+/// Core picture comparison backed by an injected [`VfsPluginRegistry`].
+pub fn picture_compare_in(
+    vfs_reg: &VfsPluginRegistry,
     left: String,
     right: String,
     tolerance: Option<f32>,
@@ -310,9 +303,22 @@ pub fn picture_compare(
     if tol < 0.0 || !tol.is_finite() {
         return Err("tolerance must be a finite number >= 0".to_string());
     }
-    let left_bytes = read_bytes(Path::new(&left))?;
-    let right_bytes = read_bytes(Path::new(&right))?;
+    let (left_bytes, _, _) = read_vfs_or_local_file_bytes(vfs_reg, &left, MAX_VFS_TEXT_FILE_BYTES)
+        .map_err(|e| e.to_string())?;
+    let (right_bytes, _, _) =
+        read_vfs_or_local_file_bytes(vfs_reg, &right, MAX_VFS_TEXT_FILE_BYTES)
+            .map_err(|e| e.to_string())?;
     Ok(summarize_picture(&left_bytes, &right_bytes, tol))
+}
+
+#[tauri::command]
+pub fn picture_compare(
+    state: State<'_, AppState>,
+    left: String,
+    right: String,
+    tolerance: Option<f32>,
+) -> Result<PictureSummary, String> {
+    picture_compare_in(state.vfs(), left, right, tolerance)
 }
 
 /// Byte distance under tolerance: `0.0` is exact equality; anything `<= tol` counts as equal.
@@ -479,8 +485,9 @@ fn extract_audio_tag_diffs(left_bytes: &[u8], right_bytes: &[u8]) -> Vec<AudioTa
 
 /// Compares two audio files (WAV or MP3) with an amplitude tolerance and
 /// returns a bounded summary plus decoded metadata tag diffs.
-#[tauri::command]
-pub fn audio_compare(
+/// Core audio comparison backed by an injected [`VfsPluginRegistry`].
+pub fn audio_compare_in(
+    vfs_reg: &VfsPluginRegistry,
     left: String,
     right: String,
     tolerance: Option<f32>,
@@ -495,14 +502,15 @@ pub fn audio_compare(
     if tol < 0.0 || !tol.is_finite() {
         return Err("tolerance must be a finite number >= 0".to_string());
     }
-    let left_path = Path::new(&left);
-    let right_path = Path::new(&right);
-    let left_bytes = read_bytes(left_path)?;
-    let right_bytes = read_bytes(right_path)?;
-    let left_pcm = decode_audio(&left_bytes)
-        .ok_or_else(|| format!("{}: not a decodable WAV or MP3", left_path.display()))?;
-    let right_pcm = decode_audio(&right_bytes)
-        .ok_or_else(|| format!("{}: not a decodable WAV or MP3", right_path.display()))?;
+    let (left_bytes, _, _) = read_vfs_or_local_file_bytes(vfs_reg, &left, MAX_VFS_TEXT_FILE_BYTES)
+        .map_err(|e| e.to_string())?;
+    let (right_bytes, _, _) =
+        read_vfs_or_local_file_bytes(vfs_reg, &right, MAX_VFS_TEXT_FILE_BYTES)
+            .map_err(|e| e.to_string())?;
+    let left_pcm =
+        decode_audio(&left_bytes).ok_or_else(|| format!("{left}: not a decodable WAV or MP3"))?;
+    let right_pcm =
+        decode_audio(&right_bytes).ok_or_else(|| format!("{right}: not a decodable WAV or MP3"))?;
     let audio_format = sniff_audio_format(&left_bytes, &right_bytes);
     let tag_diffs = extract_audio_tag_diffs(&left_bytes, &right_bytes);
     Ok(summarize_pcm_audio(
@@ -512,6 +520,16 @@ pub fn audio_compare(
         audio_format,
         tag_diffs,
     ))
+}
+
+#[tauri::command]
+pub fn audio_compare(
+    state: State<'_, AppState>,
+    left: String,
+    right: String,
+    tolerance: Option<f32>,
+) -> Result<AudioSummary, String> {
+    audio_compare_in(state.vfs(), left, right, tolerance)
 }
 
 /// Bounded audio summary over two decoded PCM streams (WAV or MP3).
@@ -665,6 +683,87 @@ fn summarize_pcm_audio(
 mod tests {
     use super::*;
     use autocompare_diff::RgbaImage;
+    use autocompare_vfs::{
+        VfsPath, create_tar_gz_archive, create_zip_archive, default_vfs_plugin_registry,
+    };
+
+    fn picture_compare(
+        left: String,
+        right: String,
+        tolerance: Option<f32>,
+    ) -> Result<PictureSummary, String> {
+        picture_compare_in(&default_vfs_plugin_registry(), left, right, tolerance)
+    }
+
+    fn audio_compare(
+        left: String,
+        right: String,
+        tolerance: Option<f32>,
+    ) -> Result<AudioSummary, String> {
+        audio_compare_in(&default_vfs_plugin_registry(), left, right, tolerance)
+    }
+
+    #[test]
+    fn picture_and_audio_compare_stream_zip_and_tar_gz_archives() {
+        let dir = std::env::temp_dir().join(format!("media-vfs-stream-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let img_l = RgbaImage {
+            width: 2,
+            height: 2,
+            pixels: [20u8, 40, 60, 255].repeat(4),
+        };
+        let mut px_r = img_l.pixels.clone();
+        px_r[0] = 220;
+        let img_r = RgbaImage {
+            width: 2,
+            height: 2,
+            pixels: px_r,
+        };
+        let png_l = encode_png(&img_l).expect("png l");
+        let png_r = encode_png(&img_r).expect("png r");
+        let wav_l = mono_wav(8000, &[0, 1000, -1000, 400]);
+        let wav_r = mono_wav(8000, &[0, 4000, -1000, 400]);
+
+        let pic_vp = VfsPath::new("assets/logo.png").expect("pic vp");
+        let aud_vp = VfsPath::new("assets/chime.wav").expect("aud vp");
+        let zip_path = dir.join("left.zip");
+        let tar_path = dir.join("right.tar.gz");
+        std::fs::write(
+            &zip_path,
+            create_zip_archive(&[(&pic_vp, &png_l), (&aud_vp, &wav_l)]).expect("zip"),
+        )
+        .expect("write zip");
+        std::fs::write(
+            &tar_path,
+            create_tar_gz_archive(&[(&pic_vp, &png_r), (&aud_vp, &wav_r)]).expect("tar"),
+        )
+        .expect("write tar");
+
+        let vfs = default_vfs_plugin_registry();
+        let pic_res = picture_compare_in(
+            &vfs,
+            format!("zip://{}#assets/logo.png", zip_path.display()),
+            format!("tar://{}#assets/logo.png", tar_path.display()),
+            None,
+        )
+        .expect("vfs picture compare");
+        assert!(!pic_res.identical);
+        assert_eq!(pic_res.differing_pixels, Some(1));
+
+        let aud_res = audio_compare_in(
+            &vfs,
+            format!("zip://{}#assets/chime.wav", zip_path.display()),
+            format!("tar://{}#assets/chime.wav", tar_path.display()),
+            None,
+        )
+        .expect("vfs audio compare");
+        assert!(!aud_res.identical);
+        assert_eq!(aud_res.audio_format.as_deref(), Some("WAV"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn write_temp(name: &str, bytes: &[u8]) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join("wave1d-media-tests");

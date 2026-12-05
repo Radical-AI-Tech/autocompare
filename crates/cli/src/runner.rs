@@ -145,10 +145,9 @@ pub fn run(cli: &Cli, color: bool, report: Option<&ReportSpec>) -> Result<Outcom
             right,
             max_hunks,
         } => {
-            let cmp = autocompare_compare::compare_binary_files(
-                Path::new(left),
-                Path::new(right),
-                *max_hunks,
+            let vfs_reg = autocompare_vfs::default_vfs_plugin_registry();
+            let cmp = autocompare_compare::compare_binary_uris_with_vfs(
+                &vfs_reg, left, right, *max_hunks,
             )?;
             let is_diff = render_hex::outcome(&cmp).is_diff();
             render_hex::print(&cmp, color);
@@ -214,8 +213,9 @@ pub fn run(cli: &Cli, color: bool, report: Option<&ReportSpec>) -> Result<Outcom
                 delimiter: *delimiter,
                 header: !no_header,
             };
+            let vfs_reg = autocompare_vfs::default_vfs_plugin_registry();
             let cmp =
-                autocompare_compare::compare_table_files(Path::new(left), Path::new(right), &opts)?;
+                autocompare_compare::compare_table_uris_with_vfs(&vfs_reg, left, right, &opts)?;
             render_table::print(&cmp, color);
             if let Some(spec) = report {
                 let mut input = crate::report::table_report_input(left, right, &cmp);
@@ -286,11 +286,9 @@ pub fn run(cli: &Cli, color: bool, report: Option<&ReportSpec>) -> Result<Outcom
             let opts = autocompare_compare::PictureOptions {
                 heatmap: heatmap.as_deref().map(PathBuf::from),
             };
-            let cmp = autocompare_compare::compare_picture_files(
-                Path::new(left),
-                Path::new(right),
-                &opts,
-            )?;
+            let vfs_reg = autocompare_vfs::default_vfs_plugin_registry();
+            let cmp =
+                autocompare_compare::compare_picture_uris_with_vfs(&vfs_reg, left, right, &opts)?;
             render_picture::print(&cmp, color, heatmap.as_deref());
             if let Some(spec) = report {
                 let mut input = crate::report::picture_report_input(left, right, &cmp);
@@ -368,7 +366,13 @@ pub fn run(cli: &Cli, color: bool, report: Option<&ReportSpec>) -> Result<Outcom
             }
         }
         Command::Audio { left, right } => {
-            let cmp = autocompare_compare::compare_audio_files(Path::new(left), Path::new(right))?;
+            let vfs_reg = autocompare_vfs::default_vfs_plugin_registry();
+            let cmp = autocompare_compare::compare_audio_uris_with_vfs(
+                &vfs_reg,
+                left,
+                right,
+                &autocompare_compare::AudioTolerance::default(),
+            )?;
             render_audio::print(&cmp, color);
             if let Some(spec) = report {
                 let mut input = crate::report::audio_report_input(left, right, &cmp);

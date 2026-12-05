@@ -28,8 +28,8 @@ use autocompare_vfs_api::VfsPluginRegistry;
 use serde_json::json;
 
 use crate::rpc::{
-    MAX_RPC_BODY_BYTES, RpcRequest, RpcResponse, dispatch_format_save_config_on_server,
-    dispatch_rpc_with_registries,
+    MAX_RPC_BODY_BYTES, RpcRequest, RpcResponse, dispatch_format_load_config_on_server,
+    dispatch_format_save_config_on_server, dispatch_rpc_with_registries,
 };
 
 /// Cloneable, `Debug`-friendly handle wrapping an injected `Box<dyn StorageBackend>`.
@@ -273,6 +273,32 @@ impl ServerConfig {
         self.formats.replace(reloaded.clone());
         Ok((rules_saved, reloaded, warnings))
     }
+
+    /// Reads the highest-precedence external `autocompare.formats.toml` from disk and hot-reloads
+    /// the shared [`FormatPluginRegistry`] across all server threads.
+    #[must_use]
+    pub fn load_and_reload_formats_toml(
+        &self,
+    ) -> (Option<PathBuf>, String, FormatPluginRegistry, Vec<String>) {
+        let (loaded_opt, mut warnings) =
+            crate::load_server_effective_formats_toml(&self.data_dir, &self.format_config_path);
+        let (reloaded, reload_warnings) = crate::reload_server_format_registry(
+            &self.base_formats,
+            &self.data_dir,
+            &self.format_config_path,
+        );
+        for w in reload_warnings {
+            if !warnings.contains(&w) {
+                warnings.push(w);
+            }
+        }
+        self.formats.replace(reloaded.clone());
+        let (source_path, toml_text) = match loaded_opt {
+            Some((p, t)) => (Some(p), t),
+            None => (None, String::new()),
+        };
+        (source_path, toml_text, reloaded, warnings)
+    }
 }
 
 /// Pure HTTP request processor operating over any `Read`/`Write` stream.
@@ -399,6 +425,8 @@ pub fn handle_http_stream<R: Read, W: Write>(
         let formats_snapshot = cfg.formats();
         let rpc_outcome = if rpc_req.method == "format_save_config" {
             dispatch_format_save_config_on_server(cfg, &rpc_req.params)
+        } else if rpc_req.method == "format_load_config" {
+            dispatch_format_load_config_on_server(cfg, &rpc_req.params)
         } else {
             dispatch_rpc_with_registries(
                 &rpc_req.method,
@@ -654,6 +682,49 @@ mod tests {
         );
         assert!(conv_resp.contains("\"converted\":true"));
         assert!(conv_resp.contains("\\\"a\\\": 2"));
+
+        // Externally editing autocompare.formats.toml on disk and calling format_load_config
+        // returns the external TOML and hot-reloads the live server registry!
+        std::fs::write(
+            cfg.format_config_path(),
+            "[[format]]\nname = \"External Conf\"\nextensions = [\"conf\"]\nkind = \"normalize_eol\"\nstrip_trailing_whitespace = true\n",
+        )
+        .expect("external write");
+        let load_payload = json!({
+            "id": 12,
+            "method": "format_load_config",
+            "params": {}
+        })
+        .to_string();
+        let load_resp = run_in_memory(
+            &cfg,
+            &format!(
+                "POST /rpc HTTP/1.1\r\nHost: localhost\r\nX-AutoCompare-Token: fmt-token\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{load_payload}",
+                load_payload.len()
+            ),
+        );
+        assert!(load_resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(load_resp.contains("\"exists\":true"));
+        assert!(load_resp.contains("External Conf"));
+
+        let conf_conv_payload = json!({
+            "id": 13,
+            "method": "format_convert",
+            "params": {
+                "path": "server.conf",
+                "content": "port = 8080   \r\n"
+            }
+        })
+        .to_string();
+        let conf_conv_resp = run_in_memory(
+            &cfg,
+            &format!(
+                "POST /rpc HTTP/1.1\r\nHost: localhost\r\nX-AutoCompare-Token: fmt-token\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{conf_conv_payload}",
+                conf_conv_payload.len()
+            ),
+        );
+        assert!(conf_conv_resp.contains("\"converted\":true"));
+        assert!(conf_conv_resp.contains("port = 8080\\n"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -99,14 +99,10 @@ pub fn discover_server_format_config_paths(data_dir: &Path) -> Vec<PathBuf> {
     paths
 }
 
-/// Rebuilds a server [`FormatPluginRegistry`] from `base` plus discovered config layers,
+/// Collects candidate `autocompare.formats.toml` paths in ascending precedence order,
 /// ensuring `target_config_path` is included in the overlay stack.
 #[must_use]
-pub fn reload_server_format_registry(
-    base: &FormatPluginRegistry,
-    data_dir: &Path,
-    target_config_path: &Path,
-) -> (FormatPluginRegistry, Vec<String>) {
+pub fn server_format_candidate_paths(data_dir: &Path, target_config_path: &Path) -> Vec<PathBuf> {
     let mut paths = vec![data_dir.join(FORMATS_TOML_FILENAME)];
     if let Some(cfg_root) = dirs::config_dir() {
         paths.push(cfg_root.join("autocompare").join(FORMATS_TOML_FILENAME));
@@ -120,6 +116,28 @@ pub fn reload_server_format_registry(
     {
         paths.push(PathBuf::from(custom));
     }
+    paths
+}
+
+/// Reads the highest-precedence valid `autocompare.formats.toml` from server candidate paths.
+#[must_use]
+pub fn load_server_effective_formats_toml(
+    data_dir: &Path,
+    target_config_path: &Path,
+) -> (Option<(PathBuf, String)>, Vec<String>) {
+    let paths = server_format_candidate_paths(data_dir, target_config_path);
+    autocompare_compare::read_effective_formats_toml_from_paths(&paths)
+}
+
+/// Rebuilds a server [`FormatPluginRegistry`] from `base` plus discovered config layers,
+/// ensuring `target_config_path` is included in the overlay stack.
+#[must_use]
+pub fn reload_server_format_registry(
+    base: &FormatPluginRegistry,
+    data_dir: &Path,
+    target_config_path: &Path,
+) -> (FormatPluginRegistry, Vec<String>) {
+    let paths = server_format_candidate_paths(data_dir, target_config_path);
     load_format_plugin_registry_from_paths_with_base(base, &paths)
 }
 

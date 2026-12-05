@@ -15,9 +15,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use autocompare_comparator_api::{ComparatorRegistry, CompareRequest, CompareVerdict};
 use autocompare_compare::{
-    FolderOptions, SyncDirection, SyncOptions, TableOptions, TextOptions,
-    compare_folder_uris_with_vfs, compare_table_files, compare_text_uris_with_vfs_and_formats,
-    default_comparator_registry, plan_sync, read_vfs_or_local_file_bytes, save_formats_toml_file,
+    AudioTolerance, FolderOptions, PictureOptions, SyncDirection, SyncOptions, TableOptions,
+    TextOptions, compare_audio_uris_with_vfs, compare_binary_uris_with_vfs,
+    compare_folder_uris_with_vfs, compare_picture_uris_with_vfs, compare_table_uris_with_vfs,
+    compare_text_uris_with_vfs_and_formats, default_comparator_registry, plan_sync,
+    read_vfs_or_local_file_bytes, save_formats_toml_file,
 };
 use autocompare_diff::{Op, default_grammar_registry};
 use autocompare_format_api::FormatPluginRegistry;
@@ -212,6 +214,22 @@ pub(crate) fn dispatch_format_save_config_on_server(
     }))
 }
 
+pub(crate) fn dispatch_format_load_config_on_server(
+    cfg: &crate::ServerConfig,
+    _params: &Value,
+) -> Result<Value, String> {
+    let (source_path, toml, reloaded, warnings) = cfg.load_and_reload_formats_toml();
+    let exists = source_path.is_some();
+    Ok(json!({
+        "configPath": cfg.format_config_path().display().to_string(),
+        "sourcePath": source_path.map(|p| p.display().to_string()),
+        "exists": exists,
+        "toml": toml,
+        "formats": format_descriptors_json(&reloaded),
+        "warnings": warnings,
+    }))
+}
+
 /// Dispatches an RPC command using injected [`StorageBackend`], [`ComparatorRegistry`],
 /// and [`GrammarRegistry`] plugins alongside default VFS and format plugin registries.
 ///
@@ -332,6 +350,39 @@ pub fn dispatch_rpc_with_registries(
                 "warnings": warnings,
             }))
         }
+        "format_load_config" => {
+            let data_dir = crate::default_server_data_dir();
+            let target_path = params
+                .get("configPath")
+                .or_else(|| params.get("config_path"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| crate::default_server_format_config_path(&data_dir));
+            let (loaded_opt, mut warnings) =
+                crate::load_server_effective_formats_toml(&data_dir, &target_path);
+            let (reloaded, reload_warnings) =
+                crate::reload_server_format_registry(formats, &data_dir, &target_path);
+            for w in reload_warnings {
+                if !warnings.contains(&w) {
+                    warnings.push(w);
+                }
+            }
+            let exists = loaded_opt.is_some();
+            let (source_path, toml) = match loaded_opt {
+                Some((p, t)) => (Some(p.display().to_string()), t),
+                None => (None, String::new()),
+            };
+            Ok(json!({
+                "configPath": target_path.display().to_string(),
+                "sourcePath": source_path,
+                "exists": exists,
+                "toml": toml,
+                "formats": format_descriptors_json(&reloaded),
+                "warnings": warnings,
+            }))
+        }
         "compare_text" => {
             let left = req_str(params, "left")?;
             let right = req_str(params, "right")?;
@@ -403,7 +454,7 @@ pub fn dispatch_rpc_with_registries(
                 .map_err(|e| e.to_string())?;
             serde_json::to_value(&cmp).map_err(|e| e.to_string())
         }
-        "compare_table" => {
+        "compare_table" | "table_compare" => {
             let left = req_str(params, "left")?;
             let right = req_str(params, "right")?;
             let delimiter = params
@@ -416,14 +467,68 @@ pub fn dispatch_rpc_with_registries(
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
             let opts = TableOptions { delimiter, header };
-            let cmp = compare_table_files(Path::new(left), Path::new(right), &opts)
-                .map_err(|e| e.to_string())?;
+            let cmp =
+                compare_table_uris_with_vfs(vfs, left, right, &opts).map_err(|e| e.to_string())?;
             Ok(json!({
                 "header_l": cmp.header_l,
                 "header_r": cmp.header_r,
                 "rows_l": cmp.rows_l,
                 "rows_r": cmp.rows_r,
                 "equal": cmp.script.ops.iter().all(|op| matches!(op, Op::Equal { .. })),
+            }))
+        }
+        "compare_hex" | "hex_compare" => {
+            let left = req_str(params, "left")?;
+            let right = req_str(params, "right")?;
+            let max_hunks = params
+                .get("max_hunks")
+                .or_else(|| params.get("maxHunks"))
+                .and_then(Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(64);
+            let cmp = compare_binary_uris_with_vfs(vfs, left, right, max_hunks)
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(&cmp).map_err(|e| e.to_string())
+        }
+        "compare_picture" | "picture_compare" => {
+            let left = req_str(params, "left")?;
+            let right = req_str(params, "right")?;
+            let cmp = compare_picture_uris_with_vfs(vfs, left, right, &PictureOptions::default())
+                .map_err(|e| e.to_string())?;
+            Ok(json!({
+                "identical": cmp.diff.identical,
+                "widthL": cmp.diff.width_l,
+                "heightL": cmp.diff.height_l,
+                "widthR": cmp.diff.width_r,
+                "heightR": cmp.diff.height_r,
+                "differing": cmp.diff.differing,
+                "total": cmp.diff.total,
+            }))
+        }
+        "compare_audio" | "audio_compare" => {
+            let left = req_str(params, "left")?;
+            let right = req_str(params, "right")?;
+            let amplitude_tolerance = params
+                .get("tolerance")
+                .and_then(Value::as_f64)
+                .map(|v| v as f32)
+                .unwrap_or(0.0);
+            let cmp = compare_audio_uris_with_vfs(
+                vfs,
+                left,
+                right,
+                &AudioTolerance {
+                    amplitude_tolerance,
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(json!({
+                "identical": cmp.diff.identical,
+                "configMismatch": cmp.diff.config_mismatch,
+                "sampleRateL": cmp.diff.sample_rate_l,
+                "sampleRateR": cmp.diff.sample_rate_r,
+                "channelsL": cmp.diff.channels_l,
+                "channelsR": cmp.diff.channels_r,
             }))
         }
         "plan_sync" => {
@@ -1065,6 +1170,54 @@ mod tests {
         )
         .expect("converted compare_text");
         assert_eq!(conv_cmp.get("equal"), Some(&json!(true)));
+
+        // Verify compare_table and compare_hex stream archive URIs through VfsPluginRegistry
+        let csv_vp = VfsPath::new("data/items.csv").expect("csv vp");
+        let bin_vp = VfsPath::new("bin/fw.bin").expect("bin vp");
+        let arch_l = dir.join("tbl_l.zip");
+        let arch_r = dir.join("tbl_r.tar.gz");
+        fs::write(
+            &arch_l,
+            create_zip_archive(&[(&csv_vp, b"k,v\n1,10\n"), (&bin_vp, &[1, 2, 3, 4])])
+                .expect("zip"),
+        )
+        .expect("write zip");
+        fs::write(
+            &arch_r,
+            create_tar_gz_archive(&[(&csv_vp, b"k,v\n1,10\n"), (&bin_vp, &[1, 2, 9, 4])])
+                .expect("tar"),
+        )
+        .expect("write tar");
+
+        let tbl_vfs = dispatch_rpc_with_registries(
+            "compare_table",
+            &json!({
+                "left": format!("zip://{}#data/items.csv", arch_l.display()),
+                "right": format!("tar://{}#data/items.csv", arch_r.display()),
+            }),
+            &store,
+            &comparators,
+            &grammars,
+            &vfs,
+            &formats,
+        )
+        .expect("compare_table vfs");
+        assert_eq!(tbl_vfs.get("equal"), Some(&json!(true)));
+
+        let hex_vfs = dispatch_rpc_with_registries(
+            "compare_hex",
+            &json!({
+                "left": format!("zip://{}#bin/fw.bin", arch_l.display()),
+                "right": format!("tar://{}#bin/fw.bin", arch_r.display()),
+            }),
+            &store,
+            &comparators,
+            &grammars,
+            &vfs,
+            &formats,
+        )
+        .expect("compare_hex vfs");
+        assert_eq!(hex_vfs.get("first_diff"), Some(&json!(2)));
 
         let _ = fs::remove_dir_all(&dir);
     }

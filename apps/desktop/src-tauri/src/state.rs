@@ -252,6 +252,35 @@ impl AppState {
         Ok((rules_saved, reloaded, warnings))
     }
 
+    /// Reads the highest-precedence external `autocompare.formats.toml` on disk and hot-reloads
+    /// the active [`FormatPluginRegistry`] in memory so external edits immediately take effect.
+    #[must_use]
+    pub fn load_and_reload_formats_toml(
+        &self,
+    ) -> (Option<PathBuf>, String, FormatPluginRegistry, Vec<String>) {
+        let (loaded_opt, mut warnings) =
+            crate::load_desktop_effective_formats_toml(&self.data_dir, &self.format_config_path);
+        let (reloaded, reload_warnings) = crate::reload_desktop_format_registry(
+            &self.base_formats,
+            &self.data_dir,
+            &self.format_config_path,
+        );
+        for w in reload_warnings {
+            if !warnings.contains(&w) {
+                warnings.push(w);
+            }
+        }
+        match self.formats.write() {
+            Ok(mut guard) => *guard = reloaded.clone(),
+            Err(poisoned) => *poisoned.into_inner() = reloaded.clone(),
+        }
+        let (source_path, toml_text) = match loaded_opt {
+            Some((p, t)) => (Some(p), t),
+            None => (None, String::new()),
+        };
+        (source_path, toml_text, reloaded, warnings)
+    }
+
     pub fn insert(&self, session: CachedSession) -> bool {
         match self.sessions.lock() {
             Ok(mut guard) => {

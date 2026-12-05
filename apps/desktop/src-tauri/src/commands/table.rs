@@ -32,9 +32,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use autocompare_compare::{
+    effective_logical_file_path, is_read_only_vfs_target, read_vfs_or_local_file_bytes,
+};
+use autocompare_vfs_api::VfsPluginRegistry;
 use serde::{Deserialize, Serialize};
+use tauri::State;
 
-use super::{FileMetaDto, read_file_meta};
+use crate::state::AppState;
+
+use super::{FileMetaDto, read_file_meta_with_vfs};
 
 /// Maximum table file size accepted for parsing (both sides).
 pub const TABLE_MAX_BYTES: u64 = 8 * 1024 * 1024;
@@ -188,22 +195,6 @@ fn new_session_id(prefix: &str) -> String {
     format!("{prefix}-{nanos:x}-{n}-{pid}", pid = std::process::id())
 }
 
-fn missing_msg(path: &Path) -> String {
-    format!("path not found: {}", path.display())
-}
-
-fn io_msg(path: &Path, err: &std::io::Error) -> String {
-    format!("reading {} failed: {err}", path.display())
-}
-
-fn open_msg(path: &Path, err: &std::io::Error) -> String {
-    if err.kind() == std::io::ErrorKind::NotFound {
-        missing_msg(path)
-    } else {
-        io_msg(path, err)
-    }
-}
-
 fn store_msg() -> String {
     "table session store unavailable".to_string()
 }
@@ -305,28 +296,18 @@ fn is_xlsx_path(path: &Path) -> bool {
 /// into `(header, rows, sheet_names)`.
 /// For `.xlsx` workbooks, selects `requested_sheet` (or the first sheet when
 /// `None`) and splits the first row as the header.
-fn load_table(
-    path: &Path,
+fn load_table_uri(
+    vfs_reg: &VfsPluginRegistry,
+    uri_or_path: &str,
     delim: char,
     requested_sheet: Option<&str>,
 ) -> Result<TableColumns, String> {
-    let size = match std::fs::metadata(path) {
-        Ok(meta) => meta.len(),
-        Err(err) => return Err(open_msg(path, &err)),
-    };
-    if size > TABLE_MAX_BYTES {
-        return Err(format!(
-            "{}: table too large for desktop compare (8 MiB cap)",
-            path.display()
-        ));
-    }
-    let bytes = match std::fs::read(path) {
-        Ok(b) => b,
-        Err(err) => return Err(open_msg(path, &err)),
-    };
-    if is_xlsx_path(path) {
+    let (bytes, _, _) = read_vfs_or_local_file_bytes(vfs_reg, uri_or_path, TABLE_MAX_BYTES)
+        .map_err(|e| e.to_string())?;
+    let logical_path = effective_logical_file_path(uri_or_path);
+    if is_xlsx_path(Path::new(logical_path)) {
         let wb = autocompare_diff::Workbook::from_xlsx(bytes.as_slice())
-            .ok_or_else(|| format!("{}: not a valid Excel (.xlsx) workbook", path.display()))?;
+            .ok_or_else(|| format!("{uri_or_path}: not a valid Excel (.xlsx) workbook"))?;
         let sheet_names: Vec<String> = wb.sheets.iter().map(|s| s.name.clone()).collect();
         let picked = match requested_sheet {
             Some(name) => wb.sheet(name),
@@ -623,9 +604,10 @@ fn page_cells(cells: &[String], start_col: u64, col_limit: u64) -> Vec<String> {
 /// (`1.001` vs `1.002` at `0.01`) compare equal in positional and key
 /// mode alike (engine `cells_equal_with_tolerance` parity); text
 /// equality is untouched.
-#[tauri::command]
+/// Core table comparison backed by an injected [`VfsPluginRegistry`].
 #[allow(non_snake_case, clippy::too_many_arguments)]
-pub fn table_compare(
+pub fn table_compare_in(
+    vfs_reg: &VfsPluginRegistry,
     left: String,
     right: String,
     by_key: bool,
@@ -645,10 +627,9 @@ pub fn table_compare(
     let delim = resolve_delimiter(delimiter)?;
     let num_tol = resolve_numeric_tolerance(numericTolerance, numeric_tolerance, epsilon)?;
     let req_sheet = sheet.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    let left_path = Path::new(left.as_str());
-    let right_path = Path::new(right.as_str());
-    let (header_l, rows_l, left_sheets) = load_table(left_path, delim, req_sheet)?;
-    let (header_r, rows_r, right_sheets) = load_table(right_path, delim, req_sheet)?;
+    let (header_l, rows_l, left_sheets) = load_table_uri(vfs_reg, left.as_str(), delim, req_sheet)?;
+    let (header_r, rows_r, right_sheets) =
+        load_table_uri(vfs_reg, right.as_str(), delim, req_sheet)?;
     let active_sheet = if !left_sheets.is_empty() || !right_sheets.is_empty() {
         req_sheet
             .map(String::from)
@@ -731,8 +712,8 @@ pub fn table_compare(
         by_key,
         diff_rows,
         key_columns: keys.iter().map(|k| *k as u64).collect(),
-        left_meta: read_file_meta(&left),
-        right_meta: read_file_meta(&right),
+        left_meta: read_file_meta_with_vfs(vfs_reg, &left),
+        right_meta: read_file_meta_with_vfs(vfs_reg, &right),
         left_sheets,
         right_sheets,
         active_sheet,
@@ -748,6 +729,42 @@ pub fn table_compare(
         },
     )?;
     Ok(summary)
+}
+
+#[tauri::command]
+#[allow(non_snake_case, clippy::too_many_arguments)]
+pub fn table_compare(
+    state: State<'_, AppState>,
+    left: String,
+    right: String,
+    by_key: bool,
+    key_columns: Vec<u64>,
+    ignoreCase: Option<bool>,
+    ignore_case: Option<bool>,
+    ignoreSpace: Option<bool>,
+    ignore_space: Option<bool>,
+    delimiter: Option<String>,
+    numericTolerance: Option<f64>,
+    numeric_tolerance: Option<f64>,
+    epsilon: Option<f64>,
+    sheet: Option<String>,
+) -> Result<TableSummary, String> {
+    table_compare_in(
+        state.vfs(),
+        left,
+        right,
+        by_key,
+        key_columns,
+        ignoreCase,
+        ignore_case,
+        ignoreSpace,
+        ignore_space,
+        delimiter,
+        numericTolerance,
+        numeric_tolerance,
+        epsilon,
+        sheet,
+    )
 }
 
 /// Serves one bounded cell window over both session tables.
@@ -924,16 +941,37 @@ pub fn table_apply_edit(
     })
 }
 
-/// Serializes one side of the cached table session to `path` as RFC-4180 CSV.
-#[tauri::command]
-pub fn table_save_side(
+/// Core implementation of [`table_save_side`] refusing read-only VFS targets.
+pub fn table_save_side_in(
+    vfs_reg: &VfsPluginRegistry,
     session: String,
     side: String,
     path: String,
 ) -> Result<TableSaveReceipt, String> {
-    if path.trim().is_empty() {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
         return Err("path must not be empty".to_string());
     }
+    if is_read_only_vfs_target(vfs_reg, trimmed) {
+        return Err(format!(
+            "cannot save directly to read-only VFS URI '{trimmed}'"
+        ));
+    }
+    let disk_target = if vfs_reg.is_virtual_or_scoped_uri(trimmed) {
+        let parsed = vfs_reg.parse_uri(trimmed).map_err(|e| e.to_string())?;
+        if parsed.scheme != "file" {
+            return Err(format!(
+                "cannot save directly to non-local VFS URI '{trimmed}'"
+            ));
+        }
+        if parsed.subpath.is_root() {
+            std::path::PathBuf::from(parsed.target)
+        } else {
+            Path::new(&parsed.target).join(parsed.subpath.as_str())
+        }
+    } else {
+        std::path::PathBuf::from(trimmed)
+    };
     let is_left = match side.as_str() {
         "left" => true,
         "right" => false,
@@ -946,7 +984,7 @@ pub fn table_save_side(
         (&snapshot.header_r, &snapshot.rows_r)
     };
     let content = serialize_csv(header.as_slice(), rows.as_slice(), snapshot.delim);
-    std::fs::write(Path::new(path.as_str()), content.as_bytes())
+    std::fs::write(&disk_target, content.as_bytes())
         .map_err(|err| format!("writing {path} failed: {err}"))?;
     Ok(TableSaveReceipt {
         session_id: session,
@@ -957,10 +995,149 @@ pub fn table_save_side(
     })
 }
 
+/// Serializes one side of the cached table session to `path` as RFC-4180 CSV.
+#[tauri::command]
+pub fn table_save_side(
+    state: State<'_, AppState>,
+    session: String,
+    side: String,
+    path: String,
+) -> Result<TableSaveReceipt, String> {
+    table_save_side_in(state.vfs(), session, side, path)
+}
+
 #[cfg(test)]
 mod tests {
+    use super::super::read_file_meta;
     use super::*;
+    use autocompare_vfs::{
+        VfsPath, create_tar_gz_archive, create_zip_archive, default_vfs_plugin_registry,
+    };
     use std::path::PathBuf;
+
+    #[allow(non_snake_case, clippy::too_many_arguments)]
+    fn table_compare(
+        left: String,
+        right: String,
+        by_key: bool,
+        key_columns: Vec<u64>,
+        ignoreCase: Option<bool>,
+        ignore_case: Option<bool>,
+        ignoreSpace: Option<bool>,
+        ignore_space: Option<bool>,
+        delimiter: Option<String>,
+        numericTolerance: Option<f64>,
+        numeric_tolerance: Option<f64>,
+        epsilon: Option<f64>,
+        sheet: Option<String>,
+    ) -> Result<TableSummary, String> {
+        table_compare_in(
+            &default_vfs_plugin_registry(),
+            left,
+            right,
+            by_key,
+            key_columns,
+            ignoreCase,
+            ignore_case,
+            ignoreSpace,
+            ignore_space,
+            delimiter,
+            numericTolerance,
+            numeric_tolerance,
+            epsilon,
+            sheet,
+        )
+    }
+
+    fn table_save_side(
+        session: String,
+        side: String,
+        path: String,
+    ) -> Result<TableSaveReceipt, String> {
+        table_save_side_in(&default_vfs_plugin_registry(), session, side, path)
+    }
+
+    #[test]
+    fn table_compare_streams_zip_and_tar_gz_csv_and_xlsx_and_blocks_readonly_save()
+    -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!("table-vfs-stream-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+
+        let csv_vp = VfsPath::new("data/users.csv").map_err(|e| e.to_string())?;
+        let xlsx_vp = VfsPath::new("book/report.xlsx").map_err(|e| e.to_string())?;
+        let sheet_xml = "<worksheet><sheetData><row r=\"1\"><c r=\"A1\"><v>id</v></c><c r=\"B1\"><v>val</v></c></row><row r=\"2\"><c r=\"A2\"><v>1</v></c><c r=\"B2\"><v>42</v></c></row></sheetData></worksheet>";
+        let xlsx_bytes = make_xlsx(&[("Main", sheet_xml)]);
+
+        let zip_path = dir.join("left.zip");
+        let tar_path = dir.join("right.tar.gz");
+        std::fs::write(
+            &zip_path,
+            create_zip_archive(&[
+                (&csv_vp, b"id,name\n1,Ada\n2,Grace\n"),
+                (&xlsx_vp, &xlsx_bytes),
+            ])
+            .map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        std::fs::write(
+            &tar_path,
+            create_tar_gz_archive(&[
+                (&csv_vp, b"id,name\n2,Grace\n1,Ada\n"),
+                (&xlsx_vp, &xlsx_bytes),
+            ])
+            .map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+
+        let left_csv_uri = format!("zip://{}#data/users.csv", zip_path.display());
+        let right_csv_uri = format!("tar://{}#data/users.csv", tar_path.display());
+        let vfs = default_vfs_plugin_registry();
+        let summary = table_compare_in(
+            &vfs,
+            left_csv_uri.clone(),
+            right_csv_uri,
+            true,
+            Vec::new(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )?;
+        assert!(summary.equal);
+        assert!(summary.left_meta.is_some());
+
+        assert!(
+            table_save_side_in(&vfs, summary.session_id, "left".to_string(), left_csv_uri).is_err()
+        );
+
+        let xlsx_summary = table_compare_in(
+            &vfs,
+            format!("zip://{}#book/report.xlsx", zip_path.display()),
+            format!("tar://{}#book/report.xlsx", tar_path.display()),
+            false,
+            Vec::new(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )?;
+        assert!(xlsx_summary.equal);
+        assert_eq!(xlsx_summary.active_sheet.as_deref(), Some("Main"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
 
     fn temp_path(tag: &str) -> PathBuf {
         let n = NEXT_ID.fetch_add(1, Ordering::Relaxed);
