@@ -205,6 +205,108 @@ pub fn read_vfs_or_local_file_bytes(
     ))
 }
 
+/// `(reader_stream, byte_len, logical_file_path)` returned by [`open_vfs_or_local_stream`].
+pub type VfsStreamPayload = (Box<dyn Read + Send>, u64, String);
+
+fn open_local_stream_with_size(
+    path: &Path,
+    display_label: &str,
+    max_bytes: u64,
+) -> Result<(Box<dyn Read + Send>, u64)> {
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(Error::Missing {
+                path: display_label.to_string(),
+            });
+        }
+        Err(e) => {
+            return Err(Error::Io {
+                path: display_label.to_string(),
+                source: e,
+            });
+        }
+    };
+    if meta.is_dir() {
+        return Err(Error::Io {
+            path: display_label.to_string(),
+            source: std::io::Error::other("is a directory"),
+        });
+    }
+    if meta.len() > max_bytes {
+        return Err(Error::Unsupported {
+            path: display_label.to_string(),
+            what: "file exceeds maximum stream size limit",
+        });
+    }
+    let file = std::fs::File::open(path).map_err(|source| Error::Io {
+        path: display_label.to_string(),
+        source,
+    })?;
+    Ok((Box::new(file.take(max_bytes)), meta.len()))
+}
+
+/// Opens a forward-only byte stream (`Box<dyn Read + Send>`), logical byte length, and logical
+/// file path from either a local path or a [`VfsPluginRegistry`] `#subpath` URI (`zip://`,
+/// `tar://`, `tgz://`, `bcss://`, `file://`).
+///
+/// # Errors
+///
+/// Returns [`Error::Missing`], [`Error::Unsupported`], or [`Error::Io`] when missing, a directory,
+/// missing a `#file` subpath on an archive URI, or exceeding `max_bytes`.
+pub fn open_vfs_or_local_stream(
+    vfs: &VfsPluginRegistry,
+    uri_or_path: &str,
+    max_bytes: u64,
+) -> Result<VfsStreamPayload> {
+    let trimmed = uri_or_path.trim();
+    if !vfs.is_virtual_or_scoped_uri(trimmed) {
+        let (stream, len) = open_local_stream_with_size(Path::new(trimmed), trimmed, max_bytes)?;
+        return Ok((stream, len, trimmed.to_string()));
+    }
+
+    let parsed = vfs
+        .parse_uri(trimmed)
+        .map_err(|e| map_vfs_read_err(trimmed, e))?;
+
+    if parsed.scheme == "file" && parsed.subpath.is_root() {
+        let (stream, len) =
+            open_local_stream_with_size(Path::new(&parsed.target), trimmed, max_bytes)?;
+        return Ok((stream, len, parsed.target));
+    }
+
+    if parsed.subpath.is_root() {
+        return Err(Error::Unsupported {
+            path: trimmed.to_string(),
+            what: "archive or VFS URI requires a #file subpath for stream comparison",
+        });
+    }
+
+    let (fs_inst, subpath) = vfs
+        .open_with_subpath(trimmed)
+        .map_err(|e| map_vfs_read_err(trimmed, e))?;
+    let meta = fs_inst
+        .stat(&subpath)
+        .map_err(|e| map_vfs_read_err(trimmed, e))?;
+    if meta.is_dir {
+        return Err(Error::Unsupported {
+            path: trimmed.to_string(),
+            what: "target VFS subpath is a directory, expected a file",
+        });
+    }
+    if meta.len > max_bytes {
+        return Err(Error::Unsupported {
+            path: trimmed.to_string(),
+            what: "file exceeds maximum stream size limit",
+        });
+    }
+
+    let reader = fs_inst
+        .read_stream(&subpath, max_bytes)
+        .map_err(|e| map_vfs_read_err(trimmed, e))?;
+    Ok((reader, meta.len, subpath.as_str().to_string()))
+}
+
 /// Stats `(bytes, mtime_unix)` for either a local file path or a VFS `#file` URI.
 #[must_use]
 pub fn stat_vfs_or_local_file(

@@ -9,22 +9,62 @@
 use std::path::Path;
 
 use autocompare_diff::{RgbaImage, decode_image, diff_pictures, encode_png, picture_heatmap};
+use autocompare_vfs::{VfsPluginRegistry, default_vfs_plugin_registry};
 
-use crate::{Error, PictureComparison, PictureOptions, Result};
+use crate::{
+    Error, MAX_VFS_TEXT_FILE_BYTES, PictureComparison, PictureOptions, Result,
+    read_vfs_or_local_file_bytes,
+};
 
-/// Compares two PNG files. See the crate documentation.
+/// Compares two PNG/BMP/PPM files. See the crate documentation.
 pub(crate) fn compare_picture_files(
     left: &Path,
     right: &Path,
     opts: &PictureOptions,
 ) -> Result<PictureComparison> {
+    let left_str = left.to_string_lossy();
+    let right_str = right.to_string_lossy();
+    let vfs = default_vfs_plugin_registry();
+    if vfs.is_virtual_or_scoped_uri(&left_str) || vfs.is_virtual_or_scoped_uri(&right_str) {
+        return compare_picture_uris_with_vfs(&vfs, &left_str, &right_str, opts);
+    }
     let left_bytes = read_bytes(left)?;
     let right_bytes = read_bytes(right)?;
     let left_image = decode_side(left, &left_bytes)?;
     let right_image = decode_side(right, &right_bytes)?;
-    let diff = diff_pictures(&left_image, &right_image);
+    finish_picture_compare(&left_image, &right_image, opts)
+}
+
+/// Compares two PNG/BMP/PPM files or archive `#file` URIs (`zip://`, `tar://`, `tgz://`, `bcss://`)
+/// over an injected [`VfsPluginRegistry`].
+pub fn compare_picture_uris_with_vfs(
+    vfs: &VfsPluginRegistry,
+    left_uri: &str,
+    right_uri: &str,
+    opts: &PictureOptions,
+) -> Result<PictureComparison> {
+    let (left_bytes, _, _) = read_vfs_or_local_file_bytes(vfs, left_uri, MAX_VFS_TEXT_FILE_BYTES)?;
+    let (right_bytes, _, _) =
+        read_vfs_or_local_file_bytes(vfs, right_uri, MAX_VFS_TEXT_FILE_BYTES)?;
+    let left_image = decode_image(&left_bytes).ok_or_else(|| Error::Unsupported {
+        path: left_uri.to_string(),
+        what: "not a decodable PNG, BMP or PPM",
+    })?;
+    let right_image = decode_image(&right_bytes).ok_or_else(|| Error::Unsupported {
+        path: right_uri.to_string(),
+        what: "not a decodable PNG, BMP or PPM",
+    })?;
+    finish_picture_compare(&left_image, &right_image, opts)
+}
+
+fn finish_picture_compare(
+    left_image: &RgbaImage,
+    right_image: &RgbaImage,
+    opts: &PictureOptions,
+) -> Result<PictureComparison> {
+    let diff = diff_pictures(left_image, right_image);
     if let Some(path) = &opts.heatmap {
-        let heatmap = picture_heatmap(&left_image, &right_image);
+        let heatmap = picture_heatmap(left_image, right_image);
         let bytes = encode_png(&heatmap).ok_or(Error::Unsupported {
             path: path.display().to_string(),
             what: "heatmap encode failed",

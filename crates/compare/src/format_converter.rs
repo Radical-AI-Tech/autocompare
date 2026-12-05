@@ -344,6 +344,43 @@ pub fn load_format_plugin_registry_from_paths<P: AsRef<std::path::Path>>(
     load_format_plugin_registry_from_paths_with_base(&base, paths)
 }
 
+/// Reads the highest-precedence existing `autocompare.formats.toml` file from `paths`
+/// (scanning from highest-precedence last entry down to lowest-precedence first entry),
+/// validating syntax and returning `(Some((source_path, toml_text)), warnings)` when found.
+#[must_use]
+pub fn read_effective_formats_toml_from_paths<P: AsRef<std::path::Path>>(
+    paths: &[P],
+) -> (Option<(std::path::PathBuf, String)>, Vec<String>) {
+    let mut warnings = Vec::new();
+    let mut chosen: Option<(std::path::PathBuf, String)> = None;
+    let mut seen = Vec::new();
+    for raw_path in paths.iter().rev() {
+        let path = raw_path.as_ref();
+        if !path.is_file() {
+            continue;
+        }
+        let dedup_key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if seen.iter().any(|existing| existing == &dedup_key) {
+            continue;
+        }
+        seen.push(dedup_key);
+
+        match std::fs::read_to_string(path) {
+            Ok(toml_text) => {
+                if let Err(err) = FormatConverterRegistry::from_toml(&toml_text) {
+                    warnings.push(format!("{}: {err}", path.display()));
+                } else if chosen.is_none() {
+                    chosen = Some((path.to_path_buf(), toml_text));
+                }
+            }
+            Err(err) => {
+                warnings.push(format!("reading '{}' failed: {err}", path.display()));
+            }
+        }
+    }
+    (chosen, warnings)
+}
+
 /// Registry of declarative format conversion rules evaluated in registration order.
 #[derive(Debug, Clone, Default)]
 pub struct FormatConverterRegistry {

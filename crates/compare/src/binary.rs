@@ -15,18 +15,138 @@
 //! `max_hunks == 0` marks any difference as truncated.
 
 use std::fs::File;
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use autocompare_diff::hex::{HexAlignment, HexOp, diff_hex};
+use autocompare_vfs::{VfsPluginRegistry, default_vfs_plugin_registry};
 
-use crate::{BinaryComparison, BinaryHunk, Error, Result};
+use crate::{
+    BinaryComparison, BinaryHunk, Error, Result, open_vfs_or_local_stream,
+    read_vfs_or_local_file_bytes,
+};
+
+/// Maximum stream size for VFS binary byte-by-byte comparison (1 GiB).
+pub const MAX_VFS_BINARY_STREAM_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Streaming chunk size for the byte scan.
 const CHUNK: usize = 64 * 1024;
 /// Maximum bytes shown per hunk.
 const HUNK: usize = 64;
+
+/// Compares two files or archive `#file` URIs (`zip://`, `tar://`, `tgz://`, `bcss://`)
+/// byte by byte over an injected [`VfsPluginRegistry`] using forward 64 KiB streaming.
+pub fn compare_binary_uris_with_vfs(
+    vfs: &VfsPluginRegistry,
+    left_uri: &str,
+    right_uri: &str,
+    max_hunks: usize,
+) -> Result<BinaryComparison> {
+    let (lstream, left_size, _) =
+        open_vfs_or_local_stream(vfs, left_uri, MAX_VFS_BINARY_STREAM_BYTES)?;
+    let (rstream, right_size, _) =
+        open_vfs_or_local_stream(vfs, right_uri, MAX_VFS_BINARY_STREAM_BYTES)?;
+    let mut lreader = BufReader::with_capacity(CHUNK, lstream);
+    let mut rreader = BufReader::with_capacity(CHUNK, rstream);
+
+    let mut first_diff: Option<u64> = None;
+    let mut hunks: Vec<BinaryHunk> = Vec::new();
+    let mut truncated = false;
+    let mut base: u64 = 0;
+
+    loop {
+        let (llen, rlen, mismatch) = {
+            let lb = lreader.fill_buf().map_err(|source| Error::Io {
+                path: left_uri.to_string(),
+                source,
+            })?;
+            let rb = rreader.fill_buf().map_err(|source| Error::Io {
+                path: right_uri.to_string(),
+                source,
+            })?;
+            let mismatch = lb.iter().zip(rb.iter()).position(|(a, b)| a != b);
+            (lb.len(), rb.len(), mismatch)
+        };
+
+        if let Some(i) = mismatch {
+            lreader.consume(i);
+            rreader.consume(i);
+            let offset = base.saturating_add(i as u64);
+            if first_diff.is_none() {
+                first_diff = Some(offset);
+            }
+            if hunks.len() >= max_hunks {
+                truncated = true;
+                break;
+            }
+            let left_bytes = read_up_to_stream(&mut lreader, HUNK, left_uri)?;
+            let right_bytes = read_up_to_stream(&mut rreader, HUNK, right_uri)?;
+            hunks.push(BinaryHunk {
+                offset,
+                left: left_bytes,
+                right: right_bytes,
+            });
+            base = offset.saturating_add(HUNK as u64);
+            continue;
+        }
+
+        if llen == 0 && rlen == 0 {
+            break;
+        }
+        if llen == 0 || rlen == 0 {
+            if first_diff.is_none() {
+                first_diff = Some(base);
+            }
+            if hunks.len() >= max_hunks {
+                truncated = true;
+            }
+            break;
+        }
+
+        let common = llen.min(rlen);
+        lreader.consume(common);
+        rreader.consume(common);
+        base = base.saturating_add(common as u64);
+    }
+
+    Ok(BinaryComparison {
+        left_size,
+        right_size,
+        first_diff,
+        hunks,
+        truncated,
+    })
+}
+
+fn read_up_to_stream<R: Read>(
+    reader: &mut BufReader<R>,
+    max: usize,
+    label: &str,
+) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(max);
+    while out.len() < max {
+        let taken = {
+            let buf = reader.fill_buf().map_err(|source| Error::Io {
+                path: label.to_string(),
+                source,
+            })?;
+            if buf.is_empty() {
+                break;
+            }
+            let take = (max - out.len()).min(buf.len());
+            match buf.get(..take) {
+                Some(chunk) => {
+                    out.extend_from_slice(chunk);
+                    take
+                }
+                None => break,
+            }
+        };
+        reader.consume(taken);
+    }
+    Ok(out)
+}
 
 /// Compares two files byte by byte. See the module documentation.
 pub(crate) fn compare_binary_files(
@@ -34,6 +154,12 @@ pub(crate) fn compare_binary_files(
     right: &Path,
     max_hunks: usize,
 ) -> Result<BinaryComparison> {
+    let left_str = left.to_string_lossy();
+    let right_str = right.to_string_lossy();
+    let vfs = default_vfs_plugin_registry();
+    if vfs.is_virtual_or_scoped_uri(&left_str) || vfs.is_virtual_or_scoped_uri(&right_str) {
+        return compare_binary_uris_with_vfs(&vfs, &left_str, &right_str, max_hunks);
+    }
     let left_size = file_size(left)?;
     let right_size = file_size(right)?;
     let mut lreader = open_buffered(left)?;
@@ -325,6 +451,13 @@ pub(crate) fn compare_binary_files_aligned(
 /// Directories fail on the read with [`Error::Io`], matching
 /// [`compare_binary_files`].
 fn read_capped(path: &Path) -> Result<Vec<u8>> {
+    let path_str = path.to_string_lossy();
+    let vfs = default_vfs_plugin_registry();
+    if vfs.is_virtual_or_scoped_uri(&path_str) {
+        let (bytes, _, _) =
+            read_vfs_or_local_file_bytes(&vfs, &path_str, ALIGNED_HEX_MAX_BYTES as u64)?;
+        return Ok(bytes);
+    }
     let size = file_size(path)?;
     if size > ALIGNED_HEX_MAX_BYTES as u64 {
         return Err(Error::Unsupported {

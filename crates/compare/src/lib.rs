@@ -20,6 +20,7 @@ mod text;
 mod vfs_compare;
 
 pub use autocompare_diff::hex::HexAlignment;
+pub use binary::{MAX_VFS_BINARY_STREAM_BYTES, compare_binary_uris_with_vfs};
 pub use folder::{FolderCompare, compare_folders_cancellable};
 pub use folder_merge::FolderMerge;
 pub use format_converter::{
@@ -28,10 +29,11 @@ pub use format_converter::{
     FormatTransformKind, MAX_CONVERTER_OUTPUT_BYTES, MAX_FORMATS_TOML_BYTES, RuleConverterPlugin,
     builtin_format_plugins, default_format_plugin_registry, load_format_plugin_registry_from_paths,
     load_format_plugin_registry_from_paths_with_base, merge_formats_toml_into_registry,
-    save_formats_toml_file,
+    read_effective_formats_toml_from_paths, save_formats_toml_file,
 };
 pub use jobs::{JobHandle, JobProgress, JobRunner};
-pub use media::{AudioTolerance, compare_audio_files_with_tolerance};
+pub use media::{AudioTolerance, compare_audio_files_with_tolerance, compare_audio_uris_with_vfs};
+pub use picture::compare_picture_uris_with_vfs;
 pub use plugins::{
     AudioComparatorPlugin, FolderComparatorPlugin, HexComparatorPlugin, PictureComparatorPlugin,
     TableComparatorPlugin, TextComparatorPlugin, builtin_comparator_plugins,
@@ -41,11 +43,14 @@ pub use sync::{
     SyncLiveLog, SyncMode, SyncPlanner, gui_action_for, gui_skip_reason_for, gui_sync_modes,
     gui_sync_options, is_sync_conflict_reason, sync_conflict_next, sync_conflict_prev,
 };
-pub use table::{TableKeyFileComparison, TableKeyOptions};
+pub use table::{
+    TableKeyFileComparison, TableKeyOptions, compare_table_uris_by_key_with_vfs,
+    compare_table_uris_with_vfs,
+};
 pub use text::{
     MAX_VFS_TEXT_FILE_BYTES, compare_text_uris_with_vfs_and_formats, effective_logical_file_path,
-    is_read_only_vfs_target, read_vfs_or_local_file_bytes, stat_vfs_or_local_file,
-    vfs_uri_points_to_file,
+    is_read_only_vfs_target, open_vfs_or_local_stream, read_vfs_or_local_file_bytes,
+    stat_vfs_or_local_file, vfs_uri_points_to_file,
 };
 pub use vfs_compare::{
     compare_folder_uris, compare_folder_uris_with_vfs, compare_vfs_folders,

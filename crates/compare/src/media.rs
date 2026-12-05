@@ -9,8 +9,11 @@
 use std::path::Path;
 
 use autocompare_diff::{PcmAudio, decode_audio, diff_audio_with_tolerance};
+use autocompare_vfs::{VfsPluginRegistry, default_vfs_plugin_registry};
 
-use crate::{AudioComparison, Error, Result};
+use crate::{
+    AudioComparison, Error, MAX_VFS_TEXT_FILE_BYTES, Result, read_vfs_or_local_file_bytes,
+};
 
 /// Compares two audio files. See the crate documentation.
 pub(crate) fn compare_audio_files(left: &Path, right: &Path) -> Result<AudioComparison> {
@@ -58,10 +61,39 @@ pub fn compare_audio_files_with_tolerance(
     right: &Path,
     tol: &AudioTolerance,
 ) -> Result<AudioComparison> {
+    let left_str = left.to_string_lossy();
+    let right_str = right.to_string_lossy();
+    let vfs = default_vfs_plugin_registry();
+    if vfs.is_virtual_or_scoped_uri(&left_str) || vfs.is_virtual_or_scoped_uri(&right_str) {
+        return compare_audio_uris_with_vfs(&vfs, &left_str, &right_str, tol);
+    }
     let left_bytes = read_bytes(left)?;
     let right_bytes = read_bytes(right)?;
     let left_audio = decode_side(left, &left_bytes)?;
     let right_audio = decode_side(right, &right_bytes)?;
+    let diff = diff_audio_with_tolerance(&left_audio, &right_audio, tol.amplitude_tolerance);
+    Ok(AudioComparison { diff })
+}
+
+/// Compares two WAV or MP3 files or archive `#file` URIs (`zip://`, `tar://`, `tgz://`, `bcss://`)
+/// over an injected [`VfsPluginRegistry`].
+pub fn compare_audio_uris_with_vfs(
+    vfs: &VfsPluginRegistry,
+    left_uri: &str,
+    right_uri: &str,
+    tol: &AudioTolerance,
+) -> Result<AudioComparison> {
+    let (left_bytes, _, _) = read_vfs_or_local_file_bytes(vfs, left_uri, MAX_VFS_TEXT_FILE_BYTES)?;
+    let (right_bytes, _, _) =
+        read_vfs_or_local_file_bytes(vfs, right_uri, MAX_VFS_TEXT_FILE_BYTES)?;
+    let left_audio = decode_audio(&left_bytes).ok_or_else(|| Error::Unsupported {
+        path: left_uri.to_string(),
+        what: "not a decodable WAV or MP3",
+    })?;
+    let right_audio = decode_audio(&right_bytes).ok_or_else(|| Error::Unsupported {
+        path: right_uri.to_string(),
+        what: "not a decodable WAV or MP3",
+    })?;
     let diff = diff_audio_with_tolerance(&left_audio, &right_audio, tol.amplitude_tolerance);
     Ok(AudioComparison { diff })
 }
