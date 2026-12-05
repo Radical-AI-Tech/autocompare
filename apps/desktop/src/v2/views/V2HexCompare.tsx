@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { Copy, RotateCcw, Search, X } from "lucide-react";
 import { hexApplyEdit, hexCompare, hexFind, hexGetPage, hexSaveSide } from "../../ipc/hex";
 import type { HexPage, HexSummary } from "../../ipc/hex";
+import { parseVfsUri } from "../../ipc/vfsAndFormats";
 import V2ErrorBanner from "../components/V2ErrorBanner";
 import V2ReloadPromptBanner from "../components/V2ReloadPromptBanner";
 import V2DualPathBar from "../components/V2DualPathBar";
@@ -87,9 +88,17 @@ export default function V2HexCompare({
   const findInputRef = useRef<HTMLInputElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const { containerRef, splitPct, dragging, startDrag, resetSplit } = useSplitPane(50);
+  const parsedLeftVfs = useMemo(() => parseVfsUri(leftDraft), [leftDraft]);
+  const parsedRightVfs = useMemo(() => parseVfsUri(rightDraft), [rightDraft]);
   const watchedPaths = useMemo(
-    () => [leftDraft.trim(), rightDraft.trim()].filter((p) => p.length > 0),
-    [leftDraft, rightDraft],
+    () =>
+      [
+        { raw: leftDraft.trim(), parsed: parsedLeftVfs },
+        { raw: rightDraft.trim(), parsed: parsedRightVfs },
+      ]
+        .filter((x) => x.raw.length > 0 && !x.parsed.readOnly)
+        .map((x) => x.raw),
+    [leftDraft, rightDraft, parsedLeftVfs, parsedRightVfs],
   );
   const { changedPaths, dismiss: dismissReload, resetBaseline } = useExternalChangeWatch({
     paths: watchedPaths,
@@ -225,6 +234,11 @@ export default function V2HexCompare({
         setNotice(`No file path set for ${side} side.`);
         return;
       }
+      const parsedTarget = side === "left" ? parsedLeftVfs : parsedRightVfs;
+      if (parsedTarget.readOnly) {
+        setError(`Cannot save directly into read-only VFS URI (${targetPath.trim()}).`);
+        return;
+      }
       try {
         const rep = await hexSaveSide(summary.sessionId, side, targetPath.trim());
         setByteEdits((prev) => {
@@ -243,7 +257,7 @@ export default function V2HexCompare({
         setError(e instanceof Error ? e.message : String(e));
       }
     },
-    [summary, leftDraft, rightDraft, resetBaseline],
+    [summary, leftDraft, rightDraft, parsedLeftVfs, parsedRightVfs, resetBaseline],
   );
 
   const rows = useMemo(() => {
@@ -414,10 +428,30 @@ export default function V2HexCompare({
         onLeftChange={setLeftDraft}
         onRightChange={setRightDraft}
         onSubmit={onPathsChange}
-        leftPlaceholder="Left binary path…"
-        rightPlaceholder="Right binary path…"
+        leftPlaceholder="Left binary or archive#subpath…"
+        rightPlaceholder="Right binary or archive#subpath…"
         splitPct={splitPct}
         onSaveSide={(side) => void handleSaveSide(side)}
+        leftMeta={
+          parsedLeftVfs.readOnly ? (
+            <span
+              data-testid="v2/hex-readonly-badge-left"
+              className="rounded border border-[var(--v2-border)] bg-[var(--v2-surface-subtle)] px-1.5 py-0.5 text-[9.5px] font-medium text-[var(--v2-fg-muted)]"
+            >
+              Read-Only VFS
+            </span>
+          ) : undefined
+        }
+        rightMeta={
+          parsedRightVfs.readOnly ? (
+            <span
+              data-testid="v2/hex-readonly-badge-right"
+              className="rounded border border-[var(--v2-border)] bg-[var(--v2-surface-subtle)] px-1.5 py-0.5 text-[9.5px] font-medium text-[var(--v2-fg-muted)]"
+            >
+              Read-Only VFS
+            </span>
+          ) : undefined
+        }
       />
 
       {/* Docked Hex / ASCII Find Bar */}

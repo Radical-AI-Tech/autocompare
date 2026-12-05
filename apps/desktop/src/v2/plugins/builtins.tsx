@@ -8,6 +8,7 @@ import {
   RefreshCw,
   Table2,
 } from "lucide-react";
+import { inferComparatorViewForVfsPath } from "../../ipc/vfsAndFormats";
 import { registerComparator } from "./registry";
 import type { ComparatorViewProps } from "./registry";
 import { structuredDiffPlugin } from "./structuredDiffPlugin";
@@ -54,7 +55,10 @@ const FolderAdapter: React.FC<ComparatorViewProps> = ({
     leftPath={leftPath}
     rightPath={rightPath}
     onPathsChange={onPathsChange}
-    onOpenTextPair={(l, r, title) => onOpenSession?.("text", l, r, title)}
+    onOpenTextPair={(l, r, title) => {
+      const targetKind = inferComparatorViewForVfsPath(l || r || title);
+      onOpenSession?.(targetKind, l, r, title);
+    }}
     onRegisterCommands={onRegisterCommands}
     onStatusChange={onStatusChange}
   />

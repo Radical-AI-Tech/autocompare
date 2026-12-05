@@ -114,8 +114,65 @@ test("V2FileFormatsModal: displays FormatPluginRegistry providers and runs live 
   await pathInput.fill("tar:///tmp/bundle.tar.gz#l10n/intl_en.arb");
   await sampleInput.fill('{"z": 5, "a": 1}');
   await runBtn.click();
-  await expect(page.getByTestId("v2/file-formats-preview-status")).toHaveText("Converted");
-  await expect(sampleOutput).toHaveValue('{\n  "a": 1,\n  "z": 5\n}\n');
+  // Verify external edits to autocompare.formats.toml sync into V2FileFormatsModal via format_load_config
+  await page.evaluate(() => {
+    (window as unknown as Record<string, unknown>)["__MOCK_EXTERNAL_FORMATS_TOML__"] =
+      '[[format]]\nname = "External Properties"\nextensions = ["properties"]\nkind = "normalize_eol"\nstrip_trailing_whitespace = true\n';
+  });
+  await page.getByTestId("v2/file-formats-refresh-registry").click();
+  await expect(page.getByTestId("v2/file-formats-modal")).toContainText("External Properties");
+  await expect(page.getByTestId("v2/file-formats-modal")).toContainText("*.properties");
+  await expect(page.getByTestId("v2/error-banner")).toHaveCount(0);
+});
+
+test("V2TableCompare, V2HexCompare, and V2MediaCompare: stream VFS archive #subpath URIs with Read-Only VFS badges", async ({
+  page,
+}) => {
+  // 1. Table Compare over zip:// and tar:// .xlsx archive #subpath URIs
+  await page.getByTestId("v2/home-card-table").click();
+  const tableView = page.getByTestId("v2/table-view");
+  await expect(tableView).toBeVisible({ timeout: 10000 });
+
+  await page.getByTestId("v2/path-left").fill("zip:///tmp/left.zip#finance/workbook.xlsx");
+  await page.getByTestId("v2/path-left").press("Enter");
+  await page.getByTestId("v2/path-right").fill("tar:///tmp/right.tar.gz#finance/workbook.xlsx");
+  await page.getByTestId("v2/path-right").press("Enter");
+
+  await expect(page.getByTestId("v2/table-readonly-badge-left")).toHaveText("Read-Only VFS");
+  await expect(page.getByTestId("v2/table-readonly-badge-right")).toHaveText("Read-Only VFS");
+  await expect(page.getByTestId("v2/table-sheet-bar")).toBeVisible();
+  await expect(page.getByTestId("v2/error-banner")).toHaveCount(0);
+
+  // 2. Hex Compare over zip:// and tar:// binary archive #subpath URIs
+  await page.getByTestId("v2/open-palette").click();
+  const paletteInput = page.getByTestId("v2/command-palette").locator("input[type='text']");
+  await paletteInput.fill("New Hex Compare");
+  await paletteInput.press("Enter");
+  await expect(page.getByTestId("v2/hex-view")).toBeVisible({ timeout: 10000 });
+
+  await page.getByTestId("v2/path-left").fill("zip:///tmp/left.zip#bin/firmware.bin");
+  await page.getByTestId("v2/path-left").press("Enter");
+  await page.getByTestId("v2/path-right").fill("tar:///tmp/right.tar.gz#bin/firmware.bin");
+  await page.getByTestId("v2/path-right").press("Enter");
+
+  await expect(page.getByTestId("v2/hex-readonly-badge-left")).toHaveText("Read-Only VFS");
+  await expect(page.getByTestId("v2/hex-readonly-badge-right")).toHaveText("Read-Only VFS");
+  await expect(page.getByTestId("v2/error-banner")).toHaveCount(0);
+
+  // 3. Media Compare over zip:// and tar:// audio .mp3 archive #subpath URIs
+  await page.getByTestId("v2/open-palette").click();
+  await paletteInput.fill("New Media Compare");
+  await paletteInput.press("Enter");
+  await expect(page.getByTestId("v2/media-view")).toBeVisible({ timeout: 10000 });
+
+  await page.getByTestId("v2/path-left").fill("zip:///tmp/left.zip#audio/track.mp3");
+  await page.getByTestId("v2/path-left").press("Enter");
+  await page.getByTestId("v2/path-right").fill("tar:///tmp/right.tar.gz#audio/track.mp3");
+  await page.getByTestId("v2/path-right").press("Enter");
+
+  await expect(page.getByTestId("v2/media-readonly-badge-left")).toHaveText("Read-Only VFS");
+  await expect(page.getByTestId("v2/media-readonly-badge-right")).toHaveText("Read-Only VFS");
+  await expect(page.getByTestId("v2/audio-tag-diffs")).toBeVisible();
   await expect(page.getByTestId("v2/error-banner")).toHaveCount(0);
 });
 

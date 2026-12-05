@@ -619,6 +619,11 @@ const DEFAULT_MOCK_FORMAT_CONVERTER: MockFormatPluginEntry = {
 };
 
 let mockFormatConverters: MockFormatPluginEntry[] = [DEFAULT_MOCK_FORMAT_CONVERTER];
+let mockFormatsTomlText = "";
+
+export function __mockSetExternalFormatsTomlForTests(toml: string | null): void {
+  mockFormatsTomlText = toml ?? "";
+}
 
 function slugifyMockRuleId(name: string): string {
   const slug = name
@@ -803,6 +808,7 @@ export function __mockTextEditResetForTests(): void {
   mockTextSessions.clear();
   activeMockTextSessionId = "mock-text-1";
   mockFormatConverters = [DEFAULT_MOCK_FORMAT_CONVERTER];
+  mockFormatsTomlText = "";
 }
 
 const mockScopedKv = new Map<string, Map<string, string>>();
@@ -938,6 +944,7 @@ export async function mockInvoke<T>(cmd: string, _args?: Record<string, unknown>
   if (cmd === "format_save_config") {
     const toml = strArg(args, ["toml", "tomlText", "toml_text", "content"], "");
     const overlay = parseMockFormatsToml(toml);
+    mockFormatsTomlText = toml;
     mockFormatConverters = [DEFAULT_MOCK_FORMAT_CONVERTER, ...overlay];
     const descriptors = mockFormatConverters.map((c) => ({
       id: c.id,
@@ -953,6 +960,42 @@ export async function mockInvoke<T>(cmd: string, _args?: Record<string, unknown>
       rulesSaved: overlay.length,
       formats: descriptors,
       warnings: [],
+    } as unknown as T;
+  }
+
+  if (cmd === "format_load_config") {
+    if (typeof window !== "undefined") {
+      const w = window as unknown as Record<string, unknown>;
+      if (typeof w["__MOCK_EXTERNAL_FORMATS_TOML__"] === "string") {
+        mockFormatsTomlText = w["__MOCK_EXTERNAL_FORMATS_TOML__"] as string;
+      }
+    }
+    const warnings: string[] = [];
+    const hasToml = mockFormatsTomlText.trim().length > 0;
+    if (hasToml) {
+      try {
+        const overlay = parseMockFormatsToml(mockFormatsTomlText);
+        mockFormatConverters = [DEFAULT_MOCK_FORMAT_CONVERTER, ...overlay];
+      } catch (err) {
+        warnings.push(err instanceof Error ? err.message : String(err));
+      }
+    }
+    const descriptors = mockFormatConverters.map((c) => ({
+      id: c.id,
+      name: c.name,
+      extensions: [...c.extensions],
+      kind: c.kind,
+      ...(c.grammarPreset ? { grammarPreset: c.grammarPreset } : {}),
+      readOnly: c.readOnly,
+      priority: c.priority,
+    }));
+    return {
+      configPath: "/mock-app-config/autocompare/autocompare.formats.toml",
+      ...(hasToml ? { sourcePath: "/mock-app-config/autocompare/autocompare.formats.toml" } : {}),
+      exists: hasToml,
+      toml: mockFormatsTomlText,
+      formats: descriptors,
+      warnings,
     } as unknown as T;
   }
 
@@ -1703,10 +1746,25 @@ export async function mockInvoke<T>(cmd: string, _args?: Record<string, unknown>
       } as unknown as T;
     }
     case "table_save_side": {
+      const targetPath = strArg(args, ["path"], "");
+      const lower = targetPath.trim().toLowerCase();
+      if (
+        lower.startsWith("zip://") ||
+        lower.startsWith("tar://") ||
+        lower.startsWith("tgz://") ||
+        lower.startsWith("bcss://") ||
+        lower.includes(".zip#") ||
+        lower.includes(".tar.gz#") ||
+        lower.includes(".tgz#") ||
+        lower.includes(".tar#") ||
+        lower.includes(".bcss#")
+      ) {
+        throw new Error(`cannot save directly to read-only VFS URI '${targetPath}'`);
+      }
       return {
         sessionId: strArg(args, ["session", "sessionId"], "mock-table-1"),
         side: strArg(args, ["side"], "left"),
-        path: strArg(args, ["path"], ""),
+        path: targetPath,
         rowsWritten: dumped.tableCells.totalRowsL,
         bytesWritten: 256,
       } as unknown as T;
@@ -1715,7 +1773,7 @@ export async function mockInvoke<T>(cmd: string, _args?: Record<string, unknown>
       const a = (args && typeof args === "object" ? args : {}) as Record<string, unknown>;
       const leftPath = strArg(a, ["left"], "");
       const rightPath = strArg(a, ["right"], "");
-      if (leftPath.toLowerCase().endsWith(".xlsx") || rightPath.toLowerCase().endsWith(".xlsx")) {
+      if (extractMockLogicalExtension(leftPath) === "xlsx" || extractMockLogicalExtension(rightPath) === "xlsx") {
         const reqSheet = typeof a["sheet"] === "string" && a["sheet"].trim() ? a["sheet"].trim() : "Summary";
         const sheets = ["Summary", "Q1 Revenue"];
         const activeSheet = sheets.includes(reqSheet) ? reqSheet : "Summary";
@@ -1944,7 +2002,7 @@ export async function mockInvoke<T>(cmd: string, _args?: Record<string, unknown>
       const tol = typeof args["tolerance"] === "number" ? args["tolerance"] : 0;
       const leftPath = strArg(args, ["left"], "");
       const rightPath = strArg(args, ["right"], "");
-      const isMp3 = leftPath.toLowerCase().endsWith(".mp3") || rightPath.toLowerCase().endsWith(".mp3");
+      const isMp3 = extractMockLogicalExtension(leftPath) === "mp3" || extractMockLogicalExtension(rightPath) === "mp3";
       return {
         receipt: "mock-audio-1",
         identical: false,
@@ -2053,6 +2111,20 @@ export async function mockInvoke<T>(cmd: string, _args?: Record<string, unknown>
       const sessionId = strArg(args, ["session", "sessionId"], "mock-hex-1");
       const side = strArg(args, ["side"], "left");
       const path = strArg(args, ["path"], "");
+      const lower = path.trim().toLowerCase();
+      if (
+        lower.startsWith("zip://") ||
+        lower.startsWith("tar://") ||
+        lower.startsWith("tgz://") ||
+        lower.startsWith("bcss://") ||
+        lower.includes(".zip#") ||
+        lower.includes(".tar.gz#") ||
+        lower.includes(".tgz#") ||
+        lower.includes(".tar#") ||
+        lower.includes(".bcss#")
+      ) {
+        throw new Error(`cannot save directly to read-only VFS URI '${path}'`);
+      }
       return {
         sessionId,
         side,

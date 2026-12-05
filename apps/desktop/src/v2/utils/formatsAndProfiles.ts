@@ -207,6 +207,154 @@ export function exportFormatsToToml(formats: readonly FileFormatEntry[]): string
   return `${blocks.join("\n")}\n`;
 }
 
+function slugifyTomlEntryId(name: string): string {
+  return (
+    name
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "") || "custom"
+  );
+}
+
+/**
+ * Parses `[[format]]` blocks from an external `autocompare.formats.toml` string into
+ * [`FileFormatEntry`] items compatible with `V2FileFormatsModal`.
+ */
+export function parseFormatsTomlToEntries(tomlText: string): FileFormatEntry[] {
+  if (!tomlText || !tomlText.trim()) return [];
+  const blocks: Array<Record<string, string>> = [];
+  let current: Record<string, string> | null = null;
+
+  const stripComment = (line: string): string => {
+    let inQuotes = false;
+    for (let i = 0; i < line.length; i += 1) {
+      const ch = line[i];
+      if (ch === '"') inQuotes = !inQuotes;
+      else if (ch === "#" && !inQuotes) return line.slice(0, i);
+    }
+    return line;
+  };
+  const unquote = (raw: string): string | null => {
+    const s = raw.trim();
+    return s.length >= 2 && s.startsWith('"') && s.endsWith('"') ? s.slice(1, -1) : null;
+  };
+  const parseArr = (raw: string): string[] | null => {
+    const s = raw.trim();
+    if (!s.startsWith("[") || !s.endsWith("]")) return null;
+    const inner = s.slice(1, -1).trim();
+    if (!inner) return [];
+    const out: string[] = [];
+    for (const part of inner.split(",")) {
+      const trimmed = part.trim();
+      if (!trimmed) continue;
+      const uq = unquote(trimmed);
+      if (uq === null) return null;
+      out.push(uq);
+    }
+    return out;
+  };
+
+  for (const rawLine of tomlText.split(/\r?\n/)) {
+    const line = stripComment(rawLine).trim();
+    if (!line) continue;
+    if (line === "[[format]]") {
+      if (current !== null) blocks.push(current);
+      current = {};
+      continue;
+    }
+    const eqIdx = line.indexOf("=");
+    if (eqIdx < 0 || current === null) continue;
+    const key = line.slice(0, eqIdx).trim();
+    const val = line.slice(eqIdx + 1).trim();
+    current[key] = val;
+  }
+  if (current !== null) blocks.push(current);
+
+  const entries: FileFormatEntry[] = [];
+  blocks.forEach((kv, idx) => {
+    const name = kv["name"] ? unquote(kv["name"]) : null;
+    const exts = kv["extensions"] ? parseArr(kv["extensions"]) : null;
+    const kind = kv["kind"] ? unquote(kv["kind"]) : null;
+    if (!name || !exts || exts.length === 0 || !kind) return;
+    if (kind !== "canonical_json" && kind !== "normalize_eol" && kind !== "external") return;
+    const mask = extensionsToMask(exts);
+    if (!mask) return;
+    const grammarRaw = kv["grammar"] ? unquote(kv["grammar"]) : null;
+    const grammarPreset = grammarRaw?.trim().toLowerCase() || undefined;
+    const disableEditing = kv["read_only"]?.trim() === "true";
+    const program = kv["program"] ? unquote(kv["program"])?.trim() : undefined;
+    const argsArr = kv["args"] ? parseArr(kv["args"]) : null;
+    const externalArgs = argsArr && argsArr.length > 0 ? argsArr.join(" ") : undefined;
+    entries.push({
+      id: `toml-${slugifyTomlEntryId(name)}-${idx + 1}`,
+      name,
+      mask,
+      enabled: true,
+      conversion: kind,
+      ...(grammarPreset ? { grammarPreset } : {}),
+      ...(program ? { externalProgram: program } : {}),
+      ...(externalArgs ? { externalArgs } : {}),
+      ...(disableEditing ? { disableEditing: true } : {}),
+    });
+  });
+
+  return entries;
+}
+
+/**
+ * Merges externally edited `autocompare.formats.toml` rules into the UI's `FileFormatEntry`
+ * list so external edits (new rules, updated masks, changed converters/programs) sync cleanly
+ * when `V2FileFormatsModal` opens without discarding `conversion: "none"` grammar entries.
+ */
+export function mergeExternalFormatsToml(
+  current: readonly FileFormatEntry[],
+  tomlText: string,
+): FileFormatEntry[] {
+  const external = parseFormatsTomlToEntries(tomlText);
+  if (external.length === 0) return [...current];
+
+  const next = current.map((f) => ({ ...f }));
+  for (const extEntry of external) {
+    const extSet = new Set(extractExtensionsFromMask(extEntry.mask));
+    const matchIdx = next.findIndex((existing) => {
+      if (existing.name.trim().toLowerCase() === extEntry.name.trim().toLowerCase()) {
+        return true;
+      }
+      const existingExts = extractExtensionsFromMask(existing.mask);
+      return (
+        existingExts.length === extSet.size &&
+        existingExts.length > 0 &&
+        existingExts.every((e) => extSet.has(e))
+      );
+    });
+
+    if (matchIdx >= 0) {
+      const prev = next[matchIdx];
+      next[matchIdx] = {
+        ...prev,
+        name: extEntry.name,
+        mask: extEntry.mask,
+        enabled: true,
+        conversion: extEntry.conversion,
+        grammarPreset: extEntry.grammarPreset ?? prev.grammarPreset,
+        externalProgram: extEntry.externalProgram,
+        externalArgs: extEntry.externalArgs,
+        disableEditing: extEntry.disableEditing ?? false,
+      };
+    } else {
+      const catchAllIdx = next.findIndex((f) => f.id === "everything");
+      if (catchAllIdx >= 0) {
+        next.splice(catchAllIdx, 0, extEntry);
+      } else {
+        next.push(extEntry);
+      }
+    }
+  }
+
+  return next;
+}
+
 function parseFileFormats(raw: string | null): FileFormatEntry[] {
   if (!raw) return [...DEFAULT_FILE_FORMATS];
   try {

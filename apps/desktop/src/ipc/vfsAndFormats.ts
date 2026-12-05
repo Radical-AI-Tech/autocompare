@@ -204,9 +204,64 @@ export function joinVfsChildUri(rootUriOrPath: string, relChildPath: string): st
   return `${parsed.targetPath.replace(/\/$/, "")}/${child}`;
 }
 
+/**
+ * Infers the target V2 comparator session kind (`"table" | "hex" | "media" | "text"`)
+ * from a local path or VFS `#subpath` URI (`zip:///bundle.zip#data/metrics.csv`).
+ */
+export function inferComparatorViewForVfsPath(
+  uriOrPath: string,
+): "table" | "hex" | "media" | "text" {
+  const parsed = parseVfsUri(uriOrPath);
+  const logical = (parsed.subpath || parsed.targetPath || uriOrPath).trim().toLowerCase();
+  const fileName = logical.split(/[\\/]/).pop() ?? logical;
+  const dot = fileName.lastIndexOf(".");
+  const ext = dot > 0 ? fileName.slice(dot + 1) : "";
+  if (ext === "csv" || ext === "tsv" || ext === "xlsx") {
+    return "table";
+  }
+  if (
+    ext === "bin" ||
+    ext === "wasm" ||
+    ext === "exe" ||
+    ext === "dll" ||
+    ext === "so" ||
+    ext === "dylib" ||
+    ext === "o" ||
+    ext === "rom" ||
+    ext === "dat"
+  ) {
+    return "hex";
+  }
+  if (
+    ext === "png" ||
+    ext === "bmp" ||
+    ext === "ppm" ||
+    ext === "jpg" ||
+    ext === "jpeg" ||
+    ext === "gif" ||
+    ext === "webp" ||
+    ext === "wav" ||
+    ext === "mp3" ||
+    ext === "flac" ||
+    ext === "m4a"
+  ) {
+    return "media";
+  }
+  return "text";
+}
+
 export interface FormatSaveConfigResultDto {
   readonly configPath: string;
   readonly rulesSaved: number;
+  readonly formats: readonly FormatConverterDescriptorDto[];
+  readonly warnings: readonly string[];
+}
+
+export interface FormatLoadConfigResultDto {
+  readonly configPath: string;
+  readonly sourcePath?: string;
+  readonly exists: boolean;
+  readonly toml: string;
   readonly formats: readonly FormatConverterDescriptorDto[];
   readonly warnings: readonly string[];
 }
@@ -229,5 +284,9 @@ export function formatConvert(path: string, content: string): Promise<FormatConv
 
 export function formatSaveConfig(toml: string): Promise<FormatSaveConfigResultDto> {
   return invoke<FormatSaveConfigResultDto>("format_save_config", { toml });
+}
+
+export function formatLoadConfig(): Promise<FormatLoadConfigResultDto> {
+  return invoke<FormatLoadConfigResultDto>("format_load_config");
 }
 

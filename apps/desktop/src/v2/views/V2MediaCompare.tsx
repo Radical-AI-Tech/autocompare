@@ -3,6 +3,7 @@ import { AudioWaveform, Image as ImageIcon, ZoomIn, ZoomOut } from "lucide-react
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { audioCompare, pictureCompare } from "../../ipc/media";
 import type { AudioSummary, PictureSummary } from "../../ipc/media";
+import { parseVfsUri } from "../../ipc/vfsAndFormats";
 import V2ErrorBanner from "../components/V2ErrorBanner";
 import V2ReloadPromptBanner from "../components/V2ReloadPromptBanner";
 import V2DualPathBar from "../components/V2DualPathBar";
@@ -22,8 +23,16 @@ type MediaKind = "picture" | "audio";
 type PictureViewMode = "sideBySide" | "wipe" | "onion" | "diff";
 
 function inferMediaKind(path: string): MediaKind {
-  const lower = path.toLowerCase();
-  if (lower.endsWith(".wav") || lower.endsWith(".mp3")) return "audio";
+  const parsed = parseVfsUri(path);
+  const lower = (parsed.subpath || parsed.targetPath || path).toLowerCase();
+  if (
+    lower.endsWith(".wav") ||
+    lower.endsWith(".mp3") ||
+    lower.endsWith(".flac") ||
+    lower.endsWith(".m4a")
+  ) {
+    return "audio";
+  }
   return "picture";
 }
 
@@ -43,6 +52,7 @@ function resolveImageUrl(path: string, fallbackSvg: string): string {
   const trimmed = path.trim();
   if (!trimmed) return fallbackSvg;
   if (/^(https?:|data:|blob:)/i.test(trimmed)) return trimmed;
+  if (parseVfsUri(trimmed).readOnly || trimmed.includes("#")) return fallbackSvg;
   const hasTauri =
     typeof window !== "undefined" &&
     ("__TAURI_INTERNALS__" in window || "__TAURI__" in window);
@@ -77,9 +87,17 @@ export default function V2MediaCompare({
   const [aud, setAud] = useState<AudioSummary | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const parsedLeftVfs = useMemo(() => parseVfsUri(leftDraft), [leftDraft]);
+  const parsedRightVfs = useMemo(() => parseVfsUri(rightDraft), [rightDraft]);
   const watchedPaths = useMemo(
-    () => [leftDraft.trim(), rightDraft.trim()].filter((p) => p.length > 0),
-    [leftDraft, rightDraft],
+    () =>
+      [
+        { raw: leftDraft.trim(), parsed: parsedLeftVfs },
+        { raw: rightDraft.trim(), parsed: parsedRightVfs },
+      ]
+        .filter((x) => x.raw.length > 0 && !x.parsed.readOnly)
+        .map((x) => x.raw),
+    [leftDraft, rightDraft, parsedLeftVfs, parsedRightVfs],
   );
   const { changedPaths, dismiss: dismissReload, resetBaseline } = useExternalChangeWatch({
     paths: watchedPaths,
@@ -90,6 +108,9 @@ export default function V2MediaCompare({
   useEffect(() => {
     setLeftDraft(leftPath);
     setRightDraft(rightPath);
+    if (leftPath || rightPath) {
+      setKind(inferMediaKind(leftPath || rightPath));
+    }
     setLeftImgErr(false);
     setRightImgErr(false);
   }, [leftPath, rightPath]);
@@ -185,8 +206,28 @@ export default function V2MediaCompare({
         onLeftChange={setLeftDraft}
         onRightChange={setRightDraft}
         onSubmit={onPathsChange}
-        leftPlaceholder={`Left ${kind} path…`}
-        rightPlaceholder={`Right ${kind} path…`}
+        leftPlaceholder={`Left ${kind} or archive#subpath…`}
+        rightPlaceholder={`Right ${kind} or archive#subpath…`}
+        leftMeta={
+          parsedLeftVfs.readOnly ? (
+            <span
+              data-testid="v2/media-readonly-badge-left"
+              className="rounded border border-[var(--v2-border)] bg-[var(--v2-surface-subtle)] px-1.5 py-0.5 text-[9.5px] font-medium text-[var(--v2-fg-muted)]"
+            >
+              Read-Only VFS
+            </span>
+          ) : undefined
+        }
+        rightMeta={
+          parsedRightVfs.readOnly ? (
+            <span
+              data-testid="v2/media-readonly-badge-right"
+              className="rounded border border-[var(--v2-border)] bg-[var(--v2-surface-subtle)] px-1.5 py-0.5 text-[9.5px] font-medium text-[var(--v2-fg-muted)]"
+            >
+              Read-Only VFS
+            </span>
+          ) : undefined
+        }
       />
 
       {/* Media Mode + Tolerance Bar */}

@@ -18,7 +18,7 @@
  * `VITE_MOCK_IPC=1` the client fixture below answers instead.
  */
 
-import { invoke } from "./client";
+import { invoke } from "./client.ts";
 
 /** Rust mirror: `commands::media::ByteDiffSample`. */
 export interface ByteDiffSample {

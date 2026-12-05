@@ -8,7 +8,7 @@
  * `start_col`, `col_limit`, `query`, `by_key`).
  */
 
-import { invoke } from "./client";
+import { invoke } from "./client.ts";
 
 /**
  * Per-side file metadata (byte length + modification timestamp).

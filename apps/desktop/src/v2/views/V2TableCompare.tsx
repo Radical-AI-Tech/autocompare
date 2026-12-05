@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { KeyRound, Search, X } from "lucide-react";
 import { tableApplyEdit, tableCompare, tableFind, tableGetPage, tableSaveSide } from "../../ipc/table";
 import type { TableHit, TablePage, TableSummary } from "../../ipc/table";
+import { parseVfsUri } from "../../ipc/vfsAndFormats";
 import V2TableRulesModal from "../components/table/V2TableRulesModal";
 import type { TableRulesTab } from "../components/table/V2TableRulesModal";
 import V2ErrorBanner from "../components/V2ErrorBanner";
@@ -64,9 +65,17 @@ export default function V2TableCompare({
   const findInputRef = useRef<HTMLInputElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const { containerRef, splitPct, dragging, startDrag, resetSplit } = useSplitPane(50);
+  const parsedLeftVfs = useMemo(() => parseVfsUri(leftDraft), [leftDraft]);
+  const parsedRightVfs = useMemo(() => parseVfsUri(rightDraft), [rightDraft]);
   const watchedPaths = useMemo(
-    () => [leftDraft.trim(), rightDraft.trim()].filter((p) => p.length > 0),
-    [leftDraft, rightDraft],
+    () =>
+      [
+        { raw: leftDraft.trim(), parsed: parsedLeftVfs },
+        { raw: rightDraft.trim(), parsed: parsedRightVfs },
+      ]
+        .filter((x) => x.raw.length > 0 && !x.parsed.readOnly)
+        .map((x) => x.raw),
+    [leftDraft, rightDraft, parsedLeftVfs, parsedRightVfs],
   );
   const { changedPaths, dismiss: dismissReload, resetBaseline } = useExternalChangeWatch({
     paths: watchedPaths,
@@ -277,6 +286,11 @@ export default function V2TableCompare({
         setNotice(`Enter a ${side} CSV file path before saving.`);
         return;
       }
+      const parsedTarget = side === "left" ? parsedLeftVfs : parsedRightVfs;
+      if (parsedTarget.readOnly) {
+        setError(`Cannot save directly into read-only VFS URI (${targetPath.trim()}).`);
+        return;
+      }
       try {
         const res = await tableSaveSide(summary.sessionId, side, targetPath.trim());
         setNotice(`Saved ${side} CSV (${res.rowsWritten} rows, ${res.bytesWritten} B)`);
@@ -285,7 +299,7 @@ export default function V2TableCompare({
         setError(e instanceof Error ? e.message : String(e));
       }
     },
-    [summary, leftDraft, rightDraft, resetBaseline],
+    [summary, leftDraft, rightDraft, parsedLeftVfs, parsedRightVfs, resetBaseline],
   );
 
   const handleSearch = async (): Promise<void> => {
@@ -318,10 +332,30 @@ export default function V2TableCompare({
         onLeftChange={setLeftDraft}
         onRightChange={setRightDraft}
         onSubmit={onPathsChange}
-        leftPlaceholder="Left CSV / TSV / XLSX path…"
-        rightPlaceholder="Right CSV / TSV / XLSX path…"
+        leftPlaceholder="Left CSV / TSV / XLSX or archive#subpath…"
+        rightPlaceholder="Right CSV / TSV / XLSX or archive#subpath…"
         splitPct={splitPct}
         onSaveSide={(side) => void handleSaveSide(side)}
+        leftMeta={
+          parsedLeftVfs.readOnly ? (
+            <span
+              data-testid="v2/table-readonly-badge-left"
+              className="rounded border border-[var(--v2-border)] bg-[var(--v2-surface-subtle)] px-1.5 py-0.5 text-[9.5px] font-medium text-[var(--v2-fg-muted)]"
+            >
+              Read-Only VFS
+            </span>
+          ) : undefined
+        }
+        rightMeta={
+          parsedRightVfs.readOnly ? (
+            <span
+              data-testid="v2/table-readonly-badge-right"
+              className="rounded border border-[var(--v2-border)] bg-[var(--v2-surface-subtle)] px-1.5 py-0.5 text-[9.5px] font-medium text-[var(--v2-fg-muted)]"
+            >
+              Read-Only VFS
+            </span>
+          ) : undefined
+        }
       />
 
       {/* Workbook Sheet Selector (shown when comparing Excel .xlsx files) */}

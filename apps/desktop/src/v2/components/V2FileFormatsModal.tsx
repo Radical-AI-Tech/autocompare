@@ -17,6 +17,7 @@ import {
   FALLBACK_FORMAT_CONVERTERS,
   formatConvert,
   formatList,
+  formatLoadConfig,
   formatSaveConfig,
   type FormatConverterDescriptorDto,
 } from "../../ipc/vfsAndFormats";
@@ -26,6 +27,7 @@ import {
   exportFormatsToToml,
   extractExtensionsFromMask,
   loadFileFormats,
+  mergeExternalFormatsToml,
   saveFileFormats,
   syncFormatsWithCustomGrammars,
   type ConversionKind,
@@ -92,20 +94,43 @@ export default function V2FileFormatsModal({
   const refreshConverters = useCallback(async (notify = false): Promise<void> => {
     setLoadingConverters(true);
     try {
-      const list = await formatList();
-      if (Array.isArray(list) && list.length > 0) {
-        const sorted = [...list].sort(
+      const cfg = await formatLoadConfig();
+      if (cfg.exists && cfg.toml.trim().length > 0) {
+        setFormats((prev) => {
+          const merged = mergeExternalFormatsToml(prev, cfg.toml);
+          saveFileFormats(merged);
+          return merged;
+        });
+      }
+      if (Array.isArray(cfg.formats) && cfg.formats.length > 0) {
+        const sorted = [...cfg.formats].sort(
           (a, b) => b.priority - a.priority || a.id.localeCompare(b.id),
         );
         setRegisteredConverters(sorted);
         if (notify) {
-          setNote(`Loaded ${sorted.length} registered FormatConverterPlugin provider(s)`);
+          setNote(
+            cfg.exists
+              ? `Synced autocompare.formats.toml (${sorted.length} active FormatConverterPlugin provider(s))`
+              : `Loaded ${sorted.length} registered FormatConverterPlugin provider(s)`,
+          );
         }
       } else {
         setRegisteredConverters(FALLBACK_FORMAT_CONVERTERS);
       }
     } catch {
-      setRegisteredConverters(FALLBACK_FORMAT_CONVERTERS);
+      try {
+        const list = await formatList();
+        if (Array.isArray(list) && list.length > 0) {
+          const sorted = [...list].sort(
+            (a, b) => b.priority - a.priority || a.id.localeCompare(b.id),
+          );
+          setRegisteredConverters(sorted);
+        } else {
+          setRegisteredConverters(FALLBACK_FORMAT_CONVERTERS);
+        }
+      } catch {
+        setRegisteredConverters(FALLBACK_FORMAT_CONVERTERS);
+      }
     } finally {
       setLoadingConverters(false);
     }
@@ -127,9 +152,32 @@ export default function V2FileFormatsModal({
     setGrammarDirty(false);
     setNote(null);
     setRegistryList(listGrammarPresets());
-    void refreshConverters(false);
 
     let cancelled = false;
+    void formatLoadConfig()
+      .then((cfg) => {
+        if (cancelled) return;
+        if (cfg.exists && cfg.toml.trim().length > 0) {
+          const merged = mergeExternalFormatsToml(loaded, cfg.toml);
+          setFormats(merged);
+          saveFileFormats(merged);
+          if (merged.length > loaded.length) {
+            setNote(`Synced ${merged.length - loaded.length} external rule(s) from autocompare.formats.toml`);
+          }
+        }
+        if (Array.isArray(cfg.formats) && cfg.formats.length > 0) {
+          const sorted = [...cfg.formats].sort(
+            (a, b) => b.priority - a.priority || a.id.localeCompare(b.id),
+          );
+          setRegisteredConverters(sorted);
+        } else {
+          setRegisteredConverters(FALLBACK_FORMAT_CONVERTERS);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) void refreshConverters(false);
+      });
+
     void settingsGet()
       .then((s) => {
         if (cancelled) return;

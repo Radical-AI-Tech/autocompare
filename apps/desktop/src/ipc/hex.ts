@@ -5,7 +5,7 @@
  * `src-tauri/src/commands/hex.rs` (all `serde` `camelCase`).
  */
 
-import { invoke } from "./client";
+import { invoke } from "./client.ts";
 
 /** Rust mirror: `commands::hex::HexSummary`. */
 export interface HexSummary {

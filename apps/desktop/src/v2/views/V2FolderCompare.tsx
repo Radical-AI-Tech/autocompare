@@ -9,6 +9,7 @@ import {
 import type { FolderEntryDto } from "../../ipc/folder";
 import {
   formatVfsUri,
+  inferComparatorViewForVfsPath,
   joinVfsChildUri,
   parseVfsUri,
   type VfsSchemeSelector,
@@ -845,7 +846,15 @@ export default function V2FolderCompare({
               }}
               className="flex w-full items-center justify-between px-3 py-1.5 text-left hover:bg-[var(--v2-accent-soft)]"
             >
-              <span>Open in Text Compare</span>
+              <span>
+                {(() => {
+                  const viewKind = inferComparatorViewForVfsPath(contextMenu.entry.relPath);
+                  if (viewKind === "table") return "Open in Table Compare";
+                  if (viewKind === "hex") return "Open in Hex Compare";
+                  if (viewKind === "media") return "Open in Media Compare";
+                  return "Open in Text Compare";
+                })()}
+              </span>
             </button>
           ) : null}
           {contextMenu.entry.left !== null && !parsedLeft.readOnly ? (

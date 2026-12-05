@@ -7,15 +7,21 @@ import {
   FALLBACK_FORMAT_CONVERTERS,
   formatConvert,
   formatList,
+  formatLoadConfig,
   formatSaveConfig,
   formatVfsProviderSummary,
   formatVfsUri,
   inferArchiveOrSnapshotScheme,
+  inferComparatorViewForVfsPath,
   joinVfsChildUri,
   parseVfsUri,
   vfsProviders,
   vfsSchemes,
 } from "../../ipc/vfsAndFormats.ts";
+import { hexCompare, hexSaveSide } from "../../ipc/hex.ts";
+import { audioCompare, pictureCompare } from "../../ipc/media.ts";
+import { __mockSetExternalFormatsTomlForTests } from "../../ipc/mockAdapter.ts";
+import { tableCompare, tableSaveSide } from "../../ipc/table.ts";
 import { resolveGrammarForPath } from "../../ipc/grammars.ts";
 import { textCompare, textGetRows, textSaveSide } from "../../ipc/text.ts";
 import { resolveSyntaxLang } from "../utils/syntaxHighlight.ts";
@@ -25,6 +31,8 @@ import {
   exportFormatsToToml,
   exportSettingsBundleJson,
   extractExtensionsFromMask,
+  mergeExternalFormatsToml,
+  parseFormatsTomlToEntries,
   parseSettingsBundleJson,
   syncFormatsWithCustomGrammars,
 } from "../utils/formatsAndProfiles.ts";
@@ -269,6 +277,85 @@ describe("formatsAndProfiles (BC File Formats, VFS Profiles & GrammarPreset bund
       );
       const postErrorList = await formatList();
       assert.ok(postErrorList.some((f) => f.extensions.includes("arb")));
+
+      // Verify formatLoadConfig reads externally edited autocompare.formats.toml and merges into UI entries
+      const externalToml = [
+        "[[format]]",
+        'name = "External Properties"',
+        'extensions = ["properties", "ini"]',
+        'kind = "normalize_eol"',
+        "strip_trailing_whitespace = true",
+        "",
+        "[[format]]",
+        'name = "PDF Documents"',
+        'extensions = ["pdf"]',
+        'kind = "external"',
+        'program = "mutool"',
+        'args = ["draw", "-F", "txt"]',
+        "read_only = true",
+      ].join("\n");
+      __mockSetExternalFormatsTomlForTests(externalToml);
+      const loadedCfg = await formatLoadConfig();
+      assert.equal(loadedCfg.exists, true);
+      assert.ok(loadedCfg.toml.includes("External Properties"));
+      assert.ok(loadedCfg.formats.some((f) => f.extensions.includes("properties")));
+
+      const parsedExternal = parseFormatsTomlToEntries(loadedCfg.toml);
+      assert.equal(parsedExternal.length, 2);
+      assert.equal(parsedExternal[0]?.mask, "*.properties;*.ini");
+      assert.equal(parsedExternal[1]?.externalProgram, "mutool");
+      assert.equal(parsedExternal[1]?.externalArgs, "draw -F txt");
+      assert.equal(parsedExternal[1]?.disableEditing, true);
+
+      const mergedFormats = mergeExternalFormatsToml(DEFAULT_FILE_FORMATS, loadedCfg.toml);
+      const extProp = mergedFormats.find((f) => f.name === "External Properties");
+      assert.ok(extProp);
+      assert.equal(extProp.mask, "*.properties;*.ini");
+      const updatedPdf = mergedFormats.find((f) => f.id === "pdf");
+      assert.equal(updatedPdf?.externalProgram, "mutool");
+      assert.equal(mergedFormats[mergedFormats.length - 1]?.id, "everything");
+      __mockSetExternalFormatsTomlForTests(null);
+
+      // Verify VFS #subpath comparator inference and archive table/hex/picture/audio compare + read-only save guards
+      assert.equal(inferComparatorViewForVfsPath("zip:///tmp/a.zip#data/metrics.csv"), "table");
+      assert.equal(inferComparatorViewForVfsPath("tar:///tmp/a.tar.gz#book/q1.xlsx"), "table");
+      assert.equal(inferComparatorViewForVfsPath("/tmp/a.zip#bin/firmware.bin"), "hex");
+      assert.equal(inferComparatorViewForVfsPath("zip:///tmp/a.zip#icons/logo.png"), "media");
+      assert.equal(inferComparatorViewForVfsPath("tar:///tmp/a.tar.gz#audio/clip.mp3"), "media");
+      assert.equal(inferComparatorViewForVfsPath("zip:///tmp/a.zip#src/lib.rs"), "text");
+
+      const vfsXlsx = await tableCompare(
+        "zip:///tmp/left.zip#finance/workbook.xlsx",
+        "tar:///tmp/right.tar.gz#finance/workbook.xlsx",
+        false,
+      );
+      assert.equal(vfsXlsx.activeSheet, "Summary");
+      await assert.rejects(
+        () => tableSaveSide(vfsXlsx.sessionId, "left", "zip:///tmp/left.zip#finance/workbook.xlsx"),
+        /read-only VFS/i,
+      );
+
+      const vfsHex = await hexCompare(
+        "zip:///tmp/left.zip#bin/firmware.bin",
+        "tar:///tmp/right.tar.gz#bin/firmware.bin",
+      );
+      assert.equal(vfsHex.firstDiff, 8);
+      await assert.rejects(
+        () => hexSaveSide(vfsHex.sessionId, "left", "zip:///tmp/left.zip#bin/firmware.bin"),
+        /read-only VFS/i,
+      );
+
+      const vfsPic = await pictureCompare(
+        "zip:///tmp/left.zip#img/pic_heatmap_left.png",
+        "tar:///tmp/right.tar.gz#img/pic_heatmap_right.png",
+      );
+      assert.equal(vfsPic.format, "png");
+
+      const vfsAud = await audioCompare(
+        "zip:///tmp/left.zip#audio/track.mp3",
+        "tar:///tmp/right.tar.gz#audio/track.mp3",
+      );
+      assert.equal(vfsAud.audioFormat, "MP3");
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
