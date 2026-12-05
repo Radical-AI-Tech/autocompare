@@ -33,6 +33,7 @@ import {
 import { loadDemoModePref, saveDemoModePref } from "./utils/homePrefs";
 import { PREFS_HYDRATED_EVENT, hydratePrefsFromBackend } from "./utils/prefsStoreBridge";
 import type { V2StatusInfo, V2ViewCommands } from "./types";
+import { APP_VERSION } from "./version.ts";
 
 // Register all built-in + litmus comparator plugins into the Comparator Seam
 registerBuiltinComparators();
@@ -298,7 +299,7 @@ export default function V2App(): React.JSX.Element {
       switch (command) {
         case "app_about":
           showToast(
-            `AutoCompare v0.5.0 · 100% Free & Open Source · ${listComparators().length} plugins`,
+            `AutoCompare v${APP_VERSION} · 100% Free & Open Source · ${listComparators().length} plugins`,
             2600,
           );
           break;

@@ -99,6 +99,14 @@ jobs:
           cache: npm
           cache-dependency-path: apps/desktop/package-lock.json
 
+      - name: Verify manifests & README match release tag
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            node scripts/release.mjs --check --expect-tag "${{ steps.meta.outputs.tag }}"
+          else
+            node scripts/release.mjs --check
+          fi
+
       - name: Verify Wasm OPFS redb bundle in unit tests & Vite build
         working-directory: apps/desktop
         run: |

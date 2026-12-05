@@ -1,6 +1,6 @@
 {
   "name": "autocompare-desktop-web",
-  "version": "0.5.0",
+  "version": "1.0.0",
   "private": true,
   "description": "AutoCompare Tauri v2 desktop frontend (React 19 + Vite + Tailwind v4). Wave 0 scaffold.",
   "type": "module",
@@ -16,7 +16,9 @@
     "test:storybook": "vitest run --project=storybook",
     "test:visual": "pnpm storybook:build && playwright test -c playwright.storybook.config.ts",
     "test:visual:update": "pnpm storybook:build && playwright test -c playwright.storybook.config.ts --update-snapshots",
-    "package:dmg": "bash ../../scripts/build-macos-dmg.sh"
+    "package:dmg": "bash ../../scripts/build-macos-dmg.sh",
+    "release:sync": "node ../../scripts/release.mjs",
+    "release:check": "node ../../scripts/release.mjs --check"
   },
   "browserslist": [
     "defaults"

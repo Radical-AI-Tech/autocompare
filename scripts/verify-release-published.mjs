@@ -1,4 +1,9 @@
-import { execSync } from "node:child_process";
-const out = execSync("/opt/homebrew/bin/gh release view v0.5.0 --repo gauravsaini/autocompare --json assets --jq '.assets[].name'", { encoding: "utf8" });
-if (out.includes("autocompare") && out.includes("autocompare-gui")) console.log("RELEASE_PUBLISHED_OK");
-else { console.log("MISSING_ASSETS\n" + out); process.exit(1); }
+#!/usr/bin/env node
+import { verifyRemoteGitHubRelease } from "./release.mjs";
+
+const tagArg = process.argv[2] ?? null;
+const res = verifyRemoteGitHubRelease(tagArg);
+console.log(`RELEASE_PUBLISHED_OK: ${res.tag} -> ${res.url}`);
+for (const asset of res.assets) {
+  console.log(`  - ${asset}`);
+}

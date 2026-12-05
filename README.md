@@ -21,15 +21,20 @@
 
 ## Download
 
-Grab the newest build from **[Latest release](https://github.com/Radical-AI-Tech/autocompare/releases/latest)** (this link always resolves to the newest published version):
+<!-- RELEASE_DOWNLOADS:START -->
+Current version: **[v1.0.0](../../releases/tag/v1.0.0)** · **[Latest release](../../releases/latest)**
 
-| OS | What to download |
-| :--- | :--- |
-| **macOS (Apple Silicon)** | `AutoCompare-*-macos-aarch64.dmg` — drag to `/Applications`, right-click Open on first launch |
-| **macOS (Intel)** | `AutoCompare-*-macos-x86_64.dmg` (universal build also published when available) |
-| **Windows** | `AutoCompare_*_x64-setup.exe` (NSIS installer, under Assets) |
-| **Linux** | `*.deb` (Debian/Ubuntu), `*.rpm` (Fedora), or `*.AppImage` (portable) — all under Assets |
-| **Snap (experimental)** | see release notes; `*.snap` attached when the snap build passes |
+| Platform | Release Asset (`v1.0.0`) | Notes |
+| :--- | :--- | :--- |
+| **macOS (Apple Silicon)** | `AutoCompare-1.0.0-macos-aarch64.dmg` | Drag to `/Applications` (M1/M2/M3/M4) |
+| **macOS (Universal)** | `AutoCompare-1.0.0-macos-universal.dmg` | Fat binary for Apple Silicon + Intel Macs |
+| **Windows (x64)** | `AutoCompare_1.0.0_x64-setup.exe` · `AutoCompare_1.0.0_x64_en-US.msi` | NSIS & WiX MSI installers |
+| **Linux (x64)** | `AutoCompare_1.0.0_amd64.deb` · `AutoCompare-1.0.0-1.x86_64.rpm` | Debian/Ubuntu `.deb` & Fedora/RHEL `.rpm` |
+| **Linux Snap (experimental)** | `autocompare_1.0.0_amd64.snap` | `core24` GNOME snap (attached when Snap build passes) |
+| **Headless CLI (`autocompare`)** | `autocompare-cli-v1.0.0-aarch64-apple-darwin.tar.gz` · `autocompare-cli-v1.0.0-x86_64-unknown-linux-gnu.tar.gz` · `autocompare-cli-v1.0.0-x86_64-pc-windows-msvc.zip` | Standalone CLI + `autocompare web` server |
+| **Wasm OPFS `redb` Bundle** | `autocompare-store-redb-wasm-v1.0.0.tar.gz` | Prebuilt `wasm32-unknown-unknown` + `wasm-bindgen` worker bundle |
+| **SHA-256 Checksums** | `SHA256SUMS.txt` | Unified SHA-256 manifest for all release artifacts |
+<!-- RELEASE_DOWNLOADS:END -->
 
 Prefer building from source? Jump to [Quick Start](#quick-start-development).
 
@@ -98,6 +103,20 @@ scripts/build-macos-dmg.sh --arch aarch64 --skip-tests
 
 Output lands in `dist/AutoCompare-<version>-macos-<arch>.dmg` alongside `dist/AutoCompare-<version>-macos-<arch>.dmg.sha256`.
 To sign with an Apple Developer ID certificate, export `APPLE_SIGNING_IDENTITY="Developer ID Application: Your Name (TEAMID)"` before running the script.
+
+## Releasing a New Version
+
+Use `scripts/release.mjs` as the single source of truth so `Cargo.toml`, `Cargo.lock`, `apps/desktop/src-tauri/{Cargo.toml,tauri.conf.json}`, `apps/desktop/{package.json,package-lock.json}`, `apps/desktop/src/v2/version.ts`, `snap/snapcraft.yaml`, and `README.md` stay synchronized (enforced in CI via `node scripts/release.mjs --check`):
+
+```sh
+# One-command release: sync manifests + README, run preflight, commit, tag, push & watch CI
+node scripts/release.mjs 1.0.0 --commit --tag --push --watch
+
+# Or step-by-step:
+node scripts/release.mjs 1.0.0            # Sync all manifests, Cargo.lock & README.md
+node scripts/release.mjs --check          # Verify zero version/README drift
+node scripts/release.mjs --verify-remote  # Verify published GitHub Release & assets via gh CLI
+```
 
 ## CLI Usage
 

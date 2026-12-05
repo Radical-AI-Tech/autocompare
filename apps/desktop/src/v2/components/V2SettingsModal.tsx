@@ -23,6 +23,7 @@ import {
   setRestoreLastSessionEnabled,
 } from "../utils/sessionPrefs";
 import type { FileWatchMode } from "../utils/sessionPrefs";
+import { APP_VERSION } from "../version.ts";
 import V2Modal from "./V2Modal";
 
 export interface V2SettingsModalProps {
@@ -232,7 +233,7 @@ export default function V2SettingsModal({
       return;
     }
     setUpdateNote(
-      "AutoCompare v0.5.0 — configure TAURI_SIGNING_PRIVATE_KEY & updater endpoint for automatic OTA updates.",
+      `AutoCompare v${APP_VERSION} — configure TAURI_SIGNING_PRIVATE_KEY & updater endpoint for automatic OTA updates.`,
     );
   };
 
@@ -630,7 +631,7 @@ export default function V2SettingsModal({
             <strong className="text-[var(--v2-fg)]">
               {grammarPresetName || settings?.grammar_preset_name || "default"}
             </strong>{" "}
-            · <span>{registryList.length} presets</span> · <span>v0.5.0</span>
+            · <span>{registryList.length} presets</span> · <span>v{APP_VERSION}</span>
           </div>
           <button
             type="button"
