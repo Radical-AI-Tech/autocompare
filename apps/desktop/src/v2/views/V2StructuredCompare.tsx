@@ -4,6 +4,7 @@ import { textCompare, textGetRows } from "../../ipc/text";
 import V2DualPathBar from "../components/V2DualPathBar";
 import V2ErrorBanner from "../components/V2ErrorBanner";
 import { useVirtualRows } from "../hooks/useVirtualRows";
+import { shouldLoadSessionDefaults } from "../utils/demoGuard";
 import {
   canonicalizeJson,
   diffStructuredValues,
@@ -67,8 +68,12 @@ export default function V2StructuredCompare({
 }: V2StructuredCompareProps): React.JSX.Element {
   const [leftDraft, setLeftDraft] = useState(leftPath);
   const [rightDraft, setRightDraft] = useState(rightPath);
-  const [leftText, setLeftText] = useState(SAMPLE_LEFT);
-  const [rightText, setRightText] = useState(SAMPLE_RIGHT);
+  const [leftText, setLeftText] = useState(() =>
+    !leftPath && !rightPath && shouldLoadSessionDefaults() ? SAMPLE_LEFT : "",
+  );
+  const [rightText, setRightText] = useState(() =>
+    !leftPath && !rightPath && shouldLoadSessionDefaults() ? SAMPLE_RIGHT : "",
+  );
   const [filterMode, setFilterMode] = useState<FilterMode>("all");
   const [ignoreArrayOrder, setIgnoreArrayOrder] = useState(false);
   const [ignoreCase, setIgnoreCase] = useState(false);

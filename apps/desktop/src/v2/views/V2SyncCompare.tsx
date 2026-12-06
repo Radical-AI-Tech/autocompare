@@ -7,7 +7,7 @@ import V2DualPathBar from "../components/V2DualPathBar";
 import V2EventLogBar from "../components/V2EventLogBar";
 import V2ConfirmModal from "../components/V2ConfirmModal";
 import { useVirtualRows } from "../hooks/useVirtualRows";
-import { isMissingFixtureError } from "../utils/demoGuard";
+import { isMissingFixtureError, shouldLoadSessionDefaults } from "../utils/demoGuard";
 import {
   appendEvent,
   createEventLog,
@@ -82,6 +82,11 @@ export default function V2SyncCompare({
       setError(null);
       setReport(null);
       setExcludedPaths(new Set());
+      if ((!l || !r) && !(!l && !r && shouldLoadSessionDefaults())) {
+        setPlan(null);
+        setLoading(false);
+        return;
+      }
       const lEff = l || "tools/parity-harness/fixtures/folder/left";
       const rEff = r || "tools/parity-harness/fixtures/folder/right";
       try {

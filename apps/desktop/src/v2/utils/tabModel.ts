@@ -62,3 +62,55 @@ export function closeTabInList(
   }
   return { tabs: next, activeId };
 }
+
+export function togglePinTabInList(
+  tabs: readonly V2Tab[],
+  tabId: string,
+): V2Tab[] {
+  if (tabId === HOME_TAB.id) {
+    return [...tabs];
+  }
+  const target = tabs.find((t) => t.id === tabId);
+  if (!target) {
+    return [...tabs];
+  }
+  const nextPinned = !target.pinned;
+  const updatedTarget: V2Tab = { ...target, pinned: nextPinned };
+  const home = tabs.filter((t) => t.id === HOME_TAB.id);
+  const pinned = tabs.filter((t) => t.id !== HOME_TAB.id && t.id !== tabId && t.pinned);
+  const unpinned = tabs.filter((t) => t.id !== HOME_TAB.id && t.id !== tabId && !t.pinned);
+  return nextPinned
+    ? [...home, ...pinned, updatedTarget, ...unpinned]
+    : [...home, ...pinned, updatedTarget, ...unpinned];
+}
+
+export function closeTabsToRightInList(
+  tabs: readonly V2Tab[],
+  activeId: string,
+  anchorId: string,
+): { readonly tabs: V2Tab[]; readonly activeId: string } {
+  const anchorIdx = tabs.findIndex((t) => t.id === anchorId);
+  if (anchorIdx === -1) {
+    return { tabs: [...tabs], activeId };
+  }
+  const next = tabs.filter(
+    (t, idx) => idx <= anchorIdx || t.id === HOME_TAB.id || Boolean(t.pinned),
+  );
+  const stillActive = next.some((t) => t.id === activeId);
+  return {
+    tabs: next,
+    activeId: stillActive ? activeId : (next[anchorIdx]?.id ?? next[next.length - 1]?.id ?? HOME_TAB.id),
+  };
+}
+
+export function closeAllTabsInList(
+  tabs: readonly V2Tab[],
+  activeId: string,
+): { readonly tabs: V2Tab[]; readonly activeId: string } {
+  const next = tabs.filter((t) => t.id === HOME_TAB.id || Boolean(t.pinned));
+  const stillActive = next.some((t) => t.id === activeId);
+  return {
+    tabs: next,
+    activeId: stillActive ? activeId : (next[next.length - 1]?.id ?? HOME_TAB.id),
+  };
+}

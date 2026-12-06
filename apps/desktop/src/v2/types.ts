@@ -25,6 +25,7 @@ export interface V2Tab {
   readonly leftPath: string;
   readonly rightPath: string;
   readonly dirty?: boolean;
+  readonly pinned?: boolean;
 }
 
 export interface V2StatusInfo {

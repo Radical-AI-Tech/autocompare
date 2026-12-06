@@ -6,7 +6,7 @@ import { parseVfsUri } from "../../ipc/vfsAndFormats";
 import V2ErrorBanner from "../components/V2ErrorBanner";
 import V2ReloadPromptBanner from "../components/V2ReloadPromptBanner";
 import V2DualPathBar from "../components/V2DualPathBar";
-import { isMissingFixtureError } from "../utils/demoGuard";
+import { isMissingFixtureError, shouldLoadSessionDefaults } from "../utils/demoGuard";
 import {
   asciiToHexQuery,
   decodeHexInspector,
@@ -220,6 +220,12 @@ export default function V2HexCompare({
       setEditingByte(null);
       undoRef.current = [];
       redoRef.current = [];
+      if ((!l || !r) && !(!l && !r && shouldLoadSessionDefaults())) {
+        setSummary(null);
+        setPage(null);
+        setLoading(false);
+        return;
+      }
       const lEff = l || "tools/parity-harness/fixtures/t_left.txt";
       const rEff = r || "tools/parity-harness/fixtures/t_right.txt";
       try {

@@ -21,7 +21,7 @@ import V2DualPathBar from "../components/V2DualPathBar";
 import V2FolderRulesModal from "../components/folder/V2FolderRulesModal";
 import type { FolderRulesTab, FolderSessionRules } from "../components/folder/V2FolderRulesModal";
 import { browseArchiveOrSnapshot } from "../utils/dialog";
-import { isMissingFixtureError } from "../utils/demoGuard";
+import { isMissingFixtureError, shouldLoadSessionDefaults } from "../utils/demoGuard";
 import { useSplitPane } from "../hooks/useSplitPane";
 import { useVirtualRows } from "../hooks/useVirtualRows";
 import { useExternalChangeWatch } from "../hooks/useExternalChangeWatch";
@@ -248,6 +248,13 @@ export default function V2FolderCompare({
     async (l: string, r: string): Promise<void> => {
       setLoading(true);
       setError(null);
+      if ((!l || !r) && !(!l && !r && shouldLoadSessionDefaults())) {
+        setSessionId(null);
+        setEntries([]);
+        setTotalEntries(0);
+        setLoading(false);
+        return;
+      }
       const lEff = l || "tools/parity-harness/fixtures/folder/left";
       const rEff = r || "tools/parity-harness/fixtures/folder/right";
       try {

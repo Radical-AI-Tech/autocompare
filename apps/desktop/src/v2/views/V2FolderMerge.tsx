@@ -4,7 +4,7 @@ import { mergeFolderApply, mergeFolderPlan } from "../../ipc/merge";
 import type { FolderMergeApplyReport, TreeMergeAction, TreeMergePlan, TreeMergeStep } from "../../ipc/merge";
 import V2ErrorBanner from "../components/V2ErrorBanner";
 import { useVirtualRows } from "../hooks/useVirtualRows";
-import { isMissingFixtureError } from "../utils/demoGuard";
+import { isMissingFixtureError, shouldLoadSessionDefaults } from "../utils/demoGuard";
 import { browsePath } from "../utils/dialog";
 import type { FilterMode, V2StatusInfo, V2ViewCommands } from "../types";
 
@@ -66,6 +66,11 @@ export default function V2FolderMerge({
     setError(null);
     setReport(null);
     setOverrides({});
+    if ((!l || !r) && !(!b && !l && !r && shouldLoadSessionDefaults())) {
+      setPlan(null);
+      setLoading(false);
+      return;
+    }
     const lEff = l || "tools/parity-harness/fixtures/folder/left";
     const rEff = r || "tools/parity-harness/fixtures/folder/right";
     const bEff = b || lEff;

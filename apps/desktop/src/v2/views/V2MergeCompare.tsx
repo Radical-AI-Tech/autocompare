@@ -4,7 +4,7 @@ import { mergeTextApply, mergeTextPlan } from "../../ipc/merge";
 import type { TextChoice, TextMergePlan, TextResolution } from "../../ipc/merge";
 import V2ErrorBanner from "../components/V2ErrorBanner";
 import V2EventLogBar from "../components/V2EventLogBar";
-import { isMissingFixtureError } from "../utils/demoGuard";
+import { isMissingFixtureError, shouldLoadSessionDefaults } from "../utils/demoGuard";
 import {
   appendEvent,
   createEventLog,
@@ -84,6 +84,11 @@ export default function V2MergeCompare({
     setLoading(true);
     setError(null);
     setReportNote(null);
+    if ((!l || !r) && !(!b && !l && !r && shouldLoadSessionDefaults())) {
+      setPlan(null);
+      setLoading(false);
+      return;
+    }
     const lEff = l || "tools/parity-harness/fixtures/t_left.txt";
     const rEff = r || "tools/parity-harness/fixtures/t_right.txt";
     const bEff = b || lEff;

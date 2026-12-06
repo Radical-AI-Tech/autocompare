@@ -14,13 +14,23 @@ import {
 
 import {
   HOME_TAB,
+  closeAllTabsInList,
   closeTabInList,
+  closeTabsToRightInList,
   createHomeTab,
   isClosableTab,
   openTabInList,
+  togglePinTabInList,
 } from "../utils/tabModel";
 
-export { HOME_TAB, inferDropKind, isClosableTab };
+export {
+  HOME_TAB,
+  closeAllTabsInList,
+  closeTabsToRightInList,
+  inferDropKind,
+  isClosableTab,
+  togglePinTabInList,
+};
 
 export interface UseTabsOptions {
   readonly onResetCommands: () => void;
@@ -140,8 +150,13 @@ export function useTabs({ onResetCommands }: UseTabsOptions) {
       const curActiveId = activeTabRef.current.id;
       setTabs((prev) => openTabInList(prev, curActiveId, next).tabs);
       setActiveId(id);
-      if (kind !== "home") {
-        recordRecentSession({ kind, leftPath: left, rightPath: right, title: baseTitle });
+      if (kind !== "home" && left.trim() && right.trim()) {
+        recordRecentSession({
+          kind,
+          leftPath: left.trim(),
+          rightPath: right.trim(),
+          title: baseTitle,
+        });
       }
       onResetCommands();
     },
@@ -164,18 +179,55 @@ export function useTabs({ onResetCommands }: UseTabsOptions) {
     [],
   );
 
+  const togglePinTab = useCallback((id: string): void => {
+    setTabs((prev) => togglePinTabInList(prev, id));
+  }, []);
+
+  const closeTabsToRight = useCallback((anchorId: string): void => {
+    const curActiveId = activeTabRef.current.id;
+    setTabs((prev) => {
+      const res = closeTabsToRightInList(prev, curActiveId, anchorId);
+      if (res.activeId !== curActiveId) {
+        setActiveId(res.activeId);
+      }
+      return res.tabs;
+    });
+  }, []);
+
+  const closeAllTabs = useCallback((): void => {
+    const curActiveId = activeTabRef.current.id;
+    setTabs((prev) => {
+      const res = closeAllTabsInList(prev, curActiveId);
+      if (res.activeId !== curActiveId) {
+        setActiveId(res.activeId);
+      }
+      return res.tabs;
+    });
+  }, []);
+
   const updateActivePaths = useCallback(
     (left: string, right: string): void => {
+      const lt = left.trim();
+      const rt = right.trim();
+      const cur = activeTabRef.current;
+      const title =
+        lt && rt
+          ? `${lt.split("/").pop() ?? lt} ↔ ${rt.split("/").pop() ?? rt}`
+          : cur.title;
       setTabs((prev) =>
         prev.map((t) => {
           if (t.id !== activeId) return t;
-          const title =
-            left && right
-              ? `${left.split("/").pop() ?? left} ↔ ${right.split("/").pop() ?? right}`
-              : t.title;
-          return { ...t, leftPath: left, rightPath: right, title };
+          return { ...t, leftPath: lt, rightPath: rt, title };
         }),
       );
+      if (cur.kind !== "home" && lt && rt) {
+        recordRecentSession({
+          kind: cur.kind,
+          leftPath: lt,
+          rightPath: rt,
+          title,
+        });
+      }
     },
     [activeId],
   );
@@ -259,6 +311,9 @@ export function useTabs({ onResetCommands }: UseTabsOptions) {
     openNewHomeTab,
     openSession,
     closeTab,
+    togglePinTab,
+    closeTabsToRight,
+    closeAllTabs,
     updateActivePaths,
     updateActiveDirty,
     handleSaveWorkspaceSession,

@@ -47,10 +47,13 @@ import {
 } from "../plugins/registry.ts";
 import {
   HOME_TAB,
+  closeAllTabsInList,
   closeTabInList,
+  closeTabsToRightInList,
   createHomeTab,
   isClosableTab,
   openTabInList,
+  togglePinTabInList,
 } from "../utils/tabModel.ts";
 import {
   canonicalizeJson,
@@ -649,6 +652,35 @@ describe("tabModel (new empty home tabs)", () => {
 
     const s6 = closeTabInList(s5.tabs, "home", "home");
     assert.deepEqual(s6.tabs.map((t) => t.id), ["home", "text-1", "folder-1"]);
+  });
+
+  it("pins/unpins tabs grouped after Home and protects pinned tabs from bulk close", () => {
+    const t1 = { id: "t1", kind: "text", title: "Text 1", leftPath: "", rightPath: "" };
+    const t2 = { id: "t2", kind: "table", title: "Table 2", leftPath: "", rightPath: "" };
+    const t3 = { id: "t3", kind: "media", title: "Media 3", leftPath: "", rightPath: "" };
+    const initial = [HOME_TAB, t1, t2, t3];
+
+    // Pinning t3 moves it right after Home
+    const pinned1 = togglePinTabInList(initial, "t3");
+    assert.deepEqual(pinned1.map((t) => t.id), ["home", "t3", "t1", "t2"]);
+    assert.equal(pinned1[1].pinned, true);
+
+    // Close tabs to the right of t1 closes t2 while keeping Home, t3 (pinned), and t1
+    const afterRight = closeTabsToRightInList(pinned1, "t2", "t1");
+    assert.deepEqual(afterRight.tabs.map((t) => t.id), ["home", "t3", "t1"]);
+    assert.equal(afterRight.activeId, "t1");
+
+    // Close all tabs keeps Home and pinned t3
+    const afterAll = closeAllTabsInList(afterRight.tabs, "t1");
+    assert.deepEqual(afterAll.tabs.map((t) => t.id), ["home", "t3"]);
+    assert.equal(afterAll.activeId, "t3");
+
+    // Unpinning t3 allows Close All to close it and fall back to Home
+    const unpinned = togglePinTabInList(afterAll.tabs, "t3");
+    assert.equal(unpinned[1].pinned, false);
+    const empty = closeAllTabsInList(unpinned, "t3");
+    assert.deepEqual(empty.tabs.map((t) => t.id), ["home"]);
+    assert.equal(empty.activeId, "home");
   });
 });
 

@@ -19,6 +19,12 @@
   --v2-chrome: #f5f6f8;
   --v2-chrome-elevated: #ffffff;
   --v2-sidebar: #ffffff;
+  --v2-tab-strip: #e9edf3;
+  --v2-tab-inactive-bg: rgba(255, 255, 255, 0.56);
+  --v2-tab-inactive-hover-bg: rgba(255, 255, 255, 0.86);
+  --v2-tab-inactive-border: rgba(17, 24, 39, 0.09);
+  --v2-tab-inactive-hover-border: rgba(17, 24, 39, 0.15);
+  --v2-tab-close-hover: rgba(17, 24, 39, 0.08);
 
   /* Borders */
   --v2-border: #e2e6ee;
@@ -94,6 +100,12 @@
   --v2-chrome: #12151e;
   --v2-chrome-elevated: #1a1e2a;
   --v2-sidebar: #141720;
+  --v2-tab-strip: #0b0d14;
+  --v2-tab-inactive-bg: rgba(255, 255, 255, 0.045);
+  --v2-tab-inactive-hover-bg: rgba(255, 255, 255, 0.09);
+  --v2-tab-inactive-border: rgba(255, 255, 255, 0.075);
+  --v2-tab-inactive-hover-border: rgba(255, 255, 255, 0.14);
+  --v2-tab-close-hover: rgba(255, 255, 255, 0.12);
 
   --v2-border: #262b3a;
   --v2-border-subtle: #1e2230;
@@ -259,6 +271,134 @@ body,
 .v2-bare-input:focus-visible {
   outline: none;
   box-shadow: none;
+}
+
+/* Native desktop tab strip */
+.v2-tab-strip {
+  position: relative;
+  background: var(--v2-tab-strip);
+}
+
+.v2-tab-strip::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 1px;
+  background: var(--v2-border);
+  z-index: 1;
+  pointer-events: none;
+}
+
+.v2-tab-scroll {
+  position: relative;
+  z-index: 2;
+  scrollbar-width: none;
+}
+.v2-tab-scroll::-webkit-scrollbar {
+  display: none;
+}
+
+.v2-tab {
+  position: relative;
+  display: flex;
+  align-items: center;
+  height: 32px;
+  max-width: 236px;
+  min-width: 0;
+  flex-shrink: 0;
+  border-radius: 9px 9px 0 0;
+  border: 1px solid transparent;
+  border-bottom: 0;
+  transition:
+    background-color 130ms ease,
+    border-color 130ms ease,
+    color 130ms ease,
+    box-shadow 130ms ease;
+}
+
+.v2-tab-active {
+  z-index: 3;
+  height: 33px;
+  background: var(--v2-chrome-elevated);
+  border-color: var(--v2-border-strong);
+  color: var(--v2-fg);
+  box-shadow:
+    0 -1px 3px rgba(17, 24, 39, 0.04),
+    inset 0 1px 0 rgba(255, 255, 255, 0.7);
+}
+
+:root[data-theme="dark"] .v2-tab-active {
+  background: var(--v2-surface);
+  border-color: var(--v2-border-strong);
+  box-shadow:
+    0 -2px 6px rgba(0, 0, 0, 0.28),
+    inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+.v2-tab-inactive {
+  z-index: 2;
+  height: 30px;
+  margin-bottom: 1px;
+  background: var(--v2-tab-inactive-bg);
+  border-color: var(--v2-tab-inactive-border);
+  color: var(--v2-fg-secondary);
+}
+
+.v2-tab-inactive:hover {
+  background: var(--v2-tab-inactive-hover-bg);
+  border-color: var(--v2-tab-inactive-hover-border);
+  color: var(--v2-fg);
+}
+
+.v2-tab-close {
+  margin-right: 4px;
+  display: inline-flex;
+  height: 18px;
+  width: 18px;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  border-radius: 5px;
+  color: var(--v2-fg-muted);
+  cursor: pointer;
+  transition: background-color 110ms ease, color 110ms ease, opacity 110ms ease;
+}
+
+.v2-tab-inactive .v2-tab-close {
+  opacity: 0.65;
+}
+
+.v2-tab-inactive:hover .v2-tab-close,
+.v2-tab-close:hover {
+  opacity: 1;
+}
+
+.v2-tab-close:hover {
+  background: var(--v2-tab-close-hover);
+  color: var(--v2-fg);
+}
+
+.v2-tab-new {
+  display: inline-flex;
+  height: 27px;
+  width: 27px;
+  margin-bottom: 3px;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  color: var(--v2-fg-muted);
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.v2-tab-new:hover {
+  background: var(--v2-tab-inactive-hover-bg);
+  border-color: var(--v2-tab-inactive-border);
+  color: var(--v2-fg);
 }
 
 /* Per-pane BC bracket rails (start stem begins cleanly BELOW the arrow) */

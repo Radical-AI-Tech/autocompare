@@ -9,6 +9,7 @@ import {
   textUpdateSide,
 } from "../../ipc/text";
 import type { TextCompareDto, TextRowDto, TextSide } from "../../ipc/text";
+import { shouldLoadSessionDefaults } from "../utils/demoGuard";
 import V2ErrorBanner from "../components/V2ErrorBanner";
 import V2ReloadPromptBanner from "../components/V2ReloadPromptBanner";
 import V2DualPathBar from "../components/V2DualPathBar";
@@ -357,6 +358,12 @@ export default function V2TextCompare({
       try {
         let dto: TextCompareDto;
         if (!l && !r) {
+          if (!shouldLoadSessionDefaults()) {
+            setSummary(null);
+            setRows([]);
+            setLoading(false);
+            return;
+          }
           const demo = await textCompareDemo();
           if (!demo) {
             setSummary(null);
@@ -367,6 +374,11 @@ export default function V2TextCompare({
           dto = demo.summary;
           setLeftDraft(demo.left);
           setRightDraft(demo.right);
+        } else if (!l || !r) {
+          setSummary(null);
+          setRows([]);
+          setLoading(false);
+          return;
         } else {
           const cur = rulesRef.current;
           const normEnc = (v: string): string | undefined =>

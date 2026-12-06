@@ -11,6 +11,7 @@ import V2DualPathBar from "../components/V2DualPathBar";
 import { useSplitPane } from "../hooks/useSplitPane";
 import { useVirtualRows } from "../hooks/useVirtualRows";
 import { useExternalChangeWatch } from "../hooks/useExternalChangeWatch";
+import { shouldLoadSessionDefaults } from "../utils/demoGuard";
 import type { FilterMode, V2StatusInfo, V2ViewCommands } from "../types";
 
 const TABLE_ROW_HEIGHT = 22;
@@ -103,10 +104,21 @@ export default function V2TableCompare({
         };
         let dto: TableSummary;
         if (!l && !r) {
+          if (!shouldLoadSessionDefaults()) {
+            setSummary(null);
+            setPage(null);
+            setLoading(false);
+            return;
+          }
           const demo = await tableCompareDemo(byKey, byKey ? keyColumns : [], opts);
           dto = demo.summary;
           setLeftDraft(demo.left);
           setRightDraft(demo.right);
+        } else if (!l || !r) {
+          setSummary(null);
+          setPage(null);
+          setLoading(false);
+          return;
         } else {
           dto = await tableCompare(l, r, byKey, byKey ? keyColumns : [], opts);
         }

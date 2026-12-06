@@ -3,6 +3,7 @@ import { FileCode2 } from "lucide-react";
 import type { ComparatorViewProps } from "./registry";
 import { defineExternalComparatorPlugin, type ExternalPluginManifest } from "./sdk";
 import { diffTomlOrXml, type ConfigFormat } from "../utils/tomlXmlDiff";
+import { shouldLoadSessionDefaults } from "../utils/demoGuard";
 
 const SAMPLE_LEFT_TOML = `[package]
 name = "autocompare"
@@ -40,8 +41,12 @@ const V2TomlXmlCompare: React.FC<ComparatorViewProps> = ({
   onStatusChange,
 }) => {
   const [format, setFormat] = useState<ConfigFormat>("toml");
-  const [leftText, setLeftText] = useState(SAMPLE_LEFT_TOML);
-  const [rightText, setRightText] = useState(SAMPLE_RIGHT_TOML);
+  const [leftText, setLeftText] = useState(() =>
+    shouldLoadSessionDefaults() ? SAMPLE_LEFT_TOML : "",
+  );
+  const [rightText, setRightText] = useState(() =>
+    shouldLoadSessionDefaults() ? SAMPLE_RIGHT_TOML : "",
+  );
   const [onlyDiffs, setOnlyDiffs] = useState(false);
 
   const result = useMemo(

@@ -1,3 +1,5 @@
+import { PREF_DESCRIPTORS, readPrefRaw } from "./prefsStoreBridge.ts";
+
 /**
  * Safe demo-fallback guard for installed desktop builds.
  *
@@ -16,4 +18,27 @@ export function isMissingFixtureError(err: unknown): boolean {
     msg.includes("missing") ||
     msg.includes("must not be empty")
   );
+}
+
+export function isTauriRuntime(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    ("__TAURI_INTERNALS__" in window || "__TAURI__" in window)
+  );
+}
+
+/**
+ * Whether an empty comparison tab (`!left && !right`) should auto-load bundled
+ * demo/default fixtures.
+ *
+ * - Explicit `"1"` in Preferences ("Load sessions with defaults") -> `true`
+ * - Explicit `"0"` in Preferences -> `false`
+ * - Unset (`null`) -> `false` in the real Tauri desktop app, `true` in standalone
+ *   browser/Playwright preview mode where no native file picker exists.
+ */
+export function shouldLoadSessionDefaults(): boolean {
+  const raw = readPrefRaw(PREF_DESCRIPTORS.demoMode);
+  if (raw === "1") return true;
+  if (raw === "0") return false;
+  return !isTauriRuntime();
 }

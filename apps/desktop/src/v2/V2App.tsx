@@ -1,5 +1,5 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { CircleHelp, Command, Download, Home, Moon, Plus, Settings, Sun, X } from "lucide-react";
+import { CircleHelp, Command, Download, Home, Moon, Pin, PinOff, Plus, Settings, Sun, X } from "lucide-react";
 import V2CommandPalette, { type PaletteCommand } from "./components/V2CommandPalette";
 import V2MenuBar from "./components/V2MenuBar";
 import V2Toolbar from "./components/V2Toolbar";
@@ -30,7 +30,7 @@ import {
   saveVfsProfiles,
   syncFormatsWithCustomGrammars,
 } from "./utils/formatsAndProfiles";
-import { loadDemoModePref, saveDemoModePref } from "./utils/homePrefs";
+import { loadDemoModePref } from "./utils/homePrefs";
 import { PREFS_HYDRATED_EVENT, hydratePrefsFromBackend } from "./utils/prefsStoreBridge";
 import type { V2StatusInfo, V2ViewCommands } from "./types";
 import { APP_VERSION } from "./version.ts";
@@ -140,6 +140,32 @@ export default function V2App(): React.JSX.Element {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
+  const [tabContextMenu, setTabContextMenu] = useState<{
+    readonly tabId: string;
+    readonly x: number;
+    readonly y: number;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!tabContextMenu) return;
+    const onPointerDown = (e: MouseEvent): void => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest?.('[data-testid="v2/tab-context-menu"]')) return;
+      setTabContextMenu(null);
+    };
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.key === "Escape") setTabContextMenu(null);
+    };
+    const onBlur = (): void => setTabContextMenu(null);
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, [tabContextMenu]);
   const [restoreDefaultsConfirmOpen, setRestoreDefaultsConfirmOpen] = useState(false);
   const [pendingCloseTabId, setPendingCloseTabId] = useState<string | null>(null);
   const importInputRef = useRef<HTMLInputElement | null>(null);
@@ -156,6 +182,9 @@ export default function V2App(): React.JSX.Element {
     openNewHomeTab,
     openSession,
     closeTab,
+    togglePinTab,
+    closeTabsToRight,
+    closeAllTabs,
     updateActivePaths,
     updateActiveDirty,
     handleSaveWorkspaceSession,
@@ -194,10 +223,6 @@ export default function V2App(): React.JSX.Element {
     window.addEventListener(PREFS_HYDRATED_EVENT, onHydrated);
     return () => window.removeEventListener(PREFS_HYDRATED_EVENT, onHydrated);
   }, []);
-
-  useEffect(() => {
-    saveDemoModePref(demoMode);
-  }, [demoMode]);
 
   const toggleTheme = useCallback(
     () => setTheme((t) => (t === "dark" ? "light" : "dark")),
@@ -628,26 +653,33 @@ export default function V2App(): React.JSX.Element {
       {/* 1. Modern Tab Strip & Utility Bar */}
       <header
         data-testid="v2/tabbar"
-        className="flex h-[40px] shrink-0 items-center justify-between border-b border-[var(--v2-border)] bg-[var(--v2-chrome)] px-3"
+        className="v2-tab-strip flex h-[40px] shrink-0 items-end justify-between px-2.5"
       >
-        <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto">
-          <div
-            data-testid="v2/tablist"
-            role="group"
-            aria-label="Open comparison tabs"
-            className="flex items-center gap-1.5"
-          >
+        <div className="flex min-w-0 flex-1 items-end gap-1">
+          <div className="v2-tab-scroll flex min-w-0 items-end gap-1 overflow-x-auto pt-[7px]">
+            <div
+              data-testid="v2/tablist"
+              role="group"
+              aria-label="Open comparison tabs"
+              className="flex items-end gap-1"
+            >
             {tabs.map((tab) => {
               const isActive = tab.id === activeTab.id;
               const hasClose = isClosableTab(tab);
+              const showInlineClose = hasClose && !tab.pinned;
+              const comp = tab.kind !== "home" ? getComparator(tab.kind) : undefined;
+              const TabIcon = tab.kind === "home" ? Home : comp?.icon;
               return (
                 <div
                   key={tab.id}
-                  className={`group flex h-[28px] max-w-[234px] shrink-0 items-center rounded-lg transition-all ${
-                    isActive
-                      ? "border border-[var(--v2-border)] bg-[var(--v2-chrome-elevated)] text-[var(--v2-fg)] shadow-sm"
-                      : "text-[var(--v2-fg-secondary)] hover:bg-[var(--v2-surface-subtle)] hover:text-[var(--v2-fg)]"
-                  }`}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const x = Math.max(8, Math.min(e.clientX, window.innerWidth - 216));
+                    const y = Math.max(8, Math.min(e.clientY, window.innerHeight - 176));
+                    setTabContextMenu({ tabId: tab.id, x, y });
+                  }}
+                  className={`v2-tab group ${isActive ? "v2-tab-active" : "v2-tab-inactive"}`}
                 >
                   <button
                     type="button"
@@ -657,12 +689,31 @@ export default function V2App(): React.JSX.Element {
                       setActiveId(tab.id);
                       if (tab.kind === "home") setCommands({});
                     }}
-                    className={`flex h-full min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-[12px] font-medium select-none outline-none ${
-                      hasClose ? "pl-2.5 pr-1" : "px-2.5"
-                    }`}
+                    className={`flex h-full min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-[12px] select-none outline-none ${
+                      isActive ? "font-semibold" : "font-medium"
+                    } ${showInlineClose ? "pl-2.5 pr-1" : "px-3"}`}
                   >
-                    {tab.kind === "home" ? <Home size={12.5} strokeWidth={2} /> : null}
+                    {TabIcon ? (
+                      <TabIcon
+                        size={13}
+                        strokeWidth={isActive ? 2.1 : 1.85}
+                        className="shrink-0 transition-opacity"
+                        style={
+                          comp?.accent
+                            ? { color: comp.accent, opacity: isActive ? 1 : 0.72 }
+                            : { opacity: isActive ? 0.95 : 0.65 }
+                        }
+                      />
+                    ) : null}
                     <span className="truncate">{tab.title}</span>
+                    {tab.pinned ? (
+                      <Pin
+                        size={10.5}
+                        strokeWidth={2.2}
+                        aria-label="Pinned tab"
+                        className="shrink-0 text-[var(--v2-accent)] opacity-80"
+                      />
+                    ) : null}
                     {tab.dirty ? (
                       <span
                         title="Unsaved changes"
@@ -670,19 +721,20 @@ export default function V2App(): React.JSX.Element {
                       />
                     ) : null}
                   </button>
-                  {hasClose ? (
+                  {showInlineClose ? (
                     <button
                       type="button"
                       aria-label={`Close ${tab.title}`}
                       onClick={(e) => requestCloseTab(tab.id, e)}
-                      className="mr-0.5 inline-flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-md text-[var(--v2-fg-muted)] transition-colors hover:bg-[var(--v2-border)]/50 hover:text-[var(--v2-fg)]"
+                      className="v2-tab-close"
                     >
-                      <X size={11} />
+                      <X size={11} strokeWidth={2.1} />
                     </button>
                   ) : null}
                 </div>
               );
             })}
+            </div>
           </div>
 
           <button
@@ -691,13 +743,13 @@ export default function V2App(): React.JSX.Element {
             title="New tab"
             aria-label="New tab"
             onClick={openNewHomeTab}
-            className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[var(--v2-fg-secondary)] transition-colors hover:bg-[var(--v2-surface-subtle)] hover:text-[var(--v2-fg)]"
+            className="v2-tab-new"
           >
             <Plus size={14} strokeWidth={2} />
           </button>
         </div>
 
-        <div className="ml-2 flex shrink-0 items-center gap-1.5">
+        <div className="ml-2 flex shrink-0 items-center gap-1.5 self-center">
           {saveToast ? (
             <span
               data-testid="v2/toast"
@@ -770,6 +822,106 @@ export default function V2App(): React.JSX.Element {
           </button>
         </div>
       </header>
+
+      {tabContextMenu
+        ? (() => {
+            const targetIdx = tabs.findIndex((t) => t.id === tabContextMenu.tabId);
+            const targetTab = targetIdx >= 0 ? tabs[targetIdx] : null;
+            if (!targetTab) return null;
+            const canPinOrClose = isClosableTab(targetTab);
+            const hasClosableToRight = tabs.some(
+              (t, idx) => idx > targetIdx && isClosableTab(t) && !t.pinned,
+            );
+            const hasClosableAny = tabs.some((t) => isClosableTab(t) && !t.pinned);
+            const menuItemCls =
+              "flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] font-medium transition-colors";
+            return (
+              <div
+                role="menu"
+                aria-label="Tab actions"
+                data-testid="v2/tab-context-menu"
+                style={{ left: tabContextMenu.x, top: tabContextMenu.y }}
+                className="fixed z-50 min-w-[196px] rounded-xl border border-[var(--v2-border-strong)] bg-[var(--v2-surface)] p-1 text-[var(--v2-fg)] shadow-xl select-none"
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-testid="v2/tab-menu-pin"
+                  disabled={!canPinOrClose}
+                  onClick={() => {
+                    togglePinTab(targetTab.id);
+                    setTabContextMenu(null);
+                  }}
+                  className={`${menuItemCls} ${
+                    canPinOrClose
+                      ? "cursor-pointer hover:bg-[var(--v2-surface-subtle)]"
+                      : "cursor-not-allowed text-[var(--v2-fg-muted)] opacity-50"
+                  }`}
+                >
+                  {targetTab.pinned ? (
+                    <PinOff size={13} strokeWidth={1.9} className="shrink-0 text-[var(--v2-fg-muted)]" />
+                  ) : (
+                    <Pin size={13} strokeWidth={1.9} className="shrink-0 text-[var(--v2-fg-muted)]" />
+                  )}
+                  <span>{targetTab.pinned ? "Unpin Tab" : "Pin Tab"}</span>
+                </button>
+                <div className="my-1 h-px bg-[var(--v2-border-subtle)]" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-testid="v2/tab-menu-close"
+                  disabled={!canPinOrClose}
+                  onClick={() => {
+                    setTabContextMenu(null);
+                    requestCloseTab(targetTab.id);
+                  }}
+                  className={`${menuItemCls} ${
+                    canPinOrClose
+                      ? "cursor-pointer hover:bg-[var(--v2-surface-subtle)]"
+                      : "cursor-not-allowed text-[var(--v2-fg-muted)] opacity-50"
+                  }`}
+                >
+                  <X size={13} strokeWidth={1.9} className="shrink-0 text-[var(--v2-fg-muted)]" />
+                  <span>Close</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-testid="v2/tab-menu-close-right"
+                  disabled={!hasClosableToRight}
+                  onClick={() => {
+                    closeTabsToRight(targetTab.id);
+                    setTabContextMenu(null);
+                  }}
+                  className={`${menuItemCls} pl-[27px] ${
+                    hasClosableToRight
+                      ? "cursor-pointer hover:bg-[var(--v2-surface-subtle)]"
+                      : "cursor-not-allowed text-[var(--v2-fg-muted)] opacity-50"
+                  }`}
+                >
+                  <span>Close Tabs to the Right</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-testid="v2/tab-menu-close-all"
+                  disabled={!hasClosableAny}
+                  onClick={() => {
+                    closeAllTabs();
+                    setTabContextMenu(null);
+                  }}
+                  className={`${menuItemCls} pl-[27px] ${
+                    hasClosableAny
+                      ? "cursor-pointer hover:bg-[var(--v2-surface-subtle)]"
+                      : "cursor-not-allowed text-[var(--v2-fg-muted)] opacity-50"
+                  }`}
+                >
+                  <span>Close All Tabs</span>
+                </button>
+              </div>
+            );
+          })()
+        : null}
 
       {/* 2. Context-Aware Unified Top Toolbar (Hidden on Home or when toggled off via View -> Toolbar) */}
       {activeTab.kind !== "home" && showToolbar ? (

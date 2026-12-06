@@ -7,7 +7,7 @@ import { parseVfsUri } from "../../ipc/vfsAndFormats";
 import V2ErrorBanner from "../components/V2ErrorBanner";
 import V2ReloadPromptBanner from "../components/V2ReloadPromptBanner";
 import V2DualPathBar from "../components/V2DualPathBar";
-import { isMissingFixtureError } from "../utils/demoGuard";
+import { isMissingFixtureError, shouldLoadSessionDefaults } from "../utils/demoGuard";
 import { useExternalChangeWatch } from "../hooks/useExternalChangeWatch";
 import type { V2StatusInfo, V2ViewCommands } from "../types";
 
@@ -119,6 +119,12 @@ export default function V2MediaCompare({
     async (mKind: MediaKind, l: string, r: string, tol: number): Promise<void> => {
       setLoading(true);
       setError(null);
+      if ((!l || !r) && !(!l && !r && shouldLoadSessionDefaults())) {
+        setPic(null);
+        setAud(null);
+        setLoading(false);
+        return;
+      }
       try {
         if (mKind === "picture") {
           const lEff = l || "tools/parity-harness/fixtures/pic_left.png";
