@@ -105,7 +105,11 @@ export default function V2ScriptRunnerModal({
                 </span>
               ) : null}
             </div>
-            <div className="v2-mono max-h-[180px] overflow-y-auto p-2 text-[11px] leading-5">
+            <div
+              tabIndex={0}
+              aria-label="Script execution output"
+              className="v2-mono max-h-[180px] overflow-y-auto p-2 text-[11px] leading-5 outline-none"
+            >
               {report.logs.map((entry, i) => (
                 <div key={`${entry.line}-${i}`} className="flex items-start gap-2 px-1 py-0.5">
                   <span className="w-7 shrink-0 text-right text-[var(--v2-fg-muted)]">L{entry.line}</span>
@@ -138,7 +142,7 @@ export default function V2ScriptRunnerModal({
             data-testid="v2/script-run-btn"
             disabled={running || !script.trim()}
             onClick={() => void handleRun()}
-            className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[var(--v2-accent-fill)] px-3.5 text-[12px] font-medium text-white shadow-sm transition-opacity hover:opacity-95 disabled:opacity-50"
+            className="v2-btn v2-btn-primary h-8 px-3.5"
           >
             <Play size={12.5} />
             {running ? "Running…" : dryRun ? "Preview Script" : "Run Script"}

@@ -15,7 +15,7 @@ export default defineConfig({
     baseURL: `http://localhost:${port}`,
   },
   webServer: {
-    command: `npx vite --port ${port}`,
+    command: `pnpm exec vite --port ${port}`,
     url: `http://localhost:${port}`,
     reuseExistingServer: !process.env.PORT,
     env: {
