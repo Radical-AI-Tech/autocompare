@@ -685,3 +685,51 @@ describe("sessionPrefs recent sessions MRU", () => {
     }
   });
 });
+
+describe("tableCompareDemo", () => {
+  it("resolves fallback candidate fixture paths and throws when all candidates fail", async () => {
+    const { tableCompareDemo } = await import("../../ipc/table.ts");
+    const calls: string[] = [];
+    const res = await tableCompareDemo(
+      false,
+      [],
+      undefined,
+      [
+        ["missing_left.csv", "missing_right.csv"],
+        ["../../../tools/parity-harness/fixtures/tab_left.csv", "../../../tools/parity-harness/fixtures/tab_right.csv"],
+      ],
+      async (left, _right) => {
+        calls.push(left);
+        if (left.startsWith("missing")) throw new Error("ENOENT: missing");
+        return {
+          sessionId: "s-demo",
+          leftRows: 2,
+          rightRows: 2,
+          leftCols: 2,
+          rightCols: 2,
+          equal: false,
+          byKey: false,
+          diffRows: 1,
+          keyColumns: [],
+        };
+      },
+    );
+    assert.deepEqual(calls, ["missing_left.csv", "../../../tools/parity-harness/fixtures/tab_left.csv"]);
+    assert.equal(res.left, "../../../tools/parity-harness/fixtures/tab_left.csv");
+    assert.equal(res.summary.sessionId, "s-demo");
+
+    await assert.rejects(
+      () =>
+        tableCompareDemo(
+          false,
+          [],
+          undefined,
+          [["missing_a.csv", "missing_b.csv"]],
+          async () => {
+            throw new Error("ENOENT: missing_a.csv");
+          },
+        ),
+      /ENOENT: missing_a\.csv/,
+    );
+  });
+});

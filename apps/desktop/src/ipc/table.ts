@@ -147,19 +147,24 @@ export function tableCompare(
       numericTolerance: pic?.numericTolerance ?? null,
     };
   }
+  const cols = keyColumns === undefined ? [] : [...keyColumns];
   if (!cs && !ws && !hasPic && sheet === null) {
     return invoke<TableSummary>("table_compare", {
       left,
       right,
+      byKey,
       by_key: byKey,
-      key_columns: keyColumns === undefined ? [] : [...keyColumns],
+      keyColumns: cols,
+      key_columns: cols,
     });
   }
   return invoke<TableSummary>("table_compare", {
     left,
     right,
+    byKey,
     by_key: byKey,
-    key_columns: keyColumns === undefined ? [] : [...keyColumns],
+    keyColumns: cols,
+    key_columns: cols,
     ignoreCase: cs,
     ignore_case: cs,
     ignoreSpace: ws,
@@ -186,9 +191,12 @@ export function tableGetPage(
 ): Promise<TablePage> {
   return invoke<TablePage>("table_get_page", {
     session,
+    startRow,
     start_row: startRow,
     limit,
+    startCol,
     start_col: startCol,
+    colLimit,
     col_limit: colLimit,
   });
 }
@@ -244,4 +252,40 @@ export function tableSaveSide(
     side,
     path,
   });
+}
+
+export const TABLE_DEMO_CANDIDATES: readonly (readonly [string, string])[] = [
+  ["tools/parity-harness/fixtures/tab_left.csv", "tools/parity-harness/fixtures/tab_right.csv"],
+  ["../../tools/parity-harness/fixtures/tab_left.csv", "../../tools/parity-harness/fixtures/tab_right.csv"],
+  [
+    "../../../tools/parity-harness/fixtures/tab_left.csv",
+    "../../../tools/parity-harness/fixtures/tab_right.csv",
+  ],
+];
+
+export interface TableDemoCompare {
+  readonly left: string;
+  readonly right: string;
+  readonly summary: TableSummary;
+}
+
+export async function tableCompareDemo(
+  byKey: boolean,
+  keyColumns?: readonly number[],
+  opts?: TableIgnoreOptions,
+  pairs: readonly (readonly [string, string])[] = TABLE_DEMO_CANDIDATES,
+  compareFn: typeof tableCompare = tableCompare,
+): Promise<TableDemoCompare> {
+  let lastError: unknown = new Error("Table demo fixtures could not be loaded.");
+  for (const [left, right] of pairs) {
+    try {
+      const summary = await compareFn(left, right, byKey, keyColumns, opts);
+      if (summary && typeof summary.sessionId === "string" && summary.sessionId.length > 0) {
+        return { left, right, summary };
+      }
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error(String(lastError));
 }

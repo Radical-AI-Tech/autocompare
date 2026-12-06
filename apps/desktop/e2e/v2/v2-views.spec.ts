@@ -30,6 +30,12 @@ for (const [kind, viewTestId] of DUAL_PATH_VIEWS) {
     await expect(page.getByTestId("v2/path-right")).toBeVisible();
     await expect(page.getByTestId("v2/statusbar")).toBeVisible();
     await expect(page.getByTestId("v2/error-banner")).toHaveCount(0);
+    if (kind === "table") {
+      await expect(page.getByTestId("v2/path-left")).not.toHaveValue("");
+      await expect(page.getByTestId("v2/path-right")).not.toHaveValue("");
+      await expect(page.getByTestId("v2/table-view")).not.toContainText("No table cells to display");
+      await expect(page.getByTestId("v2/statusbar")).toContainText("difference row(s)");
+    }
     expect(errors).toEqual([]);
   });
 }

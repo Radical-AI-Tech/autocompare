@@ -56,6 +56,18 @@ export function useV2Shortcuts({
     const onKey = (e: KeyboardEvent): void => {
       const mod = e.metaKey || e.ctrlKey;
       const key = e.key.toLowerCase();
+      // Ensure Cmd/Ctrl+A Select All works reliably inside inputs/textareas in macOS WKWebView
+      if (
+        mod &&
+        !e.shiftKey &&
+        !e.altKey &&
+        key === "a" &&
+        (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement)
+      ) {
+        e.preventDefault();
+        e.target.select();
+        return;
+      }
       if (mod && key === "k") {
         e.preventDefault();
         onTogglePalette();

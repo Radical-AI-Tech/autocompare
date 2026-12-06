@@ -225,6 +225,27 @@ pub fn build_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         }
         let refs: Vec<&dyn IsMenuItem<R>> = owned_items.iter().map(|b| b.as_ref()).collect();
         submenus.push(Submenu::with_items(app, &top.label, true, &refs)?);
+
+        // macOS WKWebView requires native Edit PredefinedMenuItems for Cmd+A/C/X/V/Z
+        // to work inside text inputs, search bars, and the Command Palette.
+        #[cfg(target_os = "macos")]
+        if top.label == "AutoCompare" {
+            let edit_menu = Submenu::with_items(
+                app,
+                "Edit",
+                true,
+                &[
+                    &PredefinedMenuItem::undo(app, None)?,
+                    &PredefinedMenuItem::redo(app, None)?,
+                    &PredefinedMenuItem::separator(app)?,
+                    &PredefinedMenuItem::cut(app, None)?,
+                    &PredefinedMenuItem::copy(app, None)?,
+                    &PredefinedMenuItem::paste(app, None)?,
+                    &PredefinedMenuItem::select_all(app, None)?,
+                ],
+            )?;
+            submenus.push(edit_menu);
+        }
     }
 
     let top_refs: Vec<&dyn IsMenuItem<R>> =

@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { KeyRound, Search, X } from "lucide-react";
-import { tableApplyEdit, tableCompare, tableFind, tableGetPage, tableSaveSide } from "../../ipc/table";
+import { tableApplyEdit, tableCompare, tableCompareDemo, tableFind, tableGetPage, tableSaveSide } from "../../ipc/table";
 import type { TableHit, TablePage, TableSummary } from "../../ipc/table";
 import { parseVfsUri } from "../../ipc/vfsAndFormats";
 import V2TableRulesModal from "../components/table/V2TableRulesModal";
@@ -8,7 +8,6 @@ import type { TableRulesTab } from "../components/table/V2TableRulesModal";
 import V2ErrorBanner from "../components/V2ErrorBanner";
 import V2ReloadPromptBanner from "../components/V2ReloadPromptBanner";
 import V2DualPathBar from "../components/V2DualPathBar";
-import { isMissingFixtureError } from "../utils/demoGuard";
 import { useSplitPane } from "../hooks/useSplitPane";
 import { useVirtualRows } from "../hooks/useVirtualRows";
 import { useExternalChangeWatch } from "../hooks/useExternalChangeWatch";
@@ -93,27 +92,31 @@ export default function V2TableCompare({
     async (l: string, r: string): Promise<void> => {
       setLoading(true);
       setError(null);
-      const lEff = l || "tools/parity-harness/fixtures/tab_left.csv";
-      const rEff = r || "tools/parity-harness/fixtures/tab_right.csv";
       try {
         const tol = numericTolerance.trim() ? Number(numericTolerance) : undefined;
-        const dto = await tableCompare(lEff, rEff, byKey, byKey ? keyColumns : [], {
+        const opts = {
           ignoreCase,
           ignoreSpace,
           delimiter: delimiter || ",",
           numericTolerance: tol !== undefined && Number.isFinite(tol) ? tol : undefined,
           sheet: selectedSheet || undefined,
-        });
+        };
+        let dto: TableSummary;
+        if (!l && !r) {
+          const demo = await tableCompareDemo(byKey, byKey ? keyColumns : [], opts);
+          dto = demo.summary;
+          setLeftDraft(demo.left);
+          setRightDraft(demo.right);
+        } else {
+          dto = await tableCompare(l, r, byKey, byKey ? keyColumns : [], opts);
+        }
         setSummary(dto);
         const pg = await tableGetPage(dto.sessionId, 0, 200, 0, 32);
         setPage(pg);
       } catch (e) {
-        if (!l && !r && isMissingFixtureError(e)) {
-          setSummary(null);
-          setPage(null);
-        } else {
-          setError(e instanceof Error ? e.message : String(e));
-        }
+        setSummary(null);
+        setPage(null);
+        setError(e instanceof Error ? e.message : String(e));
       } finally {
         setLoading(false);
       }

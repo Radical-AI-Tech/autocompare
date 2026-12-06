@@ -14,6 +14,7 @@ import {
 } from "../../ipc/grammars";
 import { settingsGet, settingsSet } from "../../ipc/session";
 import type { AppSettings } from "../../ipc/session";
+import { loadDemoModePref, saveDemoModePref } from "../utils/homePrefs";
 import { loadKeymapPreset, normalizeKeymapPreset, saveKeymapPreset } from "../utils/keymap";
 import type { KeymapPreset } from "../utils/keymap";
 import {
@@ -30,6 +31,8 @@ export interface V2SettingsModalProps {
   readonly open: boolean;
   readonly theme: "light" | "dark";
   readonly onThemeChange: (theme: "light" | "dark") => void;
+  readonly demoMode?: boolean;
+  readonly onDemoModeChange?: (enabled: boolean) => void;
   readonly onClose: () => void;
 }
 
@@ -37,11 +40,14 @@ export default function V2SettingsModal({
   open,
   theme,
   onThemeChange,
+  demoMode,
+  onDemoModeChange,
   onClose,
 }: V2SettingsModalProps): React.JSX.Element {
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [fontSize, setFontSize] = useState(12);
   const [tabSize, setTabSize] = useState(4);
+  const [loadDefaults, setLoadDefaults] = useState<boolean>(() => demoMode ?? loadDemoModePref());
   const [keymap, setKeymap] = useState<KeymapPreset>(() => loadKeymapPreset());
   const [fileWatchMode, setFileWatchMode] = useState<FileWatchMode>(() => loadFileWatchMode());
   const [showLineNos, setShowLineNos] = useState(true);
@@ -243,6 +249,8 @@ export default function V2SettingsModal({
     try {
       const { presets: finalPresets, selectedName } = buildPresetsWithPendingDraft();
       setRestoreLastSessionEnabled(restoreOnStartup);
+      saveDemoModePref(loadDefaults);
+      onDemoModeChange?.(loadDefaults);
       saveKeymapPreset(keymap);
       saveFileWatchMode(fileWatchMode);
       const updated = await settingsSet({
@@ -623,6 +631,16 @@ export default function V2SettingsModal({
             className="accent-[var(--v2-accent)]"
           />
           <span>Restore last comparison tab on startup</span>
+        </label>
+
+        <label className="flex cursor-pointer items-center gap-2">
+          <input
+            type="checkbox"
+            checked={loadDefaults}
+            onChange={(e) => setLoadDefaults(e.target.checked)}
+            className="accent-[var(--v2-accent)]"
+          />
+          <span>Load sessions with defaults</span>
         </label>
 
         <div className="flex items-center justify-between rounded-xl border border-[var(--v2-border)] bg-[var(--v2-bg)] px-3 py-2.5">

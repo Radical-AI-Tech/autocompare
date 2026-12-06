@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowRight,
   Bookmark,
+  Clock,
   CornerDownLeft,
   FileText,
   FolderOpen,
@@ -76,7 +77,7 @@ export default function V2Home({
   const [sessions, setSessions] = useState<readonly SessionEntry[]>([]);
   const [recentSessions, setRecentSessions] = useState<RecentSessionEntry[]>(() => loadRecentSessions());
   const [pinnedIds, setPinnedIds] = useState<string[]>(() => loadPinnedSessionIds());
-  const [pinnedOnly, setPinnedOnly] = useState(false);
+  const [sessionTab, setSessionTab] = useState<"recent" | "pinned" | "saved">("recent");
   const [sessionQuery, setSessionQuery] = useState("");
   const [spotlightQuery, setSpotlightQuery] = useState("");
   const [spotlightIdx, setSpotlightIdx] = useState(0);
@@ -160,10 +161,11 @@ export default function V2Home({
 
   const filteredSessions = useMemo(() => {
     const q = sessionQuery.trim().toLowerCase();
-    const base = pinnedOnly ? sessions.filter((s) => pinnedIds.includes(s.id)) : sessions;
+    const base =
+      sessionTab === "pinned" ? sessions.filter((s) => pinnedIds.includes(s.id)) : sessions;
     const matched = q ? base.filter((s) => (s.name ?? s.id).toLowerCase().includes(q)) : base;
     return sortSessionsWithPins(matched, pinnedIds);
-  }, [sessions, sessionQuery, pinnedOnly, pinnedIds]);
+  }, [sessions, sessionQuery, sessionTab, pinnedIds]);
 
   const parsedPaths = useMemo(
     () => parseSpotlightPaths(spotlightQuery, inferComparatorForPaths),
@@ -176,8 +178,12 @@ export default function V2Home({
   );
 
   const filteredPlugins = useMemo(() => {
-    const q = spotlightQuery.trim().toLowerCase();
-    if (!q || parsedPaths) return comparators;
+    const tokens = spotlightQuery
+      .trim()
+      .toLowerCase()
+      .split(/\s+/)
+      .filter((t) => t.length > 0);
+    if (tokens.length === 0 || parsedPaths) return comparators;
     return comparators.filter((p) => {
       const hay = [
         p.id,
@@ -188,7 +194,7 @@ export default function V2Home({
       ]
         .join(" ")
         .toLowerCase();
-      return hay.includes(q);
+      return tokens.every((t) => hay.includes(t));
     });
   }, [comparators, spotlightQuery, parsedPaths]);
 
@@ -305,40 +311,53 @@ export default function V2Home({
                   value={sessionQuery}
                   onChange={(e) => setSessionQuery(e.target.value)}
                   placeholder="Filter sessions…"
-                  className="h-9 w-full rounded-xl border border-[var(--v2-border)] bg-[var(--v2-bg)] pl-9 pr-3 text-[12px] text-[var(--v2-fg)] outline-none placeholder:text-[var(--v2-fg-muted)] focus:border-[var(--v2-accent)] focus:ring-2 focus:ring-[var(--v2-accent-ring)]"
+                  className="v2-bare-input h-9 w-full rounded-xl border border-[var(--v2-border)] bg-[var(--v2-bg)] pl-9 pr-3 text-[12px] text-[var(--v2-fg)] transition-colors placeholder:text-[var(--v2-fg-muted)] focus:border-[var(--v2-accent)]/60 focus:ring-3 focus:ring-[var(--v2-accent)]/10"
                 />
               </div>
 
-              {/* Segmented Recent / Pinned Filter */}
-              <div className="grid grid-cols-2 gap-1 rounded-xl border border-[var(--v2-border)] bg-[var(--v2-bg)] p-1">
+              {/* Segmented Recent / Pinned / Saved Filter */}
+              <div className="grid grid-cols-3 gap-1 rounded-xl border border-[var(--v2-border)] bg-[var(--v2-bg)] p-1">
                 <button
                   type="button"
-                  onClick={() => setPinnedOnly(false)}
-                  className={`h-7 rounded-lg text-[11.5px] font-medium transition-colors ${
-                    !pinnedOnly
+                  onClick={() => setSessionTab("recent")}
+                  className={`flex h-7 items-center justify-center gap-1 rounded-lg text-[11px] font-medium transition-colors ${
+                    sessionTab === "recent"
                       ? "bg-[var(--v2-accent-fill)] text-[var(--v2-accent-fg)] shadow-sm"
                       : "text-[var(--v2-fg-muted)] hover:text-[var(--v2-fg)]"
                   }`}
                 >
-                  Recent
+                  <Clock size={10} />
+                  <span>Recent</span>
                 </button>
                 <button
                   type="button"
-                  onClick={() => setPinnedOnly(true)}
-                  className={`flex h-7 items-center justify-center gap-1 rounded-lg text-[11.5px] font-medium transition-colors ${
-                    pinnedOnly
+                  onClick={() => setSessionTab("pinned")}
+                  className={`flex h-7 items-center justify-center gap-1 rounded-lg text-[11px] font-medium transition-colors ${
+                    sessionTab === "pinned"
                       ? "bg-[var(--v2-accent-fill)] text-[var(--v2-accent-fg)] shadow-sm"
                       : "text-[var(--v2-fg-muted)] hover:text-[var(--v2-fg)]"
                   }`}
                 >
-                  <Star size={11} />
+                  <Star size={10} />
                   <span>Pinned ({pinnedCount})</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSessionTab("saved")}
+                  className={`flex h-7 items-center justify-center gap-1 rounded-lg text-[11px] font-medium transition-colors ${
+                    sessionTab === "saved"
+                      ? "bg-[var(--v2-accent-fill)] text-[var(--v2-accent-fg)] shadow-sm"
+                      : "text-[var(--v2-fg-muted)] hover:text-[var(--v2-fg)]"
+                  }`}
+                >
+                  <Bookmark size={10} />
+                  <span>Saved ({sessions.length})</span>
                 </button>
               </div>
 
-              {/* Recent / Pinned Sessions List / Empty State */}
+              {/* Recent / Pinned / Saved Sessions List / Empty State */}
               <div className="min-h-0 flex-1 overflow-y-auto pr-0.5">
-                {!pinnedOnly ? (
+                {sessionTab === "recent" ? (
                   filteredRecent.length === 0 ? (
                     <div className="mt-4 flex flex-col items-center gap-1.5 rounded-2xl border border-dashed border-[var(--v2-border-strong)] bg-[var(--v2-bg)]/70 p-5 text-center">
                       <Bookmark size={20} strokeWidth={1.6} className="text-[var(--v2-fg-muted)]" />
@@ -407,10 +426,12 @@ export default function V2Home({
                   <div className="mt-4 flex flex-col items-center gap-1.5 rounded-2xl border border-dashed border-[var(--v2-border-strong)] bg-[var(--v2-bg)]/70 p-5 text-center">
                     <Bookmark size={20} strokeWidth={1.6} className="text-[var(--v2-fg-muted)]" />
                     <p className="text-[12px] font-semibold text-[var(--v2-fg)]">
-                      No pinned sessions
+                      {sessionTab === "pinned" ? "No pinned sessions" : "No saved sessions"}
                     </p>
                     <p className="text-[11px] leading-relaxed text-[var(--v2-fg-muted)]">
-                      Click the star icon on any saved session to pin it here.
+                      {sessionTab === "pinned"
+                        ? "Click the star icon on any saved session to pin it here."
+                        : "Save an active workspace to see your saved sessions here."}
                     </p>
                   </div>
                 ) : (
@@ -554,12 +575,19 @@ export default function V2Home({
           <div className="flex w-full max-w-2xl flex-col gap-3">
             <div
               style={{ boxShadow: "var(--v2-shadow-spotlight)" }}
-              className="relative flex items-center rounded-2xl border border-[var(--v2-border-strong)] bg-[var(--v2-surface)] transition-shadow focus-within:border-[var(--v2-accent)] focus-within:ring-2 focus-within:ring-[var(--v2-accent-ring)]"
+              className="group relative flex h-12 items-center rounded-2xl border border-[var(--v2-border-strong)]/80 bg-[var(--v2-surface)] transition-all duration-150 focus-within:border-[var(--v2-accent)]/60 focus-within:ring-4 focus-within:ring-[var(--v2-accent)]/10"
             >
-              <Search size={19} className="ml-4 shrink-0 text-[var(--v2-fg-muted)]" />
+              <Search
+                size={17}
+                strokeWidth={1.9}
+                className="ml-4 shrink-0 text-[var(--v2-fg-muted)] transition-colors group-focus-within:text-[var(--v2-accent)]"
+              />
               <input
                 type="text"
                 data-testid="v2/spotlight-input"
+                autoComplete="off"
+                autoCorrect="off"
+                spellCheck={false}
                 value={spotlightQuery}
                 onChange={(e) => setSpotlightQuery(e.target.value)}
                 onKeyDown={(e) => {
@@ -595,15 +623,15 @@ export default function V2Home({
                   }
                 }}
                 placeholder="Search plugins, saved sessions, or paste paths (e.g. /a.json /b.json)…"
-                className="h-13 w-full bg-transparent px-3.5 text-[14.5px] text-[var(--v2-fg)] outline-none placeholder:text-[var(--v2-fg-muted)]"
+                className="v2-bare-input h-full w-full bg-transparent px-3 text-[14px] text-[var(--v2-fg)] outline-none placeholder:text-[var(--v2-fg-muted)]/80"
               />
-              <div className="flex shrink-0 items-center gap-1.5 pr-3.5">
+              <div className="flex shrink-0 items-center gap-1.5 pr-3">
                 {spotlightQuery ? (
                   <button
                     type="button"
                     aria-label="Clear search"
                     onClick={() => setSpotlightQuery("")}
-                    className="flex h-6 w-6 items-center justify-center rounded-full text-[var(--v2-fg-muted)] hover:bg-[var(--v2-surface-subtle)] hover:text-[var(--v2-fg)]"
+                    className="flex h-6 w-6 items-center justify-center rounded-full text-[var(--v2-fg-muted)] transition-colors hover:bg-[var(--v2-surface-subtle)] hover:text-[var(--v2-fg)]"
                   >
                     <X size={13} />
                   </button>
@@ -612,7 +640,7 @@ export default function V2Home({
                   type="button"
                   title="Open Command Palette (⌘K)"
                   onClick={() => onOpenCommandPalette?.()}
-                  className="v2-mono rounded-lg border border-[var(--v2-border)] bg-[var(--v2-bg)] px-2 py-1 text-[11px] text-[var(--v2-fg-muted)] transition-colors hover:border-[var(--v2-border-strong)] hover:text-[var(--v2-fg)]"
+                  className="v2-mono rounded-lg border border-[var(--v2-border)] bg-[var(--v2-surface-subtle)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--v2-fg-muted)] transition-colors hover:border-[var(--v2-border-strong)] hover:text-[var(--v2-fg)]"
                 >
                   ⌘ K
                 </button>
@@ -727,9 +755,6 @@ export default function V2Home({
               <h2 className="v2-display text-[11px] font-bold uppercase tracking-wider text-[var(--v2-fg-muted)]">
                 Comparison Plugins
               </h2>
-              <span className="v2-mono text-[11px] text-[var(--v2-fg-muted)]">
-                {filteredPlugins.length} {filteredPlugins.length === 1 ? "engine" : "engines"}
-              </span>
             </div>
 
             {filteredPlugins.length === 0 ? (

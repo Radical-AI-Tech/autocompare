@@ -91,12 +91,13 @@ test("Help -> About AutoCompare opens About modal cleanly", async ({ page }) => 
   await expect(page.getByTestId("v2/about-modal")).toHaveCount(0);
 });
 
-test("Home sidebar shows Recent and Pinned tabs and records opened sessions", async ({ page }) => {
+test("Home sidebar shows Recent, Pinned, and Saved tabs and records opened sessions", async ({ page }) => {
   await page.goto("/?v2=1", { waitUntil: "domcontentloaded" });
   await expect(page.getByTestId("v2/home")).toBeVisible({ timeout: 15000 });
 
   await expect(page.getByRole("button", { name: "Recent", exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: /Pinned \(/ })).toBeVisible();
+  await expect(page.getByRole("button", { name: /Saved \(/ })).toBeVisible();
 
   await page.getByTestId("v2/home-card-text").click();
   await expect(page.getByTestId("v2/text-view")).toBeVisible({ timeout: 10000 });

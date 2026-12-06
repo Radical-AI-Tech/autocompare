@@ -460,10 +460,12 @@ samp {
   letter-spacing: var(--ac-letter-spacing-ui-tight);
 }
 
-/* Focus Visible Rings Standard */
-:focus-visible {
-  outline: 2px solid var(--ac-focus);
-  outline-offset: 1px;
+/* Focus Visible Rings Standard (layered in base so Tailwind outline-none utilities work) */
+@layer base {
+  :focus-visible {
+    outline: 2px solid var(--ac-focus);
+    outline-offset: 1px;
+  }
 }
 
 /* View Components & Diff Rows */

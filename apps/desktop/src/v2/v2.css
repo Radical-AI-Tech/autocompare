@@ -253,6 +253,14 @@ body,
   box-shadow: 0 0 0 3px var(--v2-accent-ring);
 }
 
+/* Bare inputs hosted inside custom rounded containers (Spotlight, Command Palette) */
+.v2-bare-input,
+.v2-bare-input:focus,
+.v2-bare-input:focus-visible {
+  outline: none;
+  box-shadow: none;
+}
+
 /* Per-pane BC bracket rails (start stem begins cleanly BELOW the arrow) */
 .v2-rail-start::before {
   content: "";

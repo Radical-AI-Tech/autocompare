@@ -204,14 +204,6 @@ export default function V2App(): React.JSX.Element {
     [],
   );
 
-  const toggleDemoMode = useCallback(() => {
-    setDemoMode((prev) => {
-      const next = !prev;
-      showToast(`Demo Mode: ${next ? "ON" : "OFF"}`, 1800);
-      return next;
-    });
-  }, [showToast]);
-
   const toggleLayout = useCallback(() => {
     setLayoutDensity((d) => {
       const next = d === "standard" ? "compact" : "standard";
@@ -768,26 +760,6 @@ export default function V2App(): React.JSX.Element {
           </button>
           <button
             type="button"
-            role="switch"
-            aria-checked={demoMode}
-            data-testid="v2/toggle-demo-mode"
-            title={demoMode ? "Demo Mode is ON — click to hide demo shortcuts" : "Demo Mode is OFF — click to show demo shortcuts"}
-            onClick={toggleDemoMode}
-            className={`v2-mono inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-[11px] font-medium shadow-sm transition-colors ${
-              demoMode
-                ? "border-[var(--v2-accent)]/50 bg-[var(--v2-accent-soft)] text-[var(--v2-accent)]"
-                : "border-[var(--v2-border)] bg-[var(--v2-surface)] text-[var(--v2-fg-muted)] hover:border-[var(--v2-border-strong)] hover:text-[var(--v2-fg)]"
-            }`}
-          >
-            <span
-              className={`h-1.5 w-1.5 rounded-full ${
-                demoMode ? "bg-[var(--v2-accent)]" : "bg-[var(--v2-fg-muted)]/50"
-              }`}
-            />
-            <span>Demo: {demoMode ? "ON" : "OFF"}</span>
-          </button>
-          <button
-            type="button"
             data-testid="v2/toggle-theme"
             title={theme === "dark" ? "Switch to Light Mode" : "Switch to Dark Mode"}
             aria-label="Toggle theme"
@@ -809,7 +781,7 @@ export default function V2App(): React.JSX.Element {
       ) : null}
 
       {/* 3. Main Content Surface (Lazy-loaded Native v2 Views) */}
-      <div className="min-h-0 flex-1 overflow-hidden">
+      <div className="relative min-h-0 flex-1 overflow-hidden">
         <V2ViewErrorBoundary resetKey={activeTab.id} viewName={activeTab.title} onGoHome={() => setActiveId("home")}>
           <Suspense fallback={<ViewLoadingFallback />}>
             {activeTab.kind === "home" ? (
@@ -848,6 +820,33 @@ export default function V2App(): React.JSX.Element {
             })()}
           </Suspense>
         </V2ViewErrorBoundary>
+
+        {/* Native Drag-and-Drop Overlay Indicator (scoped to comparison surface) */}
+        {dropOverlay !== null ? (
+          <div
+            data-testid="v2/drop-overlay"
+            className="pointer-events-none absolute inset-0 z-40 grid grid-cols-2 gap-3 bg-black/15 p-6 backdrop-blur-[1px]"
+          >
+            <div
+              className={`flex items-center justify-center rounded-xl border-2 border-dashed text-[14px] font-semibold transition ${
+                dropOverlay === "left" || dropOverlay === "both"
+                  ? "border-[var(--v2-accent)] bg-[var(--v2-accent-soft)] text-[var(--v2-accent)]"
+                  : "border-[var(--v2-border)] bg-[var(--v2-surface)]/70 text-[var(--v2-fg-muted)]"
+              }`}
+            >
+              Drop onto Left Pane
+            </div>
+            <div
+              className={`flex items-center justify-center rounded-xl border-2 border-dashed text-[14px] font-semibold transition ${
+                dropOverlay === "right" || dropOverlay === "both"
+                  ? "border-[var(--v2-accent)] bg-[var(--v2-accent-soft)] text-[var(--v2-accent)]"
+                  : "border-[var(--v2-border)] bg-[var(--v2-surface)]/70 text-[var(--v2-fg-muted)]"
+              }`}
+            >
+              Drop onto Right Pane
+            </div>
+          </div>
+        ) : null}
       </div>
 
       {/* 4. Spotlight-Inspired 3-Zone Status Bar */}
@@ -882,30 +881,6 @@ export default function V2App(): React.JSX.Element {
           )}
         </div>
       </footer>
-
-      {/* Native Drag-and-Drop Overlay Indicator */}
-      {dropOverlay !== null ? (
-        <div className="pointer-events-none fixed inset-0 z-40 grid grid-cols-2 gap-3 bg-black/15 p-6 backdrop-blur-[1px]">
-          <div
-            className={`flex items-center justify-center rounded-xl border-2 border-dashed text-[14px] font-semibold transition ${
-              dropOverlay === "left" || dropOverlay === "both"
-                ? "border-[var(--v2-accent)] bg-[var(--v2-accent-soft)] text-[var(--v2-accent)]"
-                : "border-[var(--v2-border)] bg-[var(--v2-surface)]/70 text-[var(--v2-fg-muted)]"
-            }`}
-          >
-            Drop onto Left Pane
-          </div>
-          <div
-            className={`flex items-center justify-center rounded-xl border-2 border-dashed text-[14px] font-semibold transition ${
-              dropOverlay === "right" || dropOverlay === "both"
-                ? "border-[var(--v2-accent)] bg-[var(--v2-accent-soft)] text-[var(--v2-accent)]"
-                : "border-[var(--v2-border)] bg-[var(--v2-surface)]/70 text-[var(--v2-fg-muted)]"
-            }`}
-          >
-            Drop onto Right Pane
-          </div>
-        </div>
-      ) : null}
 
       {/* Lazy-Loaded Modals */}
       <Suspense fallback={null}>
@@ -957,6 +932,8 @@ export default function V2App(): React.JSX.Element {
             open={settingsOpen}
             theme={theme}
             onThemeChange={setTheme}
+            demoMode={demoMode}
+            onDemoModeChange={setDemoMode}
             onClose={() => setSettingsOpen(false)}
           />
         ) : null}
