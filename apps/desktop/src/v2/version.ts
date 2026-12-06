@@ -3,4 +3,4 @@
  * Kept in lockstep with `Cargo.toml`, `tauri.conf.json`, `package.json`,
  * `snap/snapcraft.yaml`, and `README.md` via `scripts/release.mjs`.
  */
-export const APP_VERSION = "1.1.0";
+export const APP_VERSION = "1.1.1";
