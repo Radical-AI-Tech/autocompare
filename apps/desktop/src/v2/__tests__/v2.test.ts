@@ -46,6 +46,13 @@ import {
   resolveComparatorId,
 } from "../plugins/registry.ts";
 import {
+  HOME_TAB,
+  closeTabInList,
+  createHomeTab,
+  isClosableTab,
+  openTabInList,
+} from "../utils/tabModel.ts";
+import {
   canonicalizeJson,
   diffStructuredValues,
   parseStructuredDocument,
@@ -601,5 +608,46 @@ describe("mockAdapter media heatmap, MP3 tags, and xlsx sheets", () => {
       filter: "all",
     });
     assert.equal(tree.entries.some((e) => e.left !== null && e.right !== null), true);
+  });
+});
+
+describe("tabModel (new empty home tabs)", () => {
+  it("appends closable home tabs, replaces empty home tab on comparison pick, and protects pinned Home", () => {
+    assert.equal(isClosableTab(HOME_TAB), false);
+
+    const newHome1 = createHomeTab("home-1");
+    assert.equal(newHome1.kind, "home");
+    assert.equal(newHome1.title, "New Tab");
+    assert.equal(isClosableTab(newHome1), true);
+
+    const s1 = openTabInList([HOME_TAB], HOME_TAB.id, newHome1);
+    assert.deepEqual(s1.tabs.map((t) => t.id), ["home", "home-1"]);
+    assert.equal(s1.activeId, "home-1");
+
+    // Clicking + again appends a second empty home tab instead of replacing the first
+    const newHome2 = createHomeTab("home-2");
+    const s2 = openTabInList(s1.tabs, s1.activeId, newHome2);
+    assert.deepEqual(s2.tabs.map((t) => t.id), ["home", "home-1", "home-2"]);
+    assert.equal(s2.activeId, "home-2");
+
+    // Picking a comparison while on an empty home tab replaces it in place
+    const textTab = { id: "text-1", kind: "text", title: "Text Compare", leftPath: "", rightPath: "", dirty: false };
+    const s3 = openTabInList(s2.tabs, s2.activeId, textTab);
+    assert.deepEqual(s3.tabs.map((t) => t.id), ["home", "home-1", "text-1"]);
+    assert.equal(s3.activeId, "text-1");
+
+    // Picking a comparison while on pinned Home appends a new tab (pinned Home stays intact)
+    const folderTab = { id: "folder-1", kind: "folder", title: "Folder Compare", leftPath: "", rightPath: "", dirty: false };
+    const s4 = openTabInList(s3.tabs, HOME_TAB.id, folderTab);
+    assert.deepEqual(s4.tabs.map((t) => t.id), ["home", "home-1", "text-1", "folder-1"]);
+    assert.equal(s4.activeId, "folder-1");
+
+    // Closing an extra home tab succeeds and selects neighbor; closing pinned Home is a no-op
+    const s5 = closeTabInList(s4.tabs, "home-1", "home-1");
+    assert.deepEqual(s5.tabs.map((t) => t.id), ["home", "text-1", "folder-1"]);
+    assert.equal(s5.activeId, "home");
+
+    const s6 = closeTabInList(s5.tabs, "home", "home");
+    assert.deepEqual(s6.tabs.map((t) => t.id), ["home", "text-1", "folder-1"]);
   });
 });

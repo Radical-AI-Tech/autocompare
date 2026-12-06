@@ -3,6 +3,7 @@ import type React from "react";
 import type { SessionKind, V2Tab, V2ViewCommands } from "../types";
 import { loadKeymapPreset, resolveKeymapAction } from "../utils/keymap";
 import type { KeymapPreset } from "../utils/keymap";
+import { isClosableTab } from "../utils/tabModel";
 
 function isEditableTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -96,7 +97,7 @@ export function useV2Shortcuts({
         onOpenSettings();
         return;
       }
-      if (mod && key === "w" && activeTabRef.current.kind !== "home") {
+      if (mod && key === "w" && isClosableTab(activeTabRef.current)) {
         e.preventDefault();
         closeTab(activeTabRef.current.id);
         return;

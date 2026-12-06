@@ -11,15 +11,15 @@ import {
   saveLastSessionSnapshot,
 } from "../utils/sessionPrefs";
 
-export { inferDropKind };
+import {
+  HOME_TAB,
+  closeTabInList,
+  createHomeTab,
+  isClosableTab,
+  openTabInList,
+} from "../utils/tabModel";
 
-export const HOME_TAB: V2Tab = {
-  id: "home",
-  kind: "home",
-  title: "Home",
-  leftPath: "",
-  rightPath: "",
-};
+export { HOME_TAB, inferDropKind, isClosableTab };
 
 export interface UseTabsOptions {
   readonly onResetCommands: () => void;
@@ -104,10 +104,19 @@ export function useTabs({ onResetCommands }: UseTabsOptions) {
     }
   }, [activeTab.kind, activeTab.leftPath, activeTab.rightPath, activeTab.title]);
 
+  const openNewHomeTab = useCallback((): void => {
+    const id = `home-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const next = createHomeTab(id);
+    const curActiveId = activeTabRef.current.id;
+    setTabs((prev) => openTabInList(prev, curActiveId, next).tabs);
+    setActiveId(id);
+    onResetCommands();
+  }, [onResetCommands]);
+
   const openSession = useCallback(
     (kind: SessionKind, left = "", right = "", customTitle?: string): void => {
       if (kind === "home") {
-        setActiveId("home");
+        setActiveId(HOME_TAB.id);
         return;
       }
       const id = `${kind}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -127,7 +136,8 @@ export function useTabs({ onResetCommands }: UseTabsOptions) {
         rightPath: right,
         dirty: false,
       };
-      setTabs((prev) => [...prev, next]);
+      const curActiveId = activeTabRef.current.id;
+      setTabs((prev) => openTabInList(prev, curActiveId, next).tabs);
       setActiveId(id);
       onResetCommands();
     },
@@ -137,18 +147,17 @@ export function useTabs({ onResetCommands }: UseTabsOptions) {
   const closeTab = useCallback(
     (id: string, e?: React.MouseEvent): void => {
       e?.stopPropagation();
-      if (id === "home") return;
+      if (id === HOME_TAB.id) return;
+      const curActiveId = activeTabRef.current.id;
       setTabs((prev) => {
-        const idx = prev.findIndex((t) => t.id === id);
-        const next = prev.filter((t) => t.id !== id);
-        if (activeId === id) {
-          const fallback = next[Math.max(0, idx - 1)] ?? HOME_TAB;
-          setActiveId(fallback.id);
+        const res = closeTabInList(prev, curActiveId, id);
+        if (res.activeId !== curActiveId) {
+          setActiveId(res.activeId);
         }
-        return next;
+        return res.tabs;
       });
     },
-    [activeId],
+    [],
   );
 
   const updateActivePaths = useCallback(
@@ -243,6 +252,7 @@ export function useTabs({ onResetCommands }: UseTabsOptions) {
     activeTabRef,
     saveToast,
     showToast,
+    openNewHomeTab,
     openSession,
     closeTab,
     updateActivePaths,

@@ -3,7 +3,7 @@ import { CircleHelp, Command, Download, Home, Moon, Plus, Settings, Sun, X } fro
 import type { PaletteCommand } from "./components/V2CommandPalette";
 import V2MenuBar from "./components/V2MenuBar";
 import V2Toolbar from "./components/V2Toolbar";
-import { useTabs } from "./hooks/useTabs";
+import { isClosableTab, useTabs } from "./hooks/useTabs";
 import { useV2Shortcuts } from "./hooks/useV2Shortcuts";
 import V2Home from "./views/V2Home";
 import { invoke } from "../ipc/client";
@@ -154,6 +154,7 @@ export default function V2App(): React.JSX.Element {
     activeTabRef,
     saveToast,
     showToast,
+    openNewHomeTab,
     openSession,
     closeTab,
     updateActivePaths,
@@ -341,7 +342,7 @@ export default function V2App(): React.JSX.Element {
           setSessionManagerOpen(true);
           break;
         case "tab_close":
-          if (cur.kind !== "home") requestCloseTab(cur.id);
+          if (isClosableTab(cur)) requestCloseTab(cur.id);
           break;
         case "session_save":
           if (cur.kind !== "home") void handleSaveWorkspaceSession();
@@ -646,7 +647,7 @@ export default function V2App(): React.JSX.Element {
           <div role="tablist" aria-label="Open comparison tabs" className="contents">
             {tabs.map((tab, idx) => {
               const isActive = tab.id === activeTab.id;
-              const hasClose = tab.kind !== "home";
+              const hasClose = isClosableTab(tab);
               return (
                 <button
                   key={tab.id}
@@ -681,7 +682,7 @@ export default function V2App(): React.JSX.Element {
             })}
           </div>
           {tabs.map((tab, idx) => {
-            if (tab.kind === "home") return null;
+            if (!isClosableTab(tab)) return null;
             const isActive = tab.id === activeTab.id;
             return (
               <button
@@ -703,10 +704,11 @@ export default function V2App(): React.JSX.Element {
 
           <button
             type="button"
-            title="New comparison session"
+            data-testid="v2/new-tab"
+            title="New tab"
             aria-label="New tab"
             style={{ order: tabs.length * 2 + 2 }}
-            onClick={openNewSession}
+            onClick={openNewHomeTab}
             className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[var(--v2-fg-secondary)] transition-colors hover:bg-[var(--v2-surface-subtle)] hover:text-[var(--v2-fg)]"
           >
             <Plus size={14} strokeWidth={2} />
@@ -822,12 +824,13 @@ export default function V2App(): React.JSX.Element {
           <Suspense fallback={<ViewLoadingFallback />}>
             {activeTab.kind === "home" ? (
               <V2Home
+                key={activeTab.id}
                 demoMode={demoMode}
                 onNewSession={openSession}
                 onOpenSessionManager={() => setSessionManagerOpen(true)}
                 onOpenNewSessionModal={openNewSession}
                 onOpenCommandPalette={togglePalette}
-                openComparisonsCount={Math.max(0, tabs.length - 1)}
+                openComparisonsCount={tabs.filter((t) => t.kind !== "home").length}
                 refreshSignal={sessionRefresh}
               />
             ) : (() => {
