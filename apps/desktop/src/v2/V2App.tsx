@@ -174,9 +174,11 @@ export default function V2App(): React.JSX.Element {
   }, [layoutDensity]);
 
   useEffect(() => {
-    void hydratePrefsFromBackend().then(() => {
-      setDemoMode(loadDemoModePref());
-    });
+    void hydratePrefsFromBackend()
+      .then(() => {
+        setDemoMode(loadDemoModePref());
+      })
+      .catch(() => undefined);
     void syncGrammarPresetsFromBackend()
       .then(() => settingsGet())
       .then((s) => {
@@ -228,30 +230,44 @@ export default function V2App(): React.JSX.Element {
 
   const handleExportSettings = useCallback(() => {
     void (async () => {
-      let grammarPresetName: string | undefined;
-      let grammarPresets = undefined;
       try {
-        const s = await settingsGet();
-        grammarPresetName = s.grammar_preset_name;
-        grammarPresets = s.grammar_presets;
-      } catch {
-        // Continue with formats & profiles if settings store is unreachable
+        let grammarPresetName: string | undefined;
+        let grammarPresets = undefined;
+        try {
+          const s = await settingsGet();
+          grammarPresetName = s.grammar_preset_name;
+          grammarPresets = s.grammar_presets;
+        } catch {
+          // Continue with formats & profiles if settings store is unreachable
+        }
+        const formats = grammarPresets
+          ? syncFormatsWithCustomGrammars(loadFileFormats(), grammarPresets)
+          : loadFileFormats();
+        const json = exportSettingsBundleJson(formats, loadVfsProfiles(), {
+          grammarPresetName,
+          grammarPresets,
+        });
+        const blob = new Blob([json], { type: "application/json" });
+        const url = URL.createObjectURL(blob);
+        try {
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = "autocompare-settings.json";
+          a.click();
+        } finally {
+          setTimeout(() => {
+            try {
+              URL.revokeObjectURL(url);
+            } catch {
+              // Best-effort object URL revocation
+            }
+          }, 1000);
+        }
+        showToast("Exported autocompare-settings.json", 2200);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        showToast(`Failed to export settings: ${msg}`, 2600);
       }
-      const formats = grammarPresets
-        ? syncFormatsWithCustomGrammars(loadFileFormats(), grammarPresets)
-        : loadFileFormats();
-      const json = exportSettingsBundleJson(formats, loadVfsProfiles(), {
-        grammarPresetName,
-        grammarPresets,
-      });
-      const blob = new Blob([json], { type: "application/json" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = "autocompare-settings.json";
-      a.click();
-      URL.revokeObjectURL(url);
-      showToast("Exported autocompare-settings.json", 2200);
     })();
   }, [showToast]);
 
@@ -573,44 +589,50 @@ export default function V2App(): React.JSX.Element {
         onChange={(e) => {
           const file = e.target.files?.[0];
           if (!file) return;
-          void file.text().then(async (text) => {
-            const parsed = parseSettingsBundleJson(text);
-            if (!parsed) {
-              showToast("Invalid settings bundle JSON", 2400);
-              return;
+          void (async () => {
+            try {
+              const text = await file.text();
+              const parsed = parseSettingsBundleJson(text);
+              if (!parsed) {
+                showToast("Invalid settings bundle JSON", 2400);
+                return;
+              }
+              const syncedFormats = parsed.grammarPresets
+                ? syncFormatsWithCustomGrammars(parsed.fileFormats, parsed.grammarPresets)
+                : parsed.fileFormats;
+              saveFileFormats(syncedFormats);
+              saveVfsProfiles(parsed.vfsProfiles);
+              void formatSaveConfig(exportFormatsToToml(syncedFormats)).catch(() => undefined);
+              if (parsed.grammarPresets !== undefined || parsed.grammarPresetName !== undefined) {
+                const patch: Record<string, unknown> = {};
+                if (parsed.grammarPresetName !== undefined) {
+                  patch.grammar_preset_name = parsed.grammarPresetName;
+                }
+                if (parsed.grammarPresets !== undefined) {
+                  patch.grammar_presets = parsed.grammarPresets;
+                  hydrateClientGrammarFromSettings({
+                    grammar_presets: parsed.grammarPresets,
+                  });
+                }
+                try {
+                  const updated = await settingsSet(patch);
+                  hydrateClientGrammarFromSettings(updated);
+                } catch {
+                  // Client registry already hydrated above
+                }
+              }
+              const grammarSuffix = parsed.grammarPresets
+                ? `, ${parsed.grammarPresets.length} grammars`
+                : "";
+              showToast(
+                `Imported ${syncedFormats.length} formats, ${parsed.vfsProfiles.length} profiles${grammarSuffix}`,
+                2400,
+              );
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              showToast(`Failed to import settings: ${msg}`, 2600);
             }
-            const syncedFormats = parsed.grammarPresets
-              ? syncFormatsWithCustomGrammars(parsed.fileFormats, parsed.grammarPresets)
-              : parsed.fileFormats;
-            saveFileFormats(syncedFormats);
-            saveVfsProfiles(parsed.vfsProfiles);
-            void formatSaveConfig(exportFormatsToToml(syncedFormats)).catch(() => undefined);
-            if (parsed.grammarPresets !== undefined || parsed.grammarPresetName !== undefined) {
-              const patch: Record<string, unknown> = {};
-              if (parsed.grammarPresetName !== undefined) {
-                patch.grammar_preset_name = parsed.grammarPresetName;
-              }
-              if (parsed.grammarPresets !== undefined) {
-                patch.grammar_presets = parsed.grammarPresets;
-                hydrateClientGrammarFromSettings({
-                  grammar_presets: parsed.grammarPresets,
-                });
-              }
-              try {
-                const updated = await settingsSet(patch);
-                hydrateClientGrammarFromSettings(updated);
-              } catch {
-                // Client registry already hydrated above
-              }
-            }
-            const grammarSuffix = parsed.grammarPresets
-              ? `, ${parsed.grammarPresets.length} grammars`
-              : "";
-            showToast(
-              `Imported ${syncedFormats.length} formats, ${parsed.vfsProfiles.length} profiles${grammarSuffix}`,
-              2400,
-            );
-          });
+          })();
           e.target.value = "";
         }}
       />

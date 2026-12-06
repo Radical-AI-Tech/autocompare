@@ -290,6 +290,53 @@ pub fn save_formats_toml_file(
     Ok(parsed.rules().len())
 }
 
+/// `(program, args)` of every `kind = "external"` rule in `reg`.
+fn external_commands(reg: &FormatConverterRegistry) -> Vec<(&str, &[String])> {
+    reg.rules()
+        .iter()
+        .filter_map(|rule| match &rule.transform {
+            FormatTransform::ExternalCommand { program, args, .. } => {
+                Some((program.as_str(), args.as_slice()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Guard for callers reachable from a browser (the `autocompare web` HTTP RPC
+/// server): letting them introduce `kind = "external"` rules would turn any
+/// cross-site request or script injection into native command execution. New
+/// external converters must be authored in the desktop app or by editing the TOML
+/// on disk; rules already present verbatim in `config_path` are preserved.
+///
+/// # Errors
+///
+/// Returns a human-readable error if `toml_text` is invalid or adds an external
+/// converter that `config_path` does not already contain.
+pub fn ensure_no_new_external_converters(
+    config_path: &std::path::Path,
+    toml_text: &str,
+) -> Result<(), String> {
+    let incoming = FormatConverterRegistry::from_toml(toml_text).map_err(|e| e.to_string())?;
+    let incoming_cmds = external_commands(&incoming);
+    if incoming_cmds.is_empty() {
+        return Ok(());
+    }
+    let existing = std::fs::read_to_string(config_path)
+        .ok()
+        .and_then(|text| FormatConverterRegistry::from_toml(&text).ok())
+        .unwrap_or_default();
+    let allowed = external_commands(&existing);
+    if let Some((program, _)) = incoming_cmds.iter().find(|cmd| !allowed.contains(cmd)) {
+        return Err(format!(
+            "external converter '{program}' cannot be added from the web UI; \
+             add it in the desktop app or edit '{}' on disk",
+            config_path.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Builds a [`FormatPluginRegistry`] cloned from `base` and overlays any existing
 /// `autocompare.formats.toml` files in `paths` in ascending precedence order.
 #[must_use]
@@ -579,62 +626,114 @@ fn normalize_eol(input: &[u8], strip_trailing_whitespace: bool) -> Vec<u8> {
     out.into_bytes()
 }
 
+/// Wall-clock limit for one external converter invocation.
+const CONVERTER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 fn run_external_converter(
     program: &str,
     args: &[String],
     input: &[u8],
     max_output_bytes: usize,
 ) -> Result<Vec<u8>, FormatConvertError> {
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Instant;
+
     let cap = max_output_bytes.min(MAX_CONVERTER_OUTPUT_BYTES);
+    let io_err = |e: std::io::Error| FormatConvertError::ProcessSpawn {
+        program: program.to_string(),
+        message: e.to_string(),
+    };
+    let deadline = Instant::now() + CONVERTER_TIMEOUT;
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| FormatConvertError::ProcessSpawn {
-            program: program.to_string(),
-            message: e.to_string(),
-        })?;
+        .map_err(io_err)?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(input)
-            .map_err(|e| FormatConvertError::ProcessSpawn {
-                program: program.to_string(),
-                message: e.to_string(),
-            })?;
-    }
+    // Feed stdin, drain stderr and read stdout concurrently: writing all of stdin
+    // before reading stdout deadlocks once a streaming converter fills its pipe.
+    let stdin_writer = child.stdin.take().map(|mut stdin| {
+        let data = input.to_vec();
+        thread::spawn(move || {
+            let _ = stdin.write_all(&data);
+        })
+    });
+    let stderr_reader = child.stderr.take().map(|mut stderr| {
+        thread::spawn(move || {
+            let mut kept = Vec::new();
+            let _ = (&mut stderr).take(4096).read_to_end(&mut kept);
+            let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+            kept
+        })
+    });
+    let (tx, rx) = mpsc::channel();
+    let limit_plus_one = u64::try_from(cap).unwrap_or(u64::MAX).saturating_add(1);
+    let stdout_reader = child.stdout.take().map(|stdout| {
+        thread::spawn(move || {
+            let mut out = Vec::new();
+            let res = stdout
+                .take(limit_plus_one)
+                .read_to_end(&mut out)
+                .map(|_| out);
+            let _ = tx.send(res);
+        })
+    });
 
-    let mut out = Vec::new();
-    if let Some(stdout) = child.stdout.take() {
-        let limit_plus_one = (cap as u64).saturating_add(1);
-        stdout
-            .take(limit_plus_one)
-            .read_to_end(&mut out)
-            .map_err(|e| FormatConvertError::ProcessSpawn {
-                program: program.to_string(),
-                message: e.to_string(),
-            })?;
-        if out.len() > cap {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(FormatConvertError::OutputTooLarge {
-                limit: cap,
-                actual: out.len(),
-            });
-        }
-    }
-
-    let mut stderr_buf = Vec::new();
-    if let Some(stderr) = child.stderr.take() {
-        let _ = stderr.take(4096).read_to_end(&mut stderr_buf);
-    }
-
-    let status = child.wait().map_err(|e| FormatConvertError::ProcessSpawn {
+    let kill = |child: &mut std::process::Child| {
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+    let timed_out = |program: &str| FormatConvertError::ProcessFailed {
         program: program.to_string(),
-        message: e.to_string(),
-    })?;
+        code: None,
+        stderr: format!("timed out after {}s", CONVERTER_TIMEOUT.as_secs()),
+    };
+
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let out = match rx.recv_timeout(remaining) {
+        Ok(Ok(out)) => out,
+        Ok(Err(e)) => {
+            kill(&mut child);
+            return Err(io_err(e));
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            kill(&mut child);
+            return Err(timed_out(program));
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => Vec::new(),
+    };
+    if out.len() > cap {
+        kill(&mut child);
+        return Err(FormatConvertError::OutputTooLarge {
+            limit: cap,
+            actual: out.len(),
+        });
+    }
+
+    // stdout reached EOF; give the process the rest of the budget to exit.
+    let status = loop {
+        match child.try_wait().map_err(io_err)? {
+            Some(status) => break status,
+            None if Instant::now() >= deadline => {
+                kill(&mut child);
+                return Err(timed_out(program));
+            }
+            None => thread::sleep(std::time::Duration::from_millis(5)),
+        }
+    };
+
+    if let Some(h) = stdout_reader {
+        let _ = h.join();
+    }
+    if let Some(h) = stdin_writer {
+        let _ = h.join();
+    }
+    let stderr_buf = stderr_reader
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
 
     if !status.success() {
         return Err(FormatConvertError::ProcessFailed {
@@ -1001,6 +1100,28 @@ strip_trailing_whitespace = true
             .expect("matched ini");
         assert_eq!(out, b"host = localhost\n");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn web_guard_blocks_new_external_converters_but_keeps_existing_ones() {
+        let dir = std::env::temp_dir().join(format!("ac-extguard-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("autocompare.formats.toml");
+        let _ = std::fs::remove_file(&path);
+        let safe =
+            "[[format]]\nname = \"JSON\"\nextensions = [\"json\"]\nkind = \"canonical_json\"\n";
+        let ext = "[[format]]\nname = \"PDF\"\nextensions = [\"pdf\"]\nkind = \"external\"\nprogram = \"/bin/sh\"\nargs = [\"-c\", \"id\"]\n";
+
+        assert!(ensure_no_new_external_converters(&path, safe).is_ok());
+        let err = ensure_no_new_external_converters(&path, ext).unwrap_err();
+        assert!(err.contains("cannot be added from the web UI"), "{err}");
+
+        std::fs::write(&path, ext).unwrap();
+        let combined = format!("{safe}\n{ext}");
+        assert!(ensure_no_new_external_converters(&path, &combined).is_ok());
+        let changed = ext.replace("\"id\"", "\"rm -rf ~\"");
+        assert!(ensure_no_new_external_converters(&path, &changed).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

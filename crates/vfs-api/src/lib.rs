@@ -134,8 +134,9 @@ impl VfsPath {
     ///
     /// # Errors
     ///
-    /// Returns [`VfsError::InvalidPath`] if the path contains null bytes
-    /// or parent-traversal components (`..`).
+    /// Returns [`VfsError::InvalidPath`] if the path contains null bytes,
+    /// parent-traversal components (`..`), or colons (`:`, e.g. Windows
+    /// drive-relative prefixes like `C:foo`).
     pub fn new(raw: impl AsRef<str>) -> Result<Self> {
         let s = raw.as_ref();
         if s.contains('\0') {
@@ -152,6 +153,11 @@ impl VfsPath {
             if trimmed == ".." {
                 return Err(VfsError::InvalidPath(
                     "parent directory traversal '..' forbidden in VfsPath".to_string(),
+                ));
+            }
+            if trimmed.contains(':') {
+                return Err(VfsError::InvalidPath(
+                    "colon ':' forbidden in VfsPath component".to_string(),
                 ));
             }
             parts.push(trimmed.to_string());
@@ -257,6 +263,7 @@ impl VfsPath {
             || name.contains('/')
             || name.contains('\\')
             || name.contains('\0')
+            || name.contains(':')
             || name == ".."
             || name == "."
         {
@@ -1487,6 +1494,29 @@ mod tests {
         let clean = VfsPath::new("\\src//lib.rs").expect("valid path");
         assert_eq!(clean.as_str(), "src/lib.rs");
         assert_eq!(clean.extension(), Some("rs"));
+    }
+
+    #[test]
+    fn vfs_path_rejects_colon_components() {
+        for raw in [
+            "C:foo",
+            "C:\\Windows\\System32",
+            "C:/temp/evil.txt",
+            "sub/D:relative.txt",
+            "notes.txt:Zone.Identifier",
+        ] {
+            let err = VfsPath::new(raw).expect_err("colon component must be rejected");
+            assert!(
+                matches!(err, VfsError::InvalidPath(_)),
+                "unexpected error for {raw:?}: {err}"
+            );
+        }
+
+        let valid = VfsPath::new("sub/file.txt").expect("valid path");
+        assert!(matches!(
+            valid.with_file_name("C:evil.txt"),
+            Err(VfsError::InvalidPath(_))
+        ));
     }
 
     #[test]

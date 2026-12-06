@@ -34,7 +34,7 @@ autocompare-store-redb = { version = "1.0.0", path = "../../../crates/store-redb
 autocompare-vfs = { version = "1.0.0", path = "../../../crates/vfs" }
 autocompare-vfs-api = { version = "1.0.0", path = "../../../crates/vfs-api" }
 dirs = "7"
-tauri = { version = "2", features = ["macos-private-api"] }
+tauri = { version = "2", features = [] }
 tauri-plugin-dialog = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1" }

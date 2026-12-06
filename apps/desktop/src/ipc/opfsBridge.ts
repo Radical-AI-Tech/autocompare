@@ -130,14 +130,25 @@ export function getBrowserOpfsBridge(): Promise<OpfsBridgeClient | null> {
   }
 
   singletonPromise = (async (): Promise<OpfsBridgeClient | null> => {
+    let worker: Worker | null = null;
+    let client: OpfsBridgeClient | null = null;
     try {
-      const worker = new Worker(new URL("./opfsStoreWorker.ts", import.meta.url), {
+      worker = new Worker(new URL("./opfsStoreWorker.ts", import.meta.url), {
         type: "module",
       });
-      const client = createOpfsBridgeClient(worker as unknown as MessageEndpointLike, 5000);
+      client = createOpfsBridgeClient(worker as unknown as MessageEndpointLike, 5000);
       await client.ping();
       return client;
     } catch {
+      try {
+        if (client !== null) {
+          client.dispose();
+        } else {
+          worker?.terminate();
+        }
+      } catch {
+        // Best-effort worker cleanup before fallback
+      }
       return null;
     }
   })();

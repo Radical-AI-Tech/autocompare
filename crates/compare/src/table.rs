@@ -16,8 +16,7 @@ use autocompare_diff::{
 use autocompare_vfs::{VfsPluginRegistry, default_vfs_plugin_registry};
 
 use crate::{
-    Error, MAX_VFS_TEXT_FILE_BYTES, Result, TableComparison, TableOptions,
-    read_vfs_or_local_file_bytes,
+    MAX_VFS_TEXT_FILE_BYTES, Result, TableComparison, TableOptions, read_vfs_or_local_file_bytes,
 };
 
 /// Reads and parses one delimited file: bytes in, lenient UTF-8
@@ -29,20 +28,11 @@ fn load_table(path: &Path, opts: &TableOptions) -> Result<Table> {
     if vfs.is_virtual_or_scoped_uri(&path_str) {
         return load_table_uri(&vfs, &path_str, opts);
     }
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(Error::Missing {
-                path: path.display().to_string(),
-            });
-        }
-        Err(e) => {
-            return Err(Error::Io {
-                path: path.display().to_string(),
-                source: e,
-            });
-        }
-    };
+    let bytes = crate::text::read_local_file_capped(
+        path,
+        MAX_VFS_TEXT_FILE_BYTES,
+        "file exceeds maximum text stream size limit",
+    )?;
     let text = String::from_utf8_lossy(&bytes);
     Ok(parse_delimited(&text, opts.delimiter, opts.header))
 }

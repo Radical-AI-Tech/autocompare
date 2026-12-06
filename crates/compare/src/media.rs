@@ -20,19 +20,15 @@ pub(crate) fn compare_audio_files(left: &Path, right: &Path) -> Result<AudioComp
     compare_audio_files_with_tolerance(left, right, &AudioTolerance::default())
 }
 
-/// Reads a file's bytes; a missing path is [`Error::Missing`], any
+/// Reads a file's bytes up to [`MAX_VFS_TEXT_FILE_BYTES`]; a missing path is
+/// [`Error::Missing`], oversized files are [`Error::Unsupported`], and any
 /// other failure is [`Error::Io`].
 fn read_bytes(path: &Path) -> Result<Vec<u8>> {
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(bytes),
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => Err(Error::Missing {
-            path: path.display().to_string(),
-        }),
-        Err(source) => Err(Error::Io {
-            path: path.display().to_string(),
-            source,
-        }),
-    }
+    crate::text::read_local_file_capped(
+        path,
+        MAX_VFS_TEXT_FILE_BYTES,
+        "file exceeds maximum text stream size limit",
+    )
 }
 
 /// Decodes one side's audio bytes; undecodable content is

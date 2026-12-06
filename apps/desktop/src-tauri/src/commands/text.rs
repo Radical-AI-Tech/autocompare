@@ -1857,8 +1857,16 @@ pub fn text_save_side_in(
     if lines.len() as u64 != expected {
         return Err("cached text session is inconsistent".to_string());
     }
-    let content = lines.join("\n");
-    std::fs::write(&disk_target, &content).map_err(|e| format!("writing {path} failed: {e}"))?;
+    // Preserve the replaced file's EOL style, trailing newline and encoding, and
+    // replace it atomically so a crash or full disk never leaves a torn file.
+    let style = super::text_save::detect_style_on_disk(
+        &disk_target,
+        cached.opts.encoding.as_deref(),
+        MAX_VFS_TEXT_FILE_BYTES,
+    )?;
+    let content = super::text_save::render_for_disk(&lines, style)?;
+    autocompare_sessions::write_file_atomic(&disk_target, &content)
+        .map_err(|e| format!("writing {path} failed: {e}"))?;
     Ok(SavedSide {
         session,
         side: which,
@@ -1876,6 +1884,14 @@ pub fn text_save_side(
     side: String,
     path: String,
 ) -> Result<SavedSide, String> {
+    // Never overwrite a source file with the canonicalized output of a format converter.
+    let cached = stored(&session)?;
+    if cached.opts.convert_formats && state.formats().descriptor_for_path(path.trim()).is_some() {
+        return Err(format!(
+            "'{}' is shown through a format converter; turn off format conversion before saving",
+            path.trim()
+        ));
+    }
     text_save_side_in(state.vfs(), session, side, path)
 }
 

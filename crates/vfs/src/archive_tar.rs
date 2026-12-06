@@ -2,9 +2,9 @@
 
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::io::{self, Cursor, Read, Write};
+use std::io::{Cursor, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
@@ -12,9 +12,10 @@ use std::time::{Duration, UNIX_EPOCH};
 use flate2::read::GzDecoder;
 use tar::Archive;
 
-use crate::error::VfsError;
+use crate::error::{VfsError, read_capped_with, read_local_file_capped};
 use crate::path::VfsPath;
 use crate::trait_def::{Vfs, VfsEntry, VfsMeta, WalkOptions};
+use crate::{MAX_ARCHIVE_ENTRY_BYTES, MAX_ARCHIVE_TOTAL_BYTES};
 
 pub use crate::archive_zip::ArchiveFs;
 
@@ -37,14 +38,11 @@ impl TarGzFs {
     ///
     /// # Errors
     ///
-    /// Returns [`VfsError::NotFound`] if missing, or [`VfsError::CorruptedArchive`]
+    /// Returns [`VfsError::NotFound`] if missing, [`VfsError::FileTooLarge`] if larger
+    /// than [`MAX_ARCHIVE_TOTAL_BYTES`], or [`VfsError::CorruptedArchive`]
     /// if archive parsing fails.
     pub fn open_file(path: impl AsRef<Path>) -> Result<Self, VfsError> {
-        let bytes = fs::read(path.as_ref()).map_err(|err| match err.kind() {
-            io::ErrorKind::NotFound => VfsError::NotFound(VfsPath::root()),
-            io::ErrorKind::PermissionDenied => VfsError::PermissionDenied(VfsPath::root()),
-            _ => VfsError::Io(err),
-        })?;
+        let bytes = read_local_file_capped(path.as_ref(), MAX_ARCHIVE_TOTAL_BYTES)?;
         Self::from_bytes(&bytes)
     }
 
@@ -54,26 +52,44 @@ impl TarGzFs {
     ///
     /// # Errors
     ///
-    /// Returns [`VfsError::CorruptedArchive`] if decompression or tar reading fails.
+    /// Returns [`VfsError::FileTooLarge`] if decompressed archive or entry bounds are exceeded,
+    /// or [`VfsError::CorruptedArchive`] if decompression or tar reading fails.
     pub fn from_bytes(raw_bytes: &[u8]) -> Result<Self, VfsError> {
+        Self::from_bytes_with_limits(raw_bytes, MAX_ARCHIVE_ENTRY_BYTES, MAX_ARCHIVE_TOTAL_BYTES)
+    }
+
+    pub(crate) fn from_bytes_with_limits(
+        raw_bytes: &[u8],
+        max_entry_bytes: u64,
+        max_total_bytes: u64,
+    ) -> Result<Self, VfsError> {
         let is_gzip = raw_bytes.first() == Some(&0x1F) && raw_bytes.get(1) == Some(&0x8B);
 
-        let decompressed = if is_gzip {
-            let mut decoder = GzDecoder::new(raw_bytes);
-            let mut buffer = Vec::new();
-            decoder
-                .read_to_end(&mut buffer)
-                .map_err(|e| VfsError::CorruptedArchive(e.to_string()))?;
-            buffer
+        let decompressed: Cow<'_, [u8]> = if is_gzip {
+            let buffer = read_capped_with(
+                GzDecoder::new(raw_bytes),
+                &VfsPath::root(),
+                max_total_bytes,
+                |e| VfsError::CorruptedArchive(e.to_string()),
+            )?;
+            Cow::Owned(buffer)
         } else {
-            raw_bytes.to_vec()
+            if (raw_bytes.len() as u64) > max_total_bytes {
+                return Err(VfsError::FileTooLarge {
+                    path: VfsPath::root(),
+                    max_bytes: max_total_bytes,
+                    actual: raw_bytes.len() as u64,
+                });
+            }
+            Cow::Borrowed(raw_bytes)
         };
 
-        let mut archive = Archive::new(Cursor::new(decompressed));
+        let mut archive = Archive::new(Cursor::new(decompressed.as_ref()));
         let mut entries = BTreeMap::new();
         let mut dir_children: BTreeMap<VfsPath, Vec<VfsEntry>> = BTreeMap::new();
         let mut known_dirs = BTreeSet::new();
         known_dirs.insert(VfsPath::root());
+        let mut total_entry_bytes = 0_u64;
 
         let archive_entries = archive
             .entries()
@@ -135,16 +151,30 @@ impl TarGzFs {
             let readonly = entry.header().mode().ok().is_some_and(|m| (m & 0o222) == 0);
 
             let content = if is_file {
+                if len > max_entry_bytes {
+                    return Err(VfsError::FileTooLarge {
+                        path: path.clone(),
+                        max_bytes: max_entry_bytes,
+                        actual: len,
+                    });
+                }
                 // No pre-allocation from the untrusted tar header size.
-                let mut data = Vec::new();
-                entry
-                    .read_to_end(&mut data)
-                    .map_err(|e| VfsError::CorruptedArchive(e.to_string()))?;
+                let data = read_capped_with(&mut entry, &path, max_entry_bytes, |e| {
+                    VfsError::CorruptedArchive(e.to_string())
+                })?;
                 if (data.len() as u64) != len {
                     return Err(VfsError::CorruptedArchive(format!(
                         "truncated tar entry for {path_str}: expected {len} bytes, got {}",
                         data.len()
                     )));
+                }
+                total_entry_bytes = total_entry_bytes.saturating_add(data.len() as u64);
+                if total_entry_bytes > max_total_bytes {
+                    return Err(VfsError::FileTooLarge {
+                        path: path.clone(),
+                        max_bytes: max_total_bytes,
+                        actual: total_entry_bytes,
+                    });
                 }
                 Some(Arc::new(data))
             } else {
@@ -449,6 +479,7 @@ pub fn create_tar_from_vfs(
     let walked = vfs.walk(root, options)?;
     let mut builder = tar::Builder::new(Vec::new());
 
+    let mut total_bytes = 0_u64;
     for entry in &walked {
         if entry.meta.is_symlink {
             continue;
@@ -457,7 +488,15 @@ pub fn create_tar_from_vfs(
         if entry.meta.is_dir {
             append_dir_entry(&mut builder, &rel)?;
         } else if entry.meta.is_file {
-            let bytes = vfs.read_all(&entry.path, u64::MAX)?;
+            let bytes = vfs.read_all(&entry.path, MAX_ARCHIVE_ENTRY_BYTES)?;
+            total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+            if total_bytes > MAX_ARCHIVE_TOTAL_BYTES {
+                return Err(VfsError::FileTooLarge {
+                    path: entry.path.clone(),
+                    max_bytes: MAX_ARCHIVE_TOTAL_BYTES,
+                    actual: total_bytes,
+                });
+            }
             append_bytes_entry(&mut builder, &rel, &bytes)?;
         }
     }
@@ -533,5 +572,26 @@ fn relative_archive_path(path: &VfsPath, root: &VfsPath) -> Result<String, VfsEr
             .file_name()
             .map(ToString::to_string)
             .ok_or_else(|| VfsError::InvalidPath(format!("cannot archive path: {path}"))),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_bytes_with_limits_rejects_gzip_decompression_over_total_cap() {
+        let path = VfsPath::new("big.txt").unwrap();
+        let gz = create_tar_gz_archive(&[(&path, vec![b'x'; 2048].as_slice())]).unwrap();
+        let err = TarGzFs::from_bytes_with_limits(&gz, 4096, 1024).unwrap_err();
+        assert!(matches!(
+            err,
+            VfsError::FileTooLarge {
+                max_bytes: 1024,
+                actual: 1025,
+                ..
+            }
+        ));
     }
 }

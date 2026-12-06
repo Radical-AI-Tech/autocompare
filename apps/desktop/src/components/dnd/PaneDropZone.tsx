@@ -380,7 +380,7 @@ export function useTauriPaneDrop(
       try {
         const { getCurrentWebview } = await import("@tauri-apps/api/webview");
         if (cancelled) return;
-        unlisten = await getCurrentWebview().onDragDropEvent((event) => {
+        const fn = await getCurrentWebview().onDragDropEvent((event) => {
           try {
             if (event.payload.type !== "drop") return;
             const payload = event.payload as unknown as {
@@ -433,6 +433,15 @@ export function useTauriPaneDrop(
             // A malformed shell payload must never break the workspace.
           }
         });
+        if (cancelled) {
+          try {
+            fn();
+          } catch {
+            // Best-effort detach.
+          }
+        } else {
+          unlisten = fn;
+        }
       } catch {
         // Browser / mock: HTML5 handlers cover drops.
       }
@@ -490,7 +499,7 @@ export function useTauriPathBarDrop(
       try {
         const { getCurrentWebview } = await import("@tauri-apps/api/webview");
         if (cancelled) return;
-        unlisten = await getCurrentWebview().onDragDropEvent((event) => {
+        const fn = await getCurrentWebview().onDragDropEvent((event) => {
           try {
             if (event.payload.type !== "drop") return;
             const payload = event.payload as unknown as {
@@ -530,6 +539,15 @@ export function useTauriPathBarDrop(
             // A malformed shell payload must never break the workspace.
           }
         });
+        if (cancelled) {
+          try {
+            fn();
+          } catch {
+            // Best-effort detach.
+          }
+        } else {
+          unlisten = fn;
+        }
       } catch {
         // Browser / mock: HTML5 handlers cover drops.
       }

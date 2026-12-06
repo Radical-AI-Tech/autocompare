@@ -286,7 +286,8 @@ pub fn merge_text_apply(
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("creating {} failed: {e}", parent.display()))?;
     }
-    std::fs::write(&out, text).map_err(|e| format!("writing {} failed: {e}", out.display()))?;
+    autocompare_sessions::write_file_atomic(&out, text.as_bytes())
+        .map_err(|e| format!("writing {} failed: {e}", out.display()))?;
 
     Ok(TextMergeApplyReport {
         out_path: out.display().to_string(),

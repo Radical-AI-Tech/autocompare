@@ -18,8 +18,9 @@ use autocompare_compare::{
     AudioTolerance, FolderOptions, PictureOptions, SyncDirection, SyncOptions, TableOptions,
     TextOptions, compare_audio_uris_with_vfs, compare_binary_uris_with_vfs,
     compare_folder_uris_with_vfs, compare_picture_uris_with_vfs, compare_table_uris_with_vfs,
-    compare_text_uris_with_vfs_and_formats, default_comparator_registry, plan_sync,
-    read_vfs_or_local_file_bytes, save_formats_toml_file,
+    compare_text_uris_with_vfs_and_formats, default_comparator_registry,
+    ensure_no_new_external_converters, plan_sync, read_vfs_or_local_file_bytes,
+    save_formats_toml_file,
 };
 use autocompare_diff::{Op, default_grammar_registry};
 use autocompare_format_api::FormatPluginRegistry;
@@ -332,14 +333,9 @@ pub fn dispatch_rpc_with_registries(
         "format_save_config" => {
             let toml = req_toml_str(params)?;
             let data_dir = crate::default_server_data_dir();
-            let target_path = params
-                .get("configPath")
-                .or_else(|| params.get("config_path"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|| crate::default_server_format_config_path(&data_dir));
+            // The target is always the server-owned config file; callers cannot pick a path.
+            let target_path = crate::default_server_format_config_path(&data_dir);
+            ensure_no_new_external_converters(&target_path, toml)?;
             let rules_saved = save_formats_toml_file(&target_path, toml)?;
             let (reloaded, warnings) =
                 crate::reload_server_format_registry(formats, &data_dir, &target_path);
@@ -352,14 +348,8 @@ pub fn dispatch_rpc_with_registries(
         }
         "format_load_config" => {
             let data_dir = crate::default_server_data_dir();
-            let target_path = params
-                .get("configPath")
-                .or_else(|| params.get("config_path"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|| crate::default_server_format_config_path(&data_dir));
+            // The target is always the server-owned config file; callers cannot pick a path.
+            let target_path = crate::default_server_format_config_path(&data_dir);
             let (loaded_opt, mut warnings) =
                 crate::load_server_effective_formats_toml(&data_dir, &target_path);
             let (reloaded, reload_warnings) =

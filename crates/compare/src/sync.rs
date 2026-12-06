@@ -380,23 +380,33 @@ fn require_dir(path: &Path) -> Result<()> {
 
 /// Joins `rel` under `root`, refusing anything that could name a
 /// path outside it: empty, `.` or `..` components, Windows-style
-/// backslash separators, and paths whose join escapes the root (an
-/// absolute `rel` replaces it). The walk only ever produces plain
-/// '/'-separated names, so legitimate steps pass untouched.
+/// backslash separators or drive-prefix `:` components, intermediate
+/// symlinked directories, and paths whose join escapes the root.
+/// The walk only ever produces plain '/'-separated names, so legitimate
+/// steps pass untouched. The final component is left to the caller so
+/// `apply_delete` can still remove a symlink without following it.
 fn under(root: &Path, rel: &str) -> Option<PathBuf> {
     if rel.is_empty() {
         return None;
     }
+    let mut out = root.to_path_buf();
     for component in rel.split('/') {
-        if component.is_empty() || component == "." || component == ".." {
+        if component.is_empty()
+            || component == "."
+            || component == ".."
+            || component.contains('\\')
+            || component.contains(':')
+            || component.contains('\0')
+        {
             return None;
         }
-        if cfg!(windows) && component.contains('\\') {
+        if out != root && std::fs::symlink_metadata(&out).is_ok_and(|m| m.file_type().is_symlink())
+        {
             return None;
         }
+        out.push(component);
     }
-    let joined = root.join(rel);
-    joined.starts_with(root).then_some(joined)
+    out.starts_with(root).then_some(out)
 }
 
 /// Whether `rel` names something strictly inside the directory
@@ -599,81 +609,56 @@ pub fn plan_sync_with_rules_cancellable(
 }
 
 /// Prunes empty subdirectories under `root`, walking bottom-up so nested
-/// empty directory structures are pruned cleanly. Symlinks are never followed
-/// and the `root` directory itself is never removed.
+/// empty directory structures are pruned cleanly without deep call-stack
+/// recursion. Symlinks are never followed and the `root` directory itself
+/// is never removed.
 pub fn prune_empty_directories(root: &Path, cancel: Option<&AtomicBool>) -> Result<usize> {
     require_dir(root)?;
-    let mut pruned_count = 0;
-    prune_empty_dirs_recurse(root, root, cancel, &mut pruned_count)?;
-    Ok(pruned_count)
-}
+    let mut stack: Vec<(PathBuf, bool)> = vec![(root.to_path_buf(), false)];
+    let mut pruned_count: usize = 0;
 
-fn prune_empty_dirs_recurse(
-    root: &Path,
-    current: &Path,
-    cancel: Option<&AtomicBool>,
-    pruned: &mut usize,
-) -> Result<bool> {
-    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-        return Err(Error::Cancelled);
-    }
-    let reader = match std::fs::read_dir(current) {
-        Ok(r) => r,
-        Err(e) => {
-            return Err(Error::Io {
+    while let Some((current, visited)) = stack.pop() {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(Error::Cancelled);
+        }
+        if !visited {
+            let reader = std::fs::read_dir(&current).map_err(|source| Error::Io {
                 path: current.display().to_string(),
-                source: e,
-            });
-        }
-    };
-
-    let mut is_empty = true;
-    for entry in reader {
-        let entry = match entry {
-            Ok(e) => e,
-            Err(e) => {
-                return Err(Error::Io {
+                source,
+            })?;
+            let mut subdirs = Vec::new();
+            let mut has_non_dir = false;
+            for entry in reader {
+                let entry = entry.map_err(|source| Error::Io {
                     path: current.display().to_string(),
-                    source: e,
-                });
-            }
-        };
-        let path = entry.path();
-        let meta = match std::fs::symlink_metadata(&path) {
-            Ok(m) => m,
-            Err(e) => {
-                return Err(Error::Io {
+                    source,
+                })?;
+                let path = entry.path();
+                let meta = std::fs::symlink_metadata(&path).map_err(|source| Error::Io {
                     path: path.display().to_string(),
-                    source: e,
-                });
+                    source,
+                })?;
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    has_non_dir = true;
+                } else {
+                    subdirs.push(path);
+                }
             }
-        };
-
-        if meta.file_type().is_symlink() {
-            // Symlinks count as non-empty so they are never followed or removed here
-            is_empty = false;
-        } else if meta.is_dir() {
-            let child_empty = prune_empty_dirs_recurse(root, &path, cancel, pruned)?;
-            if !child_empty {
-                is_empty = false;
+            if !has_non_dir && current != root {
+                stack.push((current, true));
             }
-        } else {
-            is_empty = false;
+            for sub in subdirs {
+                stack.push((sub, false));
+            }
+        } else if current != root {
+            // Post-order: remove only if now empty (remove_dir fails atomically if non-empty).
+            if std::fs::remove_dir(&current).is_ok() {
+                pruned_count = pruned_count.saturating_add(1);
+            }
         }
     }
 
-    // Only delete subdirectories, never the root itself
-    if is_empty && current != root {
-        match std::fs::remove_dir(current) {
-            Ok(()) => {
-                *pruned = pruned.saturating_add(1);
-                Ok(true)
-            }
-            Err(_) => Ok(false),
-        }
-    } else {
-        Ok(is_empty)
-    }
+    Ok(pruned_count)
 }
 
 /// High-level folder synchronization modes.

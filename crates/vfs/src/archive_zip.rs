@@ -3,8 +3,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::io::{self, Cursor, Read, Write};
+use std::io::{Cursor, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
@@ -13,9 +12,10 @@ use zip::ZipArchive;
 use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
 
-use crate::error::VfsError;
+use crate::error::{VfsError, read_capped_with, read_local_file_capped};
 use crate::path::VfsPath;
 use crate::trait_def::{Vfs, VfsEntry, VfsMeta, WalkOptions};
+use crate::{MAX_ARCHIVE_ENTRY_BYTES, MAX_ARCHIVE_TOTAL_BYTES};
 
 #[derive(Debug, Clone)]
 struct ZipItemInfo {
@@ -70,6 +70,7 @@ pub fn create_zip_from_vfs(
     let mut writer = ZipWriter::new(Cursor::new(&mut buffer));
     let file_options = SimpleFileOptions::default();
 
+    let mut total_bytes = 0_u64;
     for entry in entries {
         let rel_path = if root.is_root() {
             entry.path.as_str().to_string()
@@ -104,10 +105,18 @@ pub fn create_zip_from_vfs(
                 .add_directory(&dir_name, file_options)
                 .map_err(crate::error::map_zip_error)?;
         } else {
+            let content = vfs.read_all(&entry.path, MAX_ARCHIVE_ENTRY_BYTES)?;
+            total_bytes = total_bytes.saturating_add(content.len() as u64);
+            if total_bytes > MAX_ARCHIVE_TOTAL_BYTES {
+                return Err(VfsError::FileTooLarge {
+                    path: entry.path,
+                    max_bytes: MAX_ARCHIVE_TOTAL_BYTES,
+                    actual: total_bytes,
+                });
+            }
             writer
                 .start_file(&rel_path, file_options)
                 .map_err(crate::error::map_zip_error)?;
-            let content = vfs.read_all(&entry.path, 1024 * 1024 * 64)?;
             writer.write_all(&content).map_err(VfsError::Io)?;
         }
     }
@@ -120,14 +129,11 @@ impl ZipFs {
     ///
     /// # Errors
     ///
-    /// Returns [`VfsError::NotFound`] if missing, or [`VfsError::CorruptedArchive`]
+    /// Returns [`VfsError::NotFound`] if missing, [`VfsError::FileTooLarge`] if larger
+    /// than [`MAX_ARCHIVE_TOTAL_BYTES`], or [`VfsError::CorruptedArchive`]
     /// if archive parsing fails.
     pub fn open_file(path: impl AsRef<Path>) -> Result<Self, VfsError> {
-        let bytes = fs::read(path.as_ref()).map_err(|err| match err.kind() {
-            io::ErrorKind::NotFound => VfsError::NotFound(VfsPath::root()),
-            io::ErrorKind::PermissionDenied => VfsError::PermissionDenied(VfsPath::root()),
-            _ => VfsError::Io(err),
-        })?;
+        let bytes = read_local_file_capped(path.as_ref(), MAX_ARCHIVE_TOTAL_BYTES)?;
         Self::from_bytes(bytes)
     }
 
@@ -342,6 +348,7 @@ impl ZipFs {
     /// Returns VFS errors on read or write failures.
     pub fn extract_to(&self, dest: &dyn Vfs, dest_root: &VfsPath) -> Result<usize, VfsError> {
         let mut extracted = 0_usize;
+        let mut total_bytes = 0_u64;
         for (path, item) in &self.entries {
             if item.meta.is_file {
                 let dest_path = if dest_root.is_root() {
@@ -349,7 +356,15 @@ impl ZipFs {
                 } else {
                     dest_root.join(path.as_str())?
                 };
-                let bytes = self.read_all(path, u64::MAX)?;
+                let bytes = self.read_all(path, MAX_ARCHIVE_ENTRY_BYTES)?;
+                total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+                if total_bytes > MAX_ARCHIVE_TOTAL_BYTES {
+                    return Err(VfsError::FileTooLarge {
+                        path: path.clone(),
+                        max_bytes: MAX_ARCHIVE_TOTAL_BYTES,
+                        actual: total_bytes,
+                    });
+                }
                 dest.write_atomic(&dest_path, &bytes)?;
                 extracted = extracted.saturating_add(1);
             }
@@ -402,10 +417,11 @@ impl Vfs for ZipFs {
             return Err(VfsError::NotAFile(path.clone()));
         }
 
-        if item.meta.len > max_bytes {
+        let effective_max = max_bytes.min(MAX_ARCHIVE_ENTRY_BYTES);
+        if item.meta.len > effective_max {
             return Err(VfsError::FileTooLarge {
                 path: path.clone(),
-                max_bytes,
+                max_bytes: effective_max,
                 actual: item.meta.len,
             });
         }
@@ -413,21 +429,11 @@ impl Vfs for ZipFs {
         let cursor = Cursor::new(self.data.as_ref());
         let mut archive = ZipArchive::new(cursor).map_err(crate::error::map_zip_error)?;
 
-        let mut zip_file = archive
+        let zip_file = archive
             .by_index(item.zip_index)
             .map_err(crate::error::map_zip_error)?;
-        // No pre-allocation from the untrusted central-directory size.
-        let mut buffer = Vec::new();
-        zip_file.read_to_end(&mut buffer).map_err(VfsError::Io)?;
-
-        let bytes_read = buffer.len() as u64;
-        if bytes_read > max_bytes {
-            return Err(VfsError::FileTooLarge {
-                path: path.clone(),
-                max_bytes,
-                actual: bytes_read,
-            });
-        }
+        // Bound actual decompression regardless of untrusted central-directory size.
+        let buffer = read_capped_with(zip_file, path, effective_max, VfsError::Io)?;
 
         Ok(Box::new(Cursor::new(buffer)))
     }

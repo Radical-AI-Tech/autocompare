@@ -1,4 +1,6 @@
 #![forbid(unsafe_code)]
+// Release builds on Windows must not open a console window next to the GUI.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 //! Tauri v2 desktop shell entry point.
 //!

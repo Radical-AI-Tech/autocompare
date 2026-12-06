@@ -22,11 +22,20 @@ const PROBE_ROUNDS: usize = 512;
 /// to a coarse replace instead of crashing.
 const MAX_STACK: usize = 1_000_000;
 
+/// Saturates a `u64` element bound to `usize` so 32-bit/wasm32 targets compile cleanly.
+const fn saturating_u64_to_usize(val: u64) -> usize {
+    if usize::BITS < 64 && val > usize::MAX as u64 {
+        usize::MAX
+    } else {
+        val as usize
+    }
+}
+
 /// Inputs beyond this many elements degrade to a coarse script. Such
 /// slice lengths cannot exist on real hardware (they would need
 /// terabytes of memory), but the guard keeps the i64 coordinate math
 /// provably in range.
-const MAX_ELEMENTS: usize = 1 << 40;
+const MAX_ELEMENTS: usize = saturating_u64_to_usize(1u64 << 40);
 
 /// Dead marker for forward points that fell outside the edit graph.
 const DEAD_F: i64 = i64::MIN / 4;
@@ -498,4 +507,23 @@ fn middle_snake_split<T: PartialEq>(
 /// Whether a point is inside the edit graph.
 fn in_graph(x: i64, y: i64, n: i64, m: i64) -> bool {
     x >= 0 && x <= n && y >= 0 && y <= m
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn max_elements_saturating_conversion_handles_u64_bounds() {
+        assert_eq!(saturating_u64_to_usize(0), 0);
+        assert_eq!(saturating_u64_to_usize(42), 42);
+        if usize::BITS >= 64 {
+            assert_eq!(MAX_ELEMENTS as u64, 1u64 << 40);
+        } else {
+            assert_eq!(MAX_ELEMENTS, usize::MAX);
+        }
+        let (ops, exact) = diff_slices(&[1, 2, 3], &[1, 9, 3], None);
+        assert!(exact);
+        assert!(!ops.is_empty());
+    }
 }

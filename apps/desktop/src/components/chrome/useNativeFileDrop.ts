@@ -90,7 +90,7 @@ export function useNativeFileDrop(
       try {
         const { getCurrentWindow } = await import("@tauri-apps/api/window");
         if (cancelled) return;
-        unlisten = await getCurrentWindow().onDragDropEvent((event) => {
+        const fn = await getCurrentWindow().onDragDropEvent((event) => {
           try {
             const payload = event.payload as unknown as {
               readonly type?: unknown;
@@ -156,6 +156,15 @@ export function useNativeFileDrop(
             // A malformed shell payload must never break the workspace.
           }
         });
+        if (cancelled) {
+          try {
+            fn();
+          } catch {
+            // Best-effort detach.
+          }
+        } else {
+          unlisten = fn;
+        }
       } catch {
         // Browser / mock: HTML5 handlers cover drops.
       }

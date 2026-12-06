@@ -15,7 +15,7 @@ use std::io;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -32,6 +32,17 @@ pub use rpc::{
 };
 
 static TOKEN_COUNTER: AtomicU64 = AtomicU64::new(1);
+static ACTIVE_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
+const MAX_CONCURRENT_CONNECTIONS: usize = 64;
+
+/// Releases one [`ACTIVE_CONNECTIONS`] slot when the connection thread ends (even on panic).
+struct ConnectionSlot;
+
+impl Drop for ConnectionSlot {
+    fn drop(&mut self) {
+        ACTIVE_CONNECTIONS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// Legacy pre-`redb` temporary directory (`<tmp>/autocompare-desktop`) scanned once
 /// during startup migration so existing saved sessions remain visible after upgrade.
@@ -81,15 +92,12 @@ pub fn default_server_format_config_path(data_dir: &Path) -> PathBuf {
 
 /// Collects candidate `autocompare.formats.toml` paths for `autocompare-server` in ascending
 /// precedence order: `<data_dir>/autocompare.formats.toml`, `<config_dir>/autocompare/autocompare.formats.toml`,
-/// `<cwd>/autocompare.formats.toml`, and `AUTOCOMPARE_FORMATS_CONFIG`.
+/// and `AUTOCOMPARE_FORMATS_CONFIG`.
 #[must_use]
 pub fn discover_server_format_config_paths(data_dir: &Path) -> Vec<PathBuf> {
     let mut paths = vec![data_dir.join(FORMATS_TOML_FILENAME)];
     if let Some(cfg_root) = dirs::config_dir() {
         paths.push(cfg_root.join("autocompare").join(FORMATS_TOML_FILENAME));
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        paths.push(cwd.join(FORMATS_TOML_FILENAME));
     }
     if let Some(custom) = std::env::var_os("AUTOCOMPARE_FORMATS_CONFIG")
         && !custom.is_empty()
@@ -108,9 +116,6 @@ pub fn server_format_candidate_paths(data_dir: &Path, target_config_path: &Path)
         paths.push(cfg_root.join("autocompare").join(FORMATS_TOML_FILENAME));
     }
     paths.push(target_config_path.to_path_buf());
-    if let Ok(cwd) = std::env::current_dir() {
-        paths.push(cwd.join(FORMATS_TOML_FILENAME));
-    }
     if let Some(custom) = std::env::var_os("AUTOCOMPARE_FORMATS_CONFIG")
         && !custom.is_empty()
     {
@@ -142,7 +147,7 @@ pub fn reload_server_format_registry(
 }
 
 /// Loads a [`FormatPluginRegistry`] seeded with built-ins plus any discovered `autocompare.formats.toml`
-/// rules under `data_dir`, OS app config dir, workspace cwd, or `AUTOCOMPARE_FORMATS_CONFIG`.
+/// rules under `data_dir`, OS app config dir, or `AUTOCOMPARE_FORMATS_CONFIG`.
 #[must_use]
 pub fn load_server_format_registry(data_dir: &Path) -> FormatPluginRegistry {
     let target = default_server_format_config_path(data_dir);
@@ -212,9 +217,16 @@ pub fn open_default_store() -> Box<dyn StorageBackend> {
     open_store_with_migration(&data_dir, Some(&legacy_dir))
 }
 
-/// Generates a per-process bearer token without external RNG dependencies.
+/// Generates a 256-bit per-process bearer token from the OS CSPRNG.
+///
+/// Falls back to a time/pid/counter mix only if the OS RNG is unavailable.
 #[must_use]
 pub fn generate_token() -> String {
+    let mut bytes = [0_u8; 32];
+    if getrandom::fill(&mut bytes).is_ok() {
+        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        return format!("ac-{hex}");
+    }
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -236,6 +248,7 @@ pub fn serve_blocking(mut config: ServerConfig) -> io::Result<()> {
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, config.port));
     let listener = TcpListener::bind(addr)?;
     let bound = listener.local_addr()?;
+    config.port = bound.port();
     let shared_cfg = Arc::new(config);
 
     eprintln!("AutoCompare Web UI listening on http://{bound}/");
@@ -246,10 +259,22 @@ pub fn serve_blocking(mut config: ServerConfig) -> io::Result<()> {
         let Ok(stream) = incoming else {
             continue;
         };
+        // Bound the number of concurrent connection threads; excess clients are dropped.
+        if ACTIVE_CONNECTIONS.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT_CONNECTIONS {
+            ACTIVE_CONNECTIONS.fetch_sub(1, Ordering::AcqRel);
+            drop(stream);
+            continue;
+        }
         let cfg_clone = Arc::clone(&shared_cfg);
-        thread::spawn(move || {
-            let _ = handle_connection(stream, &cfg_clone);
-        });
+        let spawned = thread::Builder::new()
+            .name("autocompare-http".to_string())
+            .spawn(move || {
+                let _guard = ConnectionSlot;
+                let _ = handle_connection(stream, &cfg_clone);
+            });
+        if spawned.is_err() {
+            ACTIVE_CONNECTIONS.fetch_sub(1, Ordering::AcqRel);
+        }
     }
     Ok(())
 }

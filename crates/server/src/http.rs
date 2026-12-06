@@ -17,7 +17,7 @@ use std::sync::{Arc, RwLock};
 use autocompare_comparator_api::ComparatorRegistry;
 use autocompare_compare::{
     FORMATS_TOML_FILENAME, default_comparator_registry, default_format_plugin_registry,
-    save_formats_toml_file,
+    ensure_no_new_external_converters, save_formats_toml_file,
 };
 use autocompare_diff::default_grammar_registry;
 use autocompare_format_api::FormatPluginRegistry;
@@ -264,6 +264,7 @@ impl ServerConfig {
         &self,
         toml_text: &str,
     ) -> Result<(usize, FormatPluginRegistry, Vec<String>), String> {
+        ensure_no_new_external_converters(&self.format_config_path, toml_text)?;
         let rules_saved = save_formats_toml_file(&self.format_config_path, toml_text)?;
         let (reloaded, warnings) = crate::reload_server_format_registry(
             &self.base_formats,
@@ -312,9 +313,21 @@ pub fn handle_http_stream<R: Read, W: Write>(
     cfg: &ServerConfig,
 ) -> io::Result<()> {
     let mut reader = BufReader::new(reader_src);
+    let mut header_budget = MAX_HEADER_BYTES;
     let mut request_line = String::new();
-    if reader.read_line(&mut request_line)? == 0 {
-        return Ok(());
+    match read_header_line(&mut reader, &mut request_line, &mut header_budget) {
+        Ok(0) => return Ok(()),
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+            return write_http_response(
+                &mut writer,
+                431,
+                "Request Header Fields Too Large",
+                "text/plain",
+                b"Request Header Fields Too Large",
+            );
+        }
+        Err(e) => return Err(e),
     }
 
     let mut parts = request_line.split_whitespace();
@@ -323,18 +336,67 @@ pub fn handle_http_stream<R: Read, W: Write>(
     let path = raw_target.split('?').next().unwrap_or("/");
 
     let mut headers = BTreeMap::new();
+    let mut header_count = 0_usize;
     loop {
         let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 {
-            break;
+        match read_header_line(&mut reader, &mut line, &mut header_budget) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                return write_http_response(
+                    &mut writer,
+                    431,
+                    "Request Header Fields Too Large",
+                    "text/plain",
+                    b"Request Header Fields Too Large",
+                );
+            }
+            Err(e) => return Err(e),
         }
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             break;
         }
+        header_count = header_count.saturating_add(1);
+        if header_count > MAX_HEADERS {
+            return write_http_response(
+                &mut writer,
+                431,
+                "Request Header Fields Too Large",
+                "text/plain",
+                b"Too many request headers",
+            );
+        }
         if let Some((k, v)) = trimmed.split_once(':') {
             headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
         }
+    }
+
+    // DNS-rebinding defence: a browser page on attacker.example that rebinds its name
+    // to 127.0.0.1 still sends `Host: attacker.example`, so only loopback Host values
+    // are served. Cross-origin POSTs are rejected via the Origin header as well.
+    if !headers
+        .get("host")
+        .is_some_and(|h| is_loopback_authority(h))
+    {
+        return write_http_response(
+            &mut writer,
+            421,
+            "Misdirected Request",
+            "text/plain",
+            b"Host must be a loopback address",
+        );
+    }
+    if let Some(origin) = headers.get("origin")
+        && !origin_is_loopback(origin)
+    {
+        return write_http_response(
+            &mut writer,
+            403,
+            "Forbidden",
+            "text/plain",
+            b"Cross-origin requests are not allowed",
+        );
     }
 
     if method == "GET" && path == "/health" {
@@ -361,7 +423,7 @@ pub fn handle_http_stream<R: Read, W: Write>(
             .get("x-autocompare-token")
             .map(String::as_str)
             .unwrap_or("");
-        if provided != cfg.token {
+        if cfg.token.is_empty() || !constant_time_eq(provided.as_bytes(), cfg.token.as_bytes()) {
             let err = RpcResponse {
                 id: None,
                 ok: false,
@@ -532,6 +594,55 @@ fn content_type_for_path(path: &Path) -> &'static str {
     }
 }
 
+/// Upper bound on request-line + header bytes per request.
+const MAX_HEADER_BYTES: u64 = 16 * 1024;
+/// Upper bound on the number of request headers.
+const MAX_HEADERS: usize = 100;
+
+/// Reads one header line without letting a client stream unbounded bytes.
+fn read_header_line<B: BufRead>(
+    reader: &mut B,
+    buf: &mut String,
+    budget: &mut u64,
+) -> io::Result<usize> {
+    let n = reader.by_ref().take(*budget).read_line(buf)?;
+    *budget = budget.saturating_sub(u64::try_from(n).unwrap_or(u64::MAX));
+    if n > 0 && !buf.ends_with('\n') && *budget == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "request headers too large",
+        ));
+    }
+    Ok(n)
+}
+
+/// True for `localhost`, `127.0.0.1` or `[::1]`, with or without a port.
+fn is_loopback_authority(authority: &str) -> bool {
+    let a = authority.trim();
+    let host = if let Some(rest) = a.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        a.rsplit_once(':').map_or(a, |(h, _)| h)
+    };
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "localhost" | "127.0.0.1" | "::1"
+    )
+}
+
+/// True when an `Origin` header names a loopback `http://` origin.
+fn origin_is_loopback(origin: &str) -> bool {
+    origin
+        .trim()
+        .strip_prefix("http://")
+        .is_some_and(is_loopback_authority)
+}
+
+/// Length-checked, data-independent-time byte comparison for bearer tokens.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0_u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
 fn write_http_response<W: Write>(
     writer: &mut W,
     status: u16,
@@ -543,6 +654,8 @@ fn write_http_response<W: Write>(
         "HTTP/1.1 {status} {reason}\r\n\
          Content-Type: {content_type}\r\n\
          Content-Length: {}\r\n\
+         X-Content-Type-Options: nosniff\r\n\
+         Cache-Control: no-store\r\n\
          Connection: close\r\n\r\n",
         body.len()
     );
@@ -727,5 +840,62 @@ mod tests {
         assert!(conf_conv_resp.contains("port = 8080\\n"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_dns_rebinding_hosts_cross_origin_posts_and_oversized_headers() {
+        let cfg = ServerConfig::new("127.0.0.1", 0, "tok");
+
+        let rebound = run_in_memory(
+            &cfg,
+            "GET /rpc-config.json HTTP/1.1\r\nHost: attacker.example:3080\r\n\r\n",
+        );
+        assert!(rebound.starts_with("HTTP/1.1 421"), "{rebound}");
+        assert!(!rebound.contains("tok"));
+
+        let missing_host = run_in_memory(&cfg, "GET /health HTTP/1.1\r\n\r\n");
+        assert!(missing_host.starts_with("HTTP/1.1 421"));
+
+        for host in ["localhost:3080", "127.0.0.1", "[::1]:3080", "LOCALHOST"] {
+            let ok = run_in_memory(
+                &cfg,
+                &format!("GET /health HTTP/1.1\r\nHost: {host}\r\n\r\n"),
+            );
+            assert!(ok.starts_with("HTTP/1.1 200"), "{host}: {ok}");
+        }
+
+        let body = r#"{"method":"ping","params":{}}"#;
+        let cross = run_in_memory(
+            &cfg,
+            &format!(
+                "POST /rpc HTTP/1.1\r\nHost: localhost\r\nOrigin: https://attacker.example\r\nX-AutoCompare-Token: tok\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        );
+        assert!(cross.starts_with("HTTP/1.1 403"), "{cross}");
+
+        let huge = format!(
+            "GET /health HTTP/1.1\r\nHost: localhost\r\nX-Pad: {}\r\n\r\n",
+            "a".repeat(20_000)
+        );
+        assert!(run_in_memory(&cfg, &huge).starts_with("HTTP/1.1 431"));
+
+        let empty_token_cfg = ServerConfig::new("127.0.0.1", 0, "");
+        let empty = run_in_memory(
+            &empty_token_cfg,
+            &format!(
+                "POST /rpc HTTP/1.1\r\nHost: localhost\r\nX-AutoCompare-Token: \r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        );
+        assert!(empty.starts_with("HTTP/1.1 401"), "{empty}");
+    }
+
+    #[test]
+    fn generated_tokens_are_long_and_unique() {
+        let a = crate::generate_token();
+        let b = crate::generate_token();
+        assert_ne!(a, b);
+        assert_eq!(a.len(), 3 + 64);
     }
 }

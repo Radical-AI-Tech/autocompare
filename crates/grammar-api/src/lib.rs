@@ -438,9 +438,33 @@ pub fn validate_grammar_descriptor(desc: &GrammarDescriptor) -> Result<()> {
         }
     }
     for c in &desc.comments {
+        if let Some(ref prefix) = c.line_prefix
+            && prefix.is_empty()
+        {
+            return Err(GrammarError::InvalidDescriptor(format!(
+                "grammar '{}' must not define an empty line_prefix comment delimiter",
+                desc.id
+            )));
+        }
         if c.block_start.is_some() != c.block_end.is_some() {
             return Err(GrammarError::InvalidDescriptor(format!(
                 "grammar '{}' must specify both block_start and block_end or neither",
+                desc.id
+            )));
+        }
+        if c.block_start.as_deref().is_some_and(str::is_empty)
+            || c.block_end.as_deref().is_some_and(str::is_empty)
+        {
+            return Err(GrammarError::InvalidDescriptor(format!(
+                "grammar '{}' must not define empty block comment delimiters",
+                desc.id
+            )));
+        }
+    }
+    for s in &desc.strings {
+        if s.start.is_empty() || s.end.is_empty() {
+            return Err(GrammarError::InvalidDescriptor(format!(
+                "grammar '{}' must not define empty string literal delimiters",
                 desc.id
             )));
         }
@@ -1070,5 +1094,52 @@ mod tests {
             reg.register(Box::new(mismatched_block)),
             Err(GrammarError::InvalidDescriptor(_))
         ));
+
+        for bad_desc in [
+            GrammarDescriptor::new("empty_line", "Empty Line").with_comments([CommentSyntax {
+                line_prefix: Some(String::new()),
+                block_start: None,
+                block_end: None,
+                nested_blocks: false,
+            }]),
+            GrammarDescriptor::new("empty_bstart", "Empty Block Start").with_comments([
+                CommentSyntax {
+                    line_prefix: None,
+                    block_start: Some(String::new()),
+                    block_end: Some("*/".to_string()),
+                    nested_blocks: false,
+                },
+            ]),
+            GrammarDescriptor::new("empty_bend", "Empty Block End").with_comments([
+                CommentSyntax {
+                    line_prefix: None,
+                    block_start: Some("/*".to_string()),
+                    block_end: Some(String::new()),
+                    nested_blocks: false,
+                },
+            ]),
+            GrammarDescriptor::new("empty_str_start", "Empty Str Start").with_strings([
+                StringSyntax {
+                    start: String::new(),
+                    end: "\"".to_string(),
+                    escape: None,
+                    multiline: false,
+                },
+            ]),
+            GrammarDescriptor::new("empty_str_end", "Empty Str End").with_strings([StringSyntax {
+                start: "\"".to_string(),
+                end: String::new(),
+                escape: None,
+                multiline: false,
+            }]),
+        ] {
+            assert!(
+                matches!(
+                    reg.register(Box::new(StaticGrammarPlugin::new(bad_desc))),
+                    Err(GrammarError::InvalidDescriptor(_))
+                ),
+                "empty delimiter descriptor must be rejected"
+            );
+        }
     }
 }

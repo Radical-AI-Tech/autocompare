@@ -984,7 +984,7 @@ pub fn table_save_side_in(
         (&snapshot.header_r, &snapshot.rows_r)
     };
     let content = serialize_csv(header.as_slice(), rows.as_slice(), snapshot.delim);
-    std::fs::write(&disk_target, content.as_bytes())
+    autocompare_sessions::write_file_atomic(&disk_target, content.as_bytes())
         .map_err(|err| format!("writing {path} failed: {err}"))?;
     Ok(TableSaveReceipt {
         session_id: session,

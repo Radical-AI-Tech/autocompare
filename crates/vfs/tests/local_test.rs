@@ -188,3 +188,25 @@ fn test_local_fs_read_only_mode() {
 
     let _ = fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_local_fs_write_atomic_rejects_root() {
+    let parent_dir =
+        std::env::temp_dir().join(format!("vfs_test_root_parent_{}", std::process::id()));
+    let root_dir = parent_dir.join("sandbox");
+    let _ = fs::remove_dir_all(&parent_dir);
+    fs::create_dir_all(&root_dir).unwrap();
+
+    let vfs = LocalFs::new(&root_dir).unwrap();
+    let err = vfs.write_atomic(&VfsPath::root(), b"nope").unwrap_err();
+    assert!(matches!(err, VfsError::InvalidPath(_)));
+
+    // Verify no temporary files were created in parent_dir outside sandbox.
+    let parent_entries: Vec<_> = fs::read_dir(&parent_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(parent_entries, vec!["sandbox".to_string()]);
+
+    let _ = fs::remove_dir_all(&parent_dir);
+}

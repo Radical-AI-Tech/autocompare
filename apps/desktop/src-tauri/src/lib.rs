@@ -76,15 +76,12 @@ pub fn default_desktop_format_config_path(data_dir: &Path) -> PathBuf {
 
 /// Collects candidate `autocompare.formats.toml` paths in ascending precedence order:
 /// `<data_dir>/autocompare.formats.toml`, `<config_dir>/autocompare/autocompare.formats.toml`,
-/// `<cwd>/autocompare.formats.toml`, and optional `AUTOCOMPARE_FORMATS_CONFIG`.
+/// and optional `AUTOCOMPARE_FORMATS_CONFIG`.
 #[must_use]
 pub fn discover_desktop_format_config_paths(data_dir: &Path) -> Vec<PathBuf> {
     let mut paths = vec![data_dir.join(FORMATS_TOML_FILENAME)];
     if let Some(cfg_root) = dirs::config_dir() {
         paths.push(cfg_root.join("autocompare").join(FORMATS_TOML_FILENAME));
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        paths.push(cwd.join(FORMATS_TOML_FILENAME));
     }
     if let Some(custom) = std::env::var_os("AUTOCOMPARE_FORMATS_CONFIG")
         && !custom.is_empty()
@@ -103,9 +100,6 @@ pub fn desktop_format_candidate_paths(data_dir: &Path, target_config_path: &Path
         paths.push(cfg_root.join("autocompare").join(FORMATS_TOML_FILENAME));
     }
     paths.push(target_config_path.to_path_buf());
-    if let Ok(cwd) = std::env::current_dir() {
-        paths.push(cwd.join(FORMATS_TOML_FILENAME));
-    }
     if let Some(custom) = std::env::var_os("AUTOCOMPARE_FORMATS_CONFIG")
         && !custom.is_empty()
     {
@@ -137,7 +131,7 @@ pub fn reload_desktop_format_registry(
 }
 
 /// Loads the desktop [`FormatPluginRegistry`] seeded with built-ins plus any discovered
-/// `autocompare.formats.toml` rules under `data_dir`, app config dir, workspace cwd, or env.
+/// `autocompare.formats.toml` rules under `data_dir`, app config dir, or env.
 #[must_use]
 pub fn load_desktop_format_registry(data_dir: &Path) -> FormatPluginRegistry {
     let target = default_desktop_format_config_path(data_dir);
@@ -419,6 +413,7 @@ fn run_with_state(app_state: AppState) {
         }
         Err(err) => {
             eprintln!("desktop: failed to build Tauri app: {err}");
+            std::process::exit(1);
         }
     }
 }

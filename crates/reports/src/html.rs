@@ -186,7 +186,7 @@ impl<'a> HtmlReportBuilder<'a> {
             for (i, crumb) in self.breadcrumbs.iter().enumerate() {
                 html.push_str("      <li class=\"breadcrumb-item\">");
                 html.push_str("<a class=\"parent-report-link\" href=\"");
-                html.push_str(&escape_html(&crumb.href));
+                html.push_str(&escape_html(sanitize_href(&crumb.href)));
                 html.push_str("\">");
                 html.push_str(&escape_html(&crumb.title));
                 html.push_str("</a>");
@@ -202,7 +202,7 @@ impl<'a> HtmlReportBuilder<'a> {
         } else if let Some(ref parent) = self.parent_anchor {
             html.push_str("  <nav class=\"parent-nav\" id=\"parent-nav\">\n");
             html.push_str("    <a class=\"parent-report-link\" href=\"");
-            html.push_str(&escape_html(&parent.href));
+            html.push_str(&escape_html(sanitize_href(&parent.href)));
             html.push_str("\">&larr; Back to Parent Report: ");
             html.push_str(&escape_html(&parent.title));
             html.push_str("</a>\n");
@@ -246,7 +246,7 @@ impl<'a> HtmlReportBuilder<'a> {
             for anchor in &self.child_anchors {
                 html.push_str("      <li class=\"child-report-item\">");
                 html.push_str("<a class=\"child-report-anchor\" href=\"");
-                html.push_str(&escape_html(&anchor.href));
+                html.push_str(&escape_html(sanitize_href(&anchor.href)));
                 html.push_str("\">");
                 html.push_str(&escape_html(&anchor.title));
                 html.push_str("</a>");
@@ -298,6 +298,35 @@ impl<'a> HtmlReportBuilder<'a> {
 
         html
     }
+}
+
+/// Validates an HTML hyperlink `href`, allowing only relative URLs or explicit `http://`/`https://` URLs.
+///
+/// Any unsafe or unrecognized scheme (`javascript:`, `data:`, `vbscript:`, `file:`, control-obfuscated
+/// schemes, or protocol-relative `//`) is replaced with `"#"`.
+fn sanitize_href(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return "#";
+    }
+    if trimmed.starts_with("//") || trimmed.starts_with("/\\") || trimmed.starts_with('\\') {
+        return "#";
+    }
+    let before_delim = trimmed.split(['/', '?', '#', '\\']).next().unwrap_or("");
+    if let Some((scheme, _)) = before_delim.split_once(':') {
+        let valid_http = (scheme.eq_ignore_ascii_case("http")
+            && trimmed
+                .get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case("http://")))
+            || (scheme.eq_ignore_ascii_case("https")
+                && trimmed
+                    .get(..8)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("https://")));
+        if !valid_http {
+            return "#";
+        }
+    }
+    trimmed
 }
 
 /// Dedicated builder for color HTML diff reports.

@@ -1,6 +1,7 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
 import { bootstrapHttpRpcFromOrigin } from "./ipc/client";
+import V2RootErrorBoundary from "./v2/components/V2RootErrorBoundary";
 import V2App from "./v2/V2App";
 import "./v2/v2.css";
 import "./theme/tokens.css";
@@ -18,13 +19,15 @@ function mountApp(): void {
   if (root === null) return;
   ReactDOM.createRoot(root).render(
     <React.StrictMode>
-      {useV1 ? (
-        <React.Suspense fallback={null}>
-          <LazyV1App />
-        </React.Suspense>
-      ) : (
-        <V2App />
-      )}
+      <V2RootErrorBoundary>
+        {useV1 ? (
+          <React.Suspense fallback={null}>
+            <LazyV1App />
+          </React.Suspense>
+        ) : (
+          <V2App />
+        )}
+      </V2RootErrorBoundary>
     </React.StrictMode>,
   );
 }

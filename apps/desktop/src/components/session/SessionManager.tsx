@@ -578,50 +578,66 @@ export function SessionManager({
   };
 
   const handleOpenClick = async () => {
-    let loadedId: string | null = null;
-    if (onLoadSession) {
-      const res = await onLoadSession();
-      loadedId = typeof res === "string" ? res : null;
-    } else {
-      loadedId = await hook.loadSession();
-    }
-    if (loadedId) {
-      setActiveId(loadedId);
-      const target: CachedSession =
-        sessions.find((s) => s.id === loadedId) ?? {
-          id: loadedId,
-          kind: "text",
-          name: loadedId,
-          locked: false,
-          pageCount: 1,
-        };
-      // Upsert by id: focusing an existing session never adds a row.
-      setSessions((prev) => dedupSessionsById([target, ...prev.filter((s) => s.id !== loadedId)]));
-      onChange?.(target);
+    try {
+      setRowError(null);
+      setRowErrorId(null);
+      let loadedId: string | null = null;
+      if (onLoadSession) {
+        const res = await onLoadSession();
+        loadedId = typeof res === "string" ? res : null;
+      } else {
+        loadedId = await hook.loadSession();
+      }
+      if (loadedId) {
+        setActiveId(loadedId);
+        const target: CachedSession =
+          sessions.find((s) => s.id === loadedId) ?? {
+            id: loadedId,
+            kind: "text",
+            name: loadedId,
+            locked: false,
+            pageCount: 1,
+          };
+        // Upsert by id: focusing an existing session never adds a row.
+        setSessions((prev) => dedupSessionsById([target, ...prev.filter((s) => s.id !== loadedId)]));
+        onChange?.(target);
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setRowError(`Could not open session: ${msg}`);
+      setRowErrorId(null);
     }
   };
 
   const handleSaveClick = async () => {
     if (!activeId) return;
-    let savedId: string | null = null;
-    if (onSaveSession) {
-      const res = await onSaveSession(activeId);
-      savedId = typeof res === "string" ? res : null;
-    } else {
-      savedId = await hook.saveSession(activeId);
-    }
-    // Wave-129: follow the minted id so the dialog list/selection never
-    // points at the retired pre-save row (post-save refresh, no stale).
-    if (savedId !== null && savedId !== activeId) {
-      const current = sessions.find((s) => s.id === activeId);
-      const row: CachedSession = current
-        ? { ...current, id: savedId }
-        : { id: savedId, kind: "text", name: savedId, locked: false, pageCount: 1 };
-      setSessions((prev) =>
-        dedupSessionsById([row, ...prev.filter((s) => s.id !== savedId)]),
-      );
-      setActiveId(savedId);
-      onChange?.(row);
+    try {
+      setRowError(null);
+      setRowErrorId(null);
+      let savedId: string | null = null;
+      if (onSaveSession) {
+        const res = await onSaveSession(activeId);
+        savedId = typeof res === "string" ? res : null;
+      } else {
+        savedId = await hook.saveSession(activeId);
+      }
+      // Wave-129: follow the minted id so the dialog list/selection never
+      // points at the retired pre-save row (post-save refresh, no stale).
+      if (savedId !== null && savedId !== activeId) {
+        const current = sessions.find((s) => s.id === activeId);
+        const row: CachedSession = current
+          ? { ...current, id: savedId }
+          : { id: savedId, kind: "text", name: savedId, locked: false, pageCount: 1 };
+        setSessions((prev) =>
+          dedupSessionsById([row, ...prev.filter((s) => s.id !== savedId)]),
+        );
+        setActiveId(savedId);
+        onChange?.(row);
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setRowError(`Could not save session: ${msg}`);
+      setRowErrorId(activeId);
     }
   };
 
@@ -643,18 +659,30 @@ export function SessionManager({
     }
     setConfirmToolbarDelete(false);
     const targetId = activeId;
-    if (onDeleteSession) {
-      await onDeleteSession(targetId);
-    } else {
-      await hook.deleteSession(targetId);
+    try {
+      let ok = true;
+      if (onDeleteSession) {
+        ok = (await onDeleteSession(targetId)) !== false;
+      } else {
+        ok = await hook.deleteSession(targetId);
+      }
+      if (!ok) {
+        setRowError("Could not delete session.");
+        setRowErrorId(targetId);
+        return;
+      }
+      // Wave-123: advance selection like the hook (first remaining), never
+      // clobber to null while rows remain.
+      const remaining = sessions.filter((s) => s.id !== targetId);
+      setSessions(remaining);
+      const next = remaining.length > 0 ? remaining[0]! : null;
+      setActiveId(next ? next.id : null);
+      onChange?.(next ?? null);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setRowError(`Could not delete session: ${msg}`);
+      setRowErrorId(targetId);
     }
-    // Wave-123: advance selection like the hook (first remaining), never
-    // clobber to null while rows remain.
-    const remaining = sessions.filter((s) => s.id !== targetId);
-    setSessions(remaining);
-    const next = remaining.length > 0 ? remaining[0]! : null;
-    setActiveId(next ? next.id : null);
-    onChange?.(next ?? null);
   };
 
   const handleCreateSubmit = async (e: React.FormEvent) => {
@@ -663,44 +691,52 @@ export function SessionManager({
     // kinds pass null (no fabricated base).
     const baseTrim = basePath.trim();
     const baseArg = kind === "merge" ? baseTrim || null : null;
-    let newId: string | null = null;
-    if (onOpenSession) {
-      const res = await onOpenSession(
-        kind,
-        leftPath.trim() || null,
-        rightPath.trim() || null,
-        baseArg,
-      );
-      newId = typeof res === "string" ? res : null;
-    } else {
-      newId = await hook.openSession(
-        kind,
-        leftPath.trim() || null,
-        rightPath.trim() || null,
-        baseArg,
-      );
-    }
+    try {
+      setRowError(null);
+      setRowErrorId(null);
+      let newId: string | null = null;
+      if (onOpenSession) {
+        const res = await onOpenSession(
+          kind,
+          leftPath.trim() || null,
+          rightPath.trim() || null,
+          baseArg,
+        );
+        newId = typeof res === "string" ? res : null;
+      } else {
+        newId = await hook.openSession(
+          kind,
+          leftPath.trim() || null,
+          rightPath.trim() || null,
+          baseArg,
+        );
+      }
 
-    if (newId) {
-      setActiveId(newId);
-      const activeObj: CachedSession = {
-        id: newId,
-        kind,
-        name:
-          leftPath && rightPath
-            ? `${kind}: ${leftPath.split(/[/\\]/).pop()} ↔ ${rightPath.split(/[/\\]/).pop()}`
-            : `${kind} session`,
-        locked: false,
-        pageCount: 1,
-      };
-      // Upsert by id: re-creating identical kind+paths focuses the
-      // existing session instead of stacking a duplicate row/tab.
-      setSessions((prev) => dedupSessionsById([activeObj, ...prev.filter((s) => s.id !== newId)]));
-      onChange?.(activeObj);
+      if (newId) {
+        setActiveId(newId);
+        const activeObj: CachedSession = {
+          id: newId,
+          kind,
+          name:
+            leftPath && rightPath
+              ? `${kind}: ${leftPath.split(/[/\\]/).pop()} ↔ ${rightPath.split(/[/\\]/).pop()}`
+              : `${kind} session`,
+          locked: false,
+          pageCount: 1,
+        };
+        // Upsert by id: re-creating identical kind+paths focuses the
+        // existing session instead of stacking a duplicate row/tab.
+        setSessions((prev) => dedupSessionsById([activeObj, ...prev.filter((s) => s.id !== newId)]));
+        onChange?.(activeObj);
+      }
+      setLeftPath("");
+      setRightPath("");
+      setBasePath("");
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setRowError(`Could not create session: ${msg}`);
+      setRowErrorId(null);
     }
-    setLeftPath("");
-    setRightPath("");
-    setBasePath("");
   };
 
   const handlePickLeft = async () => {
@@ -760,24 +796,32 @@ export function SessionManager({
     } catch {
       // Fall back to the first candidate pair below.
     }
-    let newId: string | null = null;
-    if (onOpenSession) {
-      const res = await onOpenSession("text", left, right);
-      newId = typeof res === "string" ? res : null;
-    } else {
-      newId = await hook.openSession("text", left, right);
-    }
-    if (newId) {
-      setActiveId(newId);
-      const activeObj: CachedSession = {
-        id: newId,
-        kind: "text",
-        name: `text: ${left.split(/[/\\]/).pop()} ↔ ${right.split(/[/\\]/).pop()}`,
-        locked: false,
-        pageCount: 1,
-      };
-      setSessions((prev) => dedupSessionsById([activeObj, ...prev.filter((s) => s.id !== newId)]));
-      onChange?.(activeObj);
+    try {
+      setRowError(null);
+      setRowErrorId(null);
+      let newId: string | null = null;
+      if (onOpenSession) {
+        const res = await onOpenSession("text", left, right);
+        newId = typeof res === "string" ? res : null;
+      } else {
+        newId = await hook.openSession("text", left, right);
+      }
+      if (newId) {
+        setActiveId(newId);
+        const activeObj: CachedSession = {
+          id: newId,
+          kind: "text",
+          name: `text: ${left.split(/[/\\]/).pop()} ↔ ${right.split(/[/\\]/).pop()}`,
+          locked: false,
+          pageCount: 1,
+        };
+        setSessions((prev) => dedupSessionsById([activeObj, ...prev.filter((s) => s.id !== newId)]));
+        onChange?.(activeObj);
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setRowError(`Could not open demo session: ${msg}`);
+      setRowErrorId(null);
     }
   };
 

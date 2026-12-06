@@ -569,3 +569,26 @@ fn xlsx_truncated_and_garbage_are_none() {
     );
     assert!(Workbook::from_xlsx(&bad).is_none());
 }
+
+#[test]
+fn xlsx_caps_column_index_at_excel_max_without_oom() {
+    // Column XFD is Excel's maximum (16,384th column -> 0-based index 16,383).
+    // Column XFE (16,385) and huge letter runs like AAAAAAAA1 must be skipped,
+    // while valid cells on the same row still parse.
+    let xml = "<worksheet><sheetData><row r=\"1\">\
+        <c r=\"A1\"><v>first</v></c>\
+        <c r=\"XFE1\"><v>too_wide</v></c>\
+        <c r=\"AAAAAAAAAA1\"><v>oom_attempt</v></c>\
+        <c r=\"XFD1\"><v>max_ok</v></c>\
+        </row><row r=\"2\">\
+        <c r=\"ZZZZZZZ2\"><v>only_bad</v></c>\
+        </row></sheetData></worksheet>";
+    let wb = Workbook::from_xlsx(&deflated_workbook(xml.as_bytes()))
+        .expect("workbook with valid row should still decode");
+    let sheet = wb.sheets.first().expect("sheet1 must exist");
+    assert_eq!(sheet.table.rows.len(), 1);
+    let row = sheet.table.rows.first().expect("row 1 must exist");
+    assert_eq!(row.len(), 16_384);
+    assert_eq!(row.first().map(String::as_str), Some("first"));
+    assert_eq!(row.get(16_383).map(String::as_str), Some("max_ok"));
+}

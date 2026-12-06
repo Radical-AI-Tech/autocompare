@@ -50,7 +50,7 @@ fn main() -> ExitCode {
             Ok(outcome) => outcome.exit_code(),
             Err(err) => {
                 eprintln!("autocompare: {err}");
-                err.exit_code()
+                err.exit_code_for(cli.effective_exit_code_mode())
             }
         };
     }
@@ -59,7 +59,7 @@ fn main() -> ExitCode {
         Ok(outcome) => outcome.exit_code(),
         Err(err) => {
             eprintln!("autocompare: {err}");
-            err.exit_code()
+            err.exit_code_for(cli.effective_exit_code_mode())
         }
     }
 }

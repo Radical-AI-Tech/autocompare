@@ -2,11 +2,13 @@
 
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crc32fast::Hasher;
@@ -15,9 +17,12 @@ use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use serde::{Deserialize, Serialize};
 
-use crate::error::VfsError;
+use crate::error::{VfsError, read_capped_with, read_local_file_capped};
 use crate::path::VfsPath;
 use crate::trait_def::{Vfs, VfsEntry, VfsMeta, WalkOptions};
+use crate::{MAX_ARCHIVE_ENTRY_BYTES, MAX_SNAPSHOT_BYTES};
+
+static SNAPSHOT_TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Canonical schema version for `.bcss` snapshot files.
 pub const BCSS_SCHEMA_VERSION: u32 = 1;
@@ -374,15 +379,23 @@ pub fn serialize_bcss_compressed(doc: &SnapshotDocument) -> Result<Vec<u8>, VfsE
 pub fn deserialize_bcss(raw_bytes: &[u8]) -> Result<SnapshotDocument, VfsError> {
     let is_gzip = raw_bytes.first() == Some(&0x1F) && raw_bytes.get(1) == Some(&0x8B);
 
-    let json_bytes = if is_gzip {
-        let mut decoder = GzDecoder::new(raw_bytes);
-        let mut decompressed = Vec::new();
-        decoder
-            .read_to_end(&mut decompressed)
-            .map_err(|e| VfsError::CorruptedArchive(e.to_string()))?;
-        decompressed
+    let json_bytes: Cow<'_, [u8]> = if is_gzip {
+        let decompressed = read_capped_with(
+            GzDecoder::new(raw_bytes),
+            &VfsPath::root(),
+            MAX_SNAPSHOT_BYTES,
+            |e| VfsError::CorruptedArchive(e.to_string()),
+        )?;
+        Cow::Owned(decompressed)
     } else {
-        raw_bytes.to_vec()
+        if (raw_bytes.len() as u64) > MAX_SNAPSHOT_BYTES {
+            return Err(VfsError::FileTooLarge {
+                path: VfsPath::root(),
+                max_bytes: MAX_SNAPSHOT_BYTES,
+                actual: raw_bytes.len() as u64,
+            });
+        }
+        Cow::Borrowed(raw_bytes)
     };
 
     let doc: SnapshotDocument =
@@ -483,7 +496,7 @@ pub fn create_snapshot_with_options(
             Some(crc)
         } else {
             // Compute CRC32 by streaming file bytes (capped at 64MB for snapshots)
-            match vfs.read_stream(&entry.path, 64 * 1024 * 1024) {
+            match vfs.read_stream(&entry.path, MAX_ARCHIVE_ENTRY_BYTES) {
                 Ok(mut stream) => {
                     let mut hasher = Hasher::new();
                     let mut chunk = [0_u8; 8192];
@@ -625,13 +638,10 @@ impl SnapshotFs {
     ///
     /// # Errors
     ///
-    /// Returns [`VfsError::NotFound`] if missing, or corruption errors on invalid data.
+    /// Returns [`VfsError::NotFound`] if missing, [`VfsError::FileTooLarge`] if larger
+    /// than [`MAX_SNAPSHOT_BYTES`], or corruption errors on invalid data.
     pub fn open_file(path: impl AsRef<Path>) -> Result<Self, VfsError> {
-        let bytes = fs::read(path.as_ref()).map_err(|err| match err.kind() {
-            std::io::ErrorKind::NotFound => VfsError::NotFound(VfsPath::root()),
-            std::io::ErrorKind::PermissionDenied => VfsError::PermissionDenied(VfsPath::root()),
-            _ => VfsError::Io(err),
-        })?;
+        let bytes = read_local_file_capped(path.as_ref(), MAX_SNAPSHOT_BYTES)?;
         Self::from_bytes(&bytes)
     }
 
@@ -653,24 +663,24 @@ impl SnapshotFs {
         serialize_bcss_compressed(&self.doc)
     }
 
-    /// Saves this snapshot to a JSON file at `path`.
+    /// Saves this snapshot atomically to a JSON file at `path`.
     ///
     /// # Errors
     ///
     /// Propagates serialization or I/O errors.
     pub fn save_json_file(&self, path: impl AsRef<Path>) -> Result<(), VfsError> {
         let bytes = self.to_json_bytes()?;
-        fs::write(path.as_ref(), bytes).map_err(VfsError::Io)
+        write_snapshot_atomic(path.as_ref(), &bytes)
     }
 
-    /// Saves this snapshot to a compressed `.bcss` file at `path`.
+    /// Saves this snapshot atomically to a compressed `.bcss` file at `path`.
     ///
     /// # Errors
     ///
     /// Propagates serialization or I/O errors.
     pub fn save_compressed_file(&self, path: impl AsRef<Path>) -> Result<(), VfsError> {
         let bytes = self.to_compressed_bytes()?;
-        fs::write(path.as_ref(), bytes).map_err(VfsError::Io)
+        write_snapshot_atomic(path.as_ref(), &bytes)
     }
 
     /// Returns a reference to the underlying snapshot document.
@@ -789,4 +799,52 @@ impl Vfs for SnapshotFs {
     fn is_read_only(&self) -> bool {
         true
     }
+}
+
+fn write_snapshot_atomic(target: &Path, bytes: &[u8]) -> Result<(), VfsError> {
+    if target.file_name().is_none() {
+        return Err(VfsError::InvalidPath(
+            "target snapshot path has no file name".to_string(),
+        ));
+    }
+    if let Some(parent) = target.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(VfsError::Io)?;
+    }
+
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("snapshot");
+    let counter = SNAPSHOT_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let now_nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let temp_path = target.with_file_name(format!(".{file_name}.tmp.{pid}.{now_nanos}.{counter}"));
+
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&temp_path);
+        return Err(VfsError::Io(err));
+    }
+
+    if let Err(err) = fs::rename(&temp_path, target) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(VfsError::Io(err));
+    }
+
+    Ok(())
 }

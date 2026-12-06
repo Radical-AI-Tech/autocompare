@@ -9,7 +9,8 @@ use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
 
 use autocompare_vfs::{
-    LocalFs, Vfs, VfsError, VfsPath, WalkOptions, ZipFs,
+    LocalFs, MAX_ARCHIVE_ENTRY_BYTES, MAX_ARCHIVE_TOTAL_BYTES, Vfs, VfsError, VfsPath, WalkOptions,
+    ZipFs,
     archive_zip::{ArchiveFs, create_zip_archive, create_zip_from_vfs},
 };
 
@@ -222,5 +223,53 @@ fn test_zip_extract_to() {
     assert_eq!(local_dest.read_all(&p1, 1024).unwrap(), b"fn main() {}");
     assert_eq!(local_dest.read_all(&p2, 1024).unwrap(), b"# Project");
 
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_zip_caps_oversized_entry_and_oversized_file() {
+    // 1. Entry larger than MAX_ARCHIVE_ENTRY_BYTES compresses tiny with deflate,
+    //    must fail with FileTooLarge on read_stream(u64::MAX) / extract_to.
+    let bomb_path = VfsPath::new("bomb.bin").unwrap();
+    let payload_len = usize::try_from(MAX_ARCHIVE_ENTRY_BYTES).unwrap() + 1;
+    let payload = vec![0u8; payload_len];
+    let bomb_zip = create_zip_archive(&[(&bomb_path, payload.as_slice())]).unwrap();
+    drop(payload);
+
+    let zip_vfs = ZipFs::from_bytes(bomb_zip).unwrap();
+    let err = zip_vfs
+        .read_stream(&bomb_path, u64::MAX)
+        .err()
+        .expect("entry over MAX_ARCHIVE_ENTRY_BYTES must be rejected");
+    assert!(matches!(err, VfsError::FileTooLarge { .. }));
+
+    // 2. Central-directory spoofed size (claims 4 bytes while deflate yields 4096 bytes)
+    //    must still stop via take(cap + 1) rather than reading unboundedly.
+    let spoof_path = VfsPath::new("spoof.txt").unwrap();
+    let mut spoof_zip = create_zip_archive(&[(&spoof_path, vec![b'A'; 4096].as_slice())]).unwrap();
+    if let Some(cd_pos) = spoof_zip.windows(4).position(|w| w == b"PK\x01\x02") {
+        let len_bytes = 4u32.to_le_bytes();
+        spoof_zip
+            .get_mut(cd_pos + 24..cd_pos + 28)
+            .unwrap()
+            .copy_from_slice(&len_bytes);
+    }
+    let spoof_vfs = ZipFs::from_bytes(spoof_zip).unwrap();
+    assert_eq!(spoof_vfs.stat(&spoof_path).unwrap().len, 4);
+    let spoof_err = spoof_vfs
+        .read_stream(&spoof_path, 128)
+        .err()
+        .expect("spoofed central-directory length must not bypass max_bytes");
+    assert!(matches!(spoof_err, VfsError::FileTooLarge { .. }));
+
+    // 3. ZipFs::open_file rejects sparse files exceeding MAX_ARCHIVE_TOTAL_BYTES.
+    let temp_dir = std::env::temp_dir().join(format!("vfs_zip_cap_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_dir);
+    fs::create_dir_all(&temp_dir).unwrap();
+    let huge_path = temp_dir.join("huge.zip");
+    let huge_file = File::create(&huge_path).unwrap();
+    huge_file.set_len(MAX_ARCHIVE_TOTAL_BYTES + 1).unwrap();
+    let open_err = ZipFs::open_file(&huge_path).unwrap_err();
+    assert!(matches!(open_err, VfsError::FileTooLarge { .. }));
     let _ = fs::remove_dir_all(&temp_dir);
 }

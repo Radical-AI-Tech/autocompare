@@ -702,6 +702,12 @@ fn apply_copy(
         }
         Ok(_) => {}
     }
+    if let Ok(meta) = std::fs::symlink_metadata(target)
+        && meta.file_type().is_symlink()
+    {
+        fail(report, step, "symlink; not followed");
+        return;
+    }
     if let Err(e) = create_parent(target) {
         fail(report, step, &e);
         return;
@@ -732,6 +738,12 @@ fn apply_write(
     let mut content = lines.join("\n");
     if !lines.is_empty() {
         content.push('\n');
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(target)
+        && meta.file_type().is_symlink()
+    {
+        fail(report, step, "symlink; not followed");
+        return;
     }
     if let Err(e) = create_parent(target) {
         fail(report, step, &e);
@@ -806,23 +818,30 @@ fn prepare_output(output: &Path) -> Result<()> {
 
 /// Joins `rel` under `root`, refusing anything that could name a
 /// path outside it: empty, `.` or `..` components, Windows-style
-/// backslash separators, and paths whose join escapes the root (an
-/// absolute `rel` replaces it). The walk only ever produces plain
-/// '/'-separated names, so legitimate steps pass untouched.
+/// backslash separators or drive-prefix `:` components, intermediate
+/// symlinked directories, and paths whose join escapes the root.
 fn under(root: &Path, rel: &str) -> Option<PathBuf> {
     if rel.is_empty() {
         return None;
     }
+    let mut out = root.to_path_buf();
     for component in rel.split('/') {
-        if component.is_empty() || component == "." || component == ".." {
+        if component.is_empty()
+            || component == "."
+            || component == ".."
+            || component.contains('\\')
+            || component.contains(':')
+            || component.contains('\0')
+        {
             return None;
         }
-        if cfg!(windows) && component.contains('\\') {
+        if out != root && std::fs::symlink_metadata(&out).is_ok_and(|m| m.file_type().is_symlink())
+        {
             return None;
         }
+        out.push(component);
     }
-    let joined = root.join(rel);
-    joined.starts_with(root).then_some(joined)
+    out.starts_with(root).then_some(out)
 }
 
 /// Verifies that `path` exists and is a directory, mirroring the

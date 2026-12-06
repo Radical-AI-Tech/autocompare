@@ -112,9 +112,14 @@ export default function V2HexCompare({
   }, [leftPath, rightPath]);
 
   const loadPage = useCallback(async (sessionId: string, off: number): Promise<void> => {
-    const pg = await hexGetPage(sessionId, off, PAGE_BYTES);
-    setPage(pg);
-    setOffset(pg.offset);
+    try {
+      const pg = await hexGetPage(sessionId, off, PAGE_BYTES);
+      setError(null);
+      setPage(pg);
+      setOffset(pg.offset);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
   }, []);
 
   const runCompare = useCallback(

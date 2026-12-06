@@ -1705,3 +1705,67 @@ fn test_edge_fixture_snapshot_match() {
     assert!(xml_out.contains("old-start=\"999999\""));
     assert!(xml_out.contains("Child XML</child-report>"));
 }
+
+#[test]
+fn test_html_href_scheme_sanitization() {
+    let input = ReportInput::new("href-xss", Vec::new(), DiffStats::default());
+
+    for unsafe_href in [
+        "javascript:alert(1)",
+        "  JaVaScRiPt:alert(1)",
+        "java\tscript:alert(1)",
+        "java\nscript:alert(1)",
+        "data:text/html,<script>alert(1)</script>",
+        "vbscript:msgbox(1)",
+        "file:///etc/passwd",
+        "http:javascript:alert(1)",
+        "https:data:text/html,hi",
+        "//evil.example/phish",
+        "",
+        "   ",
+    ] {
+        let html = HtmlReportBuilder::color(&input)
+            .with_breadcrumb("Crumb", unsafe_href)
+            .with_child_anchor("Child", unsafe_href)
+            .render();
+        assert!(
+            html.contains("<a class=\"parent-report-link\" href=\"#\">Crumb</a>"),
+            "unsafe breadcrumb href {unsafe_href:?} was not sanitized: {html}"
+        );
+        assert!(
+            html.contains("<a class=\"child-report-anchor\" href=\"#\">Child</a>"),
+            "unsafe child href {unsafe_href:?} was not sanitized: {html}"
+        );
+
+        let html_parent = HtmlReportBuilder::color(&input)
+            .with_parent_anchor("Parent", unsafe_href)
+            .render();
+        assert!(
+            html_parent.contains(
+                "<a class=\"parent-report-link\" href=\"#\">&larr; Back to Parent Report: Parent</a>"
+            ),
+            "unsafe parent href {unsafe_href:?} was not sanitized: {html_parent}"
+        );
+    }
+
+    for safe_href in [
+        "sub/report.html",
+        "../index.html?view=split&mode=dark#top",
+        "/reports/latest.html",
+        "#section-2",
+        "?filter=diffs",
+        "dir/item:v1.html",
+        "http://localhost:8080/report.html?x=1&y=2",
+        "HTTPS://example.com/diff#hunk-1",
+    ] {
+        let html = HtmlReportBuilder::color(&input)
+            .with_parent_anchor("Parent", safe_href)
+            .with_child_anchor("Child", safe_href)
+            .render();
+        let expected_escaped = safe_href.replace('&', "&amp;");
+        assert!(
+            html.contains(&format!("href=\"{expected_escaped}\"")),
+            "safe href {safe_href:?} should be preserved in HTML: {html}"
+        );
+    }
+}

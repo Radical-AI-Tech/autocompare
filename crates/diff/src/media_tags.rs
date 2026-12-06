@@ -543,6 +543,9 @@ fn parse_mp4_ilst(data: &[u8], tags: &mut MediaTags) {
             Some(b) => u32::from_be_bytes(b.try_into().unwrap_or([0; 4])) as usize,
             None => break,
         };
+        if size < 8 {
+            break;
+        }
         let atom_type = match data.get(pos + 4..pos + 8) {
             Some(b) => b,
             None => break,
@@ -1173,5 +1176,49 @@ mod tests {
                 .iter()
                 .any(|(f, v)| f == "Disc Total" && v == "3")
         );
+    }
+
+    #[test]
+    fn test_mp4_ilst_breaks_on_zero_and_short_atom_sizes() {
+        // Valid title atom followed by a 0-size atom (must not loop forever).
+        let mut ilst_zero = Vec::new();
+        ilst_zero.extend_from_slice(&mp4_atom(b"\xa9nam", &mp4_data_atom(b"KeepMe")));
+        ilst_zero.extend_from_slice(&0u32.to_be_bytes());
+        ilst_zero.extend_from_slice(b"junk");
+        let moov_zero = mp4_atom(
+            b"moov",
+            &mp4_atom(
+                b"udta",
+                &mp4_atom(
+                    b"meta",
+                    &[&[0u8; 4][..], &mp4_atom(b"ilst", &ilst_zero)].concat(),
+                ),
+            ),
+        );
+        let tags_zero = read_mp4_tags(&moov_zero);
+        assert!(tags_zero.is_some());
+        if let Some(tags) = tags_zero {
+            assert_eq!(tags.title.as_deref(), Some("KeepMe"));
+        }
+
+        // Short atom (size = 4 < 8) followed by trailing bytes that would look like an atom if misaligned.
+        let mut ilst_short = Vec::new();
+        ilst_short.extend_from_slice(&4u32.to_be_bytes());
+        ilst_short.extend_from_slice(&mp4_atom(b"\xa9nam", &mp4_data_atom(b"Misaligned")));
+        let moov_short = mp4_atom(
+            b"moov",
+            &mp4_atom(
+                b"udta",
+                &mp4_atom(
+                    b"meta",
+                    &[&[0u8; 4][..], &mp4_atom(b"ilst", &ilst_short)].concat(),
+                ),
+            ),
+        );
+        let tags_short = read_mp4_tags(&moov_short);
+        assert!(tags_short.is_some());
+        if let Some(tags) = tags_short {
+            assert_eq!(tags.title, None);
+        }
     }
 }

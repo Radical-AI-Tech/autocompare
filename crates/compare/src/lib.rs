@@ -27,9 +27,10 @@ pub use format_converter::{
     CanonicalJsonPlugin, FORMATS_TOML_FILENAME, FormatConvertError, FormatConverterPlugin,
     FormatConverterRegistry, FormatDescriptor, FormatPluginRegistry, FormatRule, FormatTransform,
     FormatTransformKind, MAX_CONVERTER_OUTPUT_BYTES, MAX_FORMATS_TOML_BYTES, RuleConverterPlugin,
-    builtin_format_plugins, default_format_plugin_registry, load_format_plugin_registry_from_paths,
-    load_format_plugin_registry_from_paths_with_base, merge_formats_toml_into_registry,
-    read_effective_formats_toml_from_paths, save_formats_toml_file,
+    builtin_format_plugins, default_format_plugin_registry, ensure_no_new_external_converters,
+    load_format_plugin_registry_from_paths, load_format_plugin_registry_from_paths_with_base,
+    merge_formats_toml_into_registry, read_effective_formats_toml_from_paths,
+    save_formats_toml_file,
 };
 pub use jobs::{JobHandle, JobProgress, JobRunner};
 pub use media::{AudioTolerance, compare_audio_files_with_tolerance, compare_audio_uris_with_vfs};

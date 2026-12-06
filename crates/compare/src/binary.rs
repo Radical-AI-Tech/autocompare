@@ -458,29 +458,11 @@ fn read_capped(path: &Path) -> Result<Vec<u8>> {
             read_vfs_or_local_file_bytes(&vfs, &path_str, ALIGNED_HEX_MAX_BYTES as u64)?;
         return Ok(bytes);
     }
-    let size = file_size(path)?;
-    if size > ALIGNED_HEX_MAX_BYTES as u64 {
-        return Err(Error::Unsupported {
-            path: path.display().to_string(),
-            what: "file too large for aligned hex compare (16 MiB cap)",
-        });
-    }
-    match std::fs::read(path) {
-        Ok(bytes) => {
-            if bytes.len() > ALIGNED_HEX_MAX_BYTES {
-                Err(Error::Unsupported {
-                    path: path.display().to_string(),
-                    what: "file too large for aligned hex compare (16 MiB cap)",
-                })
-            } else {
-                Ok(bytes)
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(Error::Missing {
-            path: path.display().to_string(),
-        }),
-        Err(e) => Err(io_error(path, e)),
-    }
+    crate::text::read_local_file_capped(
+        path,
+        ALIGNED_HEX_MAX_BYTES as u64,
+        "file too large for aligned hex compare (16 MiB cap)",
+    )
 }
 
 /// Copies one aligned run into 64-byte hunks.

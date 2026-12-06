@@ -63,20 +63,10 @@ fn mint_session_id() -> String {
     format!("sess-{millis}-{counter}")
 }
 
-/// Atomic write (sibling `.tmp` file + rename) used for confined report files.
+/// Durable atomic write (unique temp + fsync + rename) used for confined report files.
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let mut tmp: std::ffi::OsString = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp_path = PathBuf::from(tmp);
-    if let Err(source) = std::fs::write(&tmp_path, bytes) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(format!("writing {} failed: {source}", path.display()));
-    }
-    if let Err(source) = std::fs::rename(&tmp_path, path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(format!("writing {} failed: {source}", path.display()));
-    }
-    Ok(())
+    autocompare_sessions::write_file_atomic(path, bytes)
+        .map_err(|source| format!("writing {} failed: {source}", path.display()))
 }
 
 /// Resolve `raw` to a path confined to the system temp directory:
@@ -88,6 +78,13 @@ fn confined_tmp_path(raw: &str) -> Result<PathBuf, String> {
     }
     let base = std::env::temp_dir();
     let candidate = Path::new(raw);
+    // `Path::starts_with` is lexical, so `../` segments could walk out of the temp dir.
+    if candidate
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("out_path must not contain '..' segments".to_string());
+    }
     let joined = if candidate.is_absolute() {
         candidate.to_path_buf()
     } else {

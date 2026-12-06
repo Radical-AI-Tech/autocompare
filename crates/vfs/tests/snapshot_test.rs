@@ -3,9 +3,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use autocompare_vfs::{
-    BCSS_SCHEMA_VERSION, LocalFs, SnapshotDocument, SnapshotEntry, SnapshotFs, Vfs, VfsError,
-    VfsPath, WalkOptions, create_snapshot, deserialize_bcss, serialize_bcss_compressed,
-    serialize_bcss_json,
+    BCSS_SCHEMA_VERSION, LocalFs, MAX_SNAPSHOT_BYTES, SnapshotDocument, SnapshotEntry, SnapshotFs,
+    Vfs, VfsError, VfsPath, WalkOptions, create_snapshot, deserialize_bcss,
+    serialize_bcss_compressed, serialize_bcss_json,
     snapshot::create_snapshot_with_options,
     trait_def::{FakeRemoteFs, RemoteConnectionState, RemoteEndpoint, RemoteKind, RemoteVfs},
 };
@@ -487,6 +487,79 @@ fn test_vfs_walk_options_and_cycle_refusal() {
     assert!(entries.iter().any(|e| e.name == "a"));
     assert!(entries.iter().any(|e| e.name == "b"));
     assert!(!entries.iter().any(|e| e.name == "leaf.txt"));
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_snapshot_caps_gzip_bomb_and_oversized_file() {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::Write;
+
+    // 1. Gzip bomb expanding past MAX_SNAPSHOT_BYTES must be rejected cleanly.
+    let oversized_len = usize::try_from(MAX_SNAPSHOT_BYTES).unwrap() + 1;
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+    let chunk = vec![b' '; 1024 * 1024];
+    let mut remaining = oversized_len;
+    while remaining > 0 {
+        let take = remaining.min(chunk.len());
+        encoder.write_all(chunk.get(..take).unwrap()).unwrap();
+        remaining -= take;
+    }
+    let gz_bomb = encoder.finish().unwrap();
+
+    let err = deserialize_bcss(&gz_bomb).unwrap_err();
+    assert!(matches!(err, VfsError::FileTooLarge { .. }));
+
+    // 2. SnapshotFs::open_file rejects sparse files exceeding MAX_SNAPSHOT_BYTES.
+    let temp_dir = std::env::temp_dir().join(format!("vfs_snap_cap_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let huge_snap = temp_dir.join("huge.bcss");
+    let file = std::fs::File::create(&huge_snap).unwrap();
+    file.set_len(MAX_SNAPSHOT_BYTES + 1).unwrap();
+
+    let open_err = SnapshotFs::open_file(&huge_snap).unwrap_err();
+    assert!(matches!(open_err, VfsError::FileTooLarge { .. }));
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_snapshot_save_files_atomic_overwrite_and_cleanup() {
+    let temp_dir = std::env::temp_dir().join(format!("vfs_snap_atomic_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).unwrap();
+
+    let doc_v1 = SnapshotDocument::new("v1");
+    let snap_v1 = SnapshotFs::new(doc_v1).unwrap();
+    let doc_v2 = SnapshotDocument::new("v2");
+    let snap_v2 = SnapshotFs::new(doc_v2).unwrap();
+
+    let json_path = temp_dir.join("snap.json");
+    let bcss_path = temp_dir.join("snap.bcss");
+
+    snap_v1.save_json_file(&json_path).unwrap();
+    snap_v2.save_json_file(&json_path).unwrap();
+    assert_eq!(SnapshotFs::open_file(&json_path).unwrap().root_name(), "v2");
+
+    snap_v1.save_compressed_file(&bcss_path).unwrap();
+    snap_v2.save_compressed_file(&bcss_path).unwrap();
+    assert_eq!(SnapshotFs::open_file(&bcss_path).unwrap().root_name(), "v2");
+
+    // Failing rename over an existing directory must clean up temp files.
+    let blocking_dir = temp_dir.join("existing_dir");
+    std::fs::create_dir_all(&blocking_dir).unwrap();
+    assert!(snap_v1.save_json_file(&blocking_dir).is_err());
+    assert!(snap_v1.save_compressed_file(&blocking_dir).is_err());
+
+    let mut names: Vec<_> = std::fs::read_dir(&temp_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, vec!["existing_dir", "snap.bcss", "snap.json"]);
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }

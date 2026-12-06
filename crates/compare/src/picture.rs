@@ -77,19 +77,15 @@ fn finish_picture_compare(
     Ok(PictureComparison { diff })
 }
 
-/// Reads a file's bytes; a missing path is [`Error::Missing`], any
+/// Reads a file's bytes up to [`MAX_VFS_TEXT_FILE_BYTES`]; a missing path is
+/// [`Error::Missing`], oversized files are [`Error::Unsupported`], and any
 /// other failure is [`Error::Io`].
 fn read_bytes(path: &Path) -> Result<Vec<u8>> {
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(bytes),
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => Err(Error::Missing {
-            path: path.display().to_string(),
-        }),
-        Err(source) => Err(Error::Io {
-            path: path.display().to_string(),
-            source,
-        }),
-    }
+    crate::text::read_local_file_capped(
+        path,
+        MAX_VFS_TEXT_FILE_BYTES,
+        "file exceeds maximum text stream size limit",
+    )
 }
 
 /// Decodes one side's image bytes (PNG, BMP or P6 PPM via format sniffing);

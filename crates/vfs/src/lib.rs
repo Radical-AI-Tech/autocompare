@@ -10,6 +10,15 @@
 
 #![forbid(unsafe_code)]
 
+/// Maximum uncompressed size of a single archive entry or `.bcss` snapshot payload (64 MiB).
+pub const MAX_ARCHIVE_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Maximum total size of an archive file or cumulative decompressed archive payload (1 GiB).
+pub const MAX_ARCHIVE_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Maximum serialized or decompressed size of a `.bcss` session snapshot (64 MiB).
+pub const MAX_SNAPSHOT_BYTES: u64 = MAX_ARCHIVE_ENTRY_BYTES;
+
 pub mod archive_tar;
 pub mod archive_zip;
 pub mod error;

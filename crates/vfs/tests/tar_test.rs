@@ -10,7 +10,8 @@ use flate2::write::GzEncoder;
 use tar::{Builder, Header};
 
 use autocompare_vfs::{
-    LocalFs, TarGzFs, Vfs, VfsError, VfsPath, WalkOptions,
+    LocalFs, MAX_ARCHIVE_ENTRY_BYTES, MAX_ARCHIVE_TOTAL_BYTES, TarGzFs, Vfs, VfsError, VfsPath,
+    WalkOptions,
     archive_tar::{
         ArchiveFs, create_tar_archive, create_tar_from_vfs, create_tar_gz_archive,
         create_tar_gz_from_vfs,
@@ -269,4 +270,28 @@ fn test_archive_fs_tar_polymorphic() {
 
     assert!(archive.as_tar_gz().is_some());
     assert!(archive.as_zip().is_none());
+}
+
+#[test]
+fn test_tar_caps_oversized_entry_and_oversized_file() {
+    // 1. Entry exceeding MAX_ARCHIVE_ENTRY_BYTES inside tar.gz must be rejected.
+    let bomb_path = VfsPath::new("bomb.bin").unwrap();
+    let payload_len = usize::try_from(MAX_ARCHIVE_ENTRY_BYTES).unwrap() + 1;
+    let payload = vec![0u8; payload_len];
+    let gz_bomb = create_tar_gz_archive(&[(&bomb_path, payload.as_slice())]).unwrap();
+    drop(payload);
+
+    let err = TarGzFs::from_bytes(&gz_bomb).unwrap_err();
+    assert!(matches!(err, VfsError::FileTooLarge { .. }));
+
+    // 2. TarGzFs::open_file rejects sparse files exceeding MAX_ARCHIVE_TOTAL_BYTES.
+    let temp_dir = std::env::temp_dir().join(format!("vfs_tar_cap_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_dir);
+    fs::create_dir_all(&temp_dir).unwrap();
+    let huge_path = temp_dir.join("huge.tar.gz");
+    let huge_file = File::create(&huge_path).unwrap();
+    huge_file.set_len(MAX_ARCHIVE_TOTAL_BYTES + 1).unwrap();
+    let open_err = TarGzFs::open_file(&huge_path).unwrap_err();
+    assert!(matches!(open_err, VfsError::FileTooLarge { .. }));
+    let _ = fs::remove_dir_all(&temp_dir);
 }

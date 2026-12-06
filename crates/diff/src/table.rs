@@ -930,6 +930,9 @@ fn parse_shared_strings(data: &[u8]) -> Vec<String> {
     strings
 }
 
+/// Maximum column count in Excel OOXML worksheets (`A`..=`XFD`).
+const MAX_XLSX_COLS: usize = 16_384;
+
 fn parse_sheet_xml(data: &[u8], shared_strings: &[String]) -> Table {
     let text = String::from_utf8_lossy(data);
     let mut rows: Vec<Vec<String>> = Vec::new();
@@ -962,37 +965,43 @@ fn parse_sheet_xml(data: &[u8], shared_strings: &[String]) -> Table {
             };
             let cell_chunk = after_c.get(..c_end).unwrap_or("");
 
-            // Parse column coordinate from r="A1"
-            let col_idx = parse_cell_col_index(cell_chunk);
-            let is_shared = cell_chunk.contains("t=\"s\"");
+            // Parse column coordinate from r="A1"; skip out-of-range or malformed refs.
+            if let Some(col_idx) = parse_cell_col_index(cell_chunk) {
+                let is_shared = cell_chunk.contains("t=\"s\"");
 
-            let val = if let (Some(v_start), Some(v_end)) =
-                (cell_chunk.find("<v>"), cell_chunk.find("</v>"))
-            {
-                let raw_val = cell_chunk.get(v_start + 3..v_end).unwrap_or("");
-                if is_shared {
-                    if let Ok(idx) = raw_val.trim().parse::<usize>() {
-                        shared_strings.get(idx).cloned().unwrap_or_default()
+                let val = if let (Some(v_start), Some(v_end)) =
+                    (cell_chunk.find("<v>"), cell_chunk.find("</v>"))
+                {
+                    let raw_val = cell_chunk.get(v_start + 3..v_end).unwrap_or("");
+                    if is_shared {
+                        if let Ok(idx) = raw_val.trim().parse::<usize>() {
+                            shared_strings.get(idx).cloned().unwrap_or_default()
+                        } else {
+                            raw_val.to_string()
+                        }
                     } else {
                         raw_val.to_string()
                     }
+                } else if let (Some(t_start), Some(t_end)) =
+                    (cell_chunk.find("<t>"), cell_chunk.find("</t>"))
+                {
+                    cell_chunk.get(t_start + 3..t_end).unwrap_or("").to_string()
                 } else {
-                    raw_val.to_string()
-                }
-            } else if let (Some(t_start), Some(t_end)) =
-                (cell_chunk.find("<t>"), cell_chunk.find("</t>"))
-            {
-                cell_chunk.get(t_start + 3..t_end).unwrap_or("").to_string()
-            } else {
-                String::new()
-            };
+                    String::new()
+                };
 
-            row_cells.push((col_idx, val));
+                row_cells.push((col_idx, val));
+            }
             cell_rest = after_c.get(c_end..).unwrap_or("");
         }
 
         if !row_cells.is_empty() {
-            let max_col = row_cells.iter().map(|(c, _)| *c).max().unwrap_or(0);
+            let max_col = row_cells
+                .iter()
+                .map(|(c, _)| *c)
+                .max()
+                .unwrap_or(0)
+                .min(MAX_XLSX_COLS.saturating_sub(1));
             let mut full_row = vec![String::new(); max_col.saturating_add(1)];
             for (col, val) in row_cells {
                 if let Some(slot) = full_row.get_mut(col) {
@@ -1011,23 +1020,45 @@ fn parse_sheet_xml(data: &[u8], shared_strings: &[String]) -> Table {
     }
 }
 
-fn parse_cell_col_index(cell_xml: &str) -> usize {
-    if let Some(r_pos) = cell_xml.find("r=\"") {
-        let after_r = cell_xml.get(r_pos + 3..).unwrap_or("");
-        if let Some(quote_pos) = after_r.find('"') {
-            let coord = after_r.get(..quote_pos).unwrap_or("");
-            let letters: String = coord.chars().filter(|c| c.is_ascii_alphabetic()).collect();
-            let mut col = 0usize;
-            for ch in letters.chars() {
-                let val = (ch.to_ascii_uppercase() as usize)
-                    .saturating_sub('A' as usize)
-                    .saturating_add(1);
-                col = col.saturating_mul(26).saturating_add(val);
-            }
-            return col.saturating_sub(1);
+fn parse_cell_col_index(cell_xml: &str) -> Option<usize> {
+    let open_tag = cell_xml.split('>').next().unwrap_or("");
+    let r_pos = open_tag
+        .match_indices("r=\"")
+        .find(|&(pos, _)| {
+            pos > 0
+                && open_tag
+                    .as_bytes()
+                    .get(pos.saturating_sub(1))
+                    .is_some_and(u8::is_ascii_whitespace)
+        })
+        .map(|(pos, _)| pos);
+
+    let Some(r_pos) = r_pos else {
+        return Some(0);
+    };
+
+    let after_r = open_tag.get(r_pos.saturating_add(3)..)?;
+    let quote_pos = after_r.find('"')?;
+    let coord = after_r.get(..quote_pos)?.trim();
+
+    let mut col = 0usize;
+    let mut letter_count = 0usize;
+    for b in coord.bytes().take_while(u8::is_ascii_alphabetic) {
+        letter_count = letter_count.saturating_add(1);
+        let val = usize::from(b.to_ascii_uppercase().saturating_sub(b'A')).saturating_add(1);
+        col = col.checked_mul(26)?.checked_add(val)?;
+        if col > MAX_XLSX_COLS {
+            return None;
         }
     }
-    0
+    if letter_count == 0 {
+        return None;
+    }
+    let rest = coord.get(letter_count..)?;
+    if !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(col.saturating_sub(1))
 }
 
 fn unescape_xml(val: &str) -> String {

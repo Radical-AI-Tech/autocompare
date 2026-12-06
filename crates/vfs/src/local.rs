@@ -387,6 +387,11 @@ impl Vfs for LocalFs {
         if self.readonly {
             return Err(VfsError::ReadOnly);
         }
+        if path.is_root() {
+            return Err(VfsError::InvalidPath(
+                "cannot write_atomic to VFS root".to_string(),
+            ));
+        }
 
         let target_phys = self.resolve(path)?;
         self.check_traversal_escape(&target_phys, path)?;

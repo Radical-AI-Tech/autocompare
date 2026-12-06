@@ -77,13 +77,14 @@ fn map_vfs_read_err(uri: &str, err: VfsError) -> Error {
     }
 }
 
-fn read_local_file_with_meta(
+fn read_local_file_with_meta_capped(
     path: &Path,
     display_label: &str,
     max_bytes: u64,
+    over_cap_what: &'static str,
 ) -> Result<(Vec<u8>, Option<FileStatMeta>)> {
-    let meta = match std::fs::metadata(path) {
-        Ok(m) => m,
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err(Error::Missing {
                 path: display_label.to_string(),
@@ -96,16 +97,20 @@ fn read_local_file_with_meta(
             });
         }
     };
+    let meta = file.metadata().map_err(|e| Error::Io {
+        path: display_label.to_string(),
+        source: e,
+    })?;
     if meta.is_dir() {
         return Err(Error::Io {
             path: display_label.to_string(),
             source: std::io::Error::other("is a directory"),
         });
     }
-    if meta.len() > max_bytes {
+    if meta.is_file() && meta.len() > max_bytes {
         return Err(Error::Unsupported {
             path: display_label.to_string(),
-            what: "file exceeds maximum text stream size limit",
+            what: over_cap_what,
         });
     }
     let mtime_unix = meta
@@ -113,11 +118,47 @@ fn read_local_file_with_meta(
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_secs());
-    let bytes = std::fs::read(path).map_err(|e| Error::Io {
-        path: display_label.to_string(),
-        source: e,
-    })?;
-    Ok((bytes, Some((meta.len(), mtime_unix))))
+
+    let mut bytes = Vec::new();
+    let limit = max_bytes.saturating_add(1);
+    file.take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|e| Error::Io {
+            path: display_label.to_string(),
+            source: e,
+        })?;
+    let actual_len = bytes.len() as u64;
+    if actual_len > max_bytes {
+        return Err(Error::Unsupported {
+            path: display_label.to_string(),
+            what: over_cap_what,
+        });
+    }
+    Ok((bytes, Some((actual_len, mtime_unix))))
+}
+
+fn read_local_file_with_meta(
+    path: &Path,
+    display_label: &str,
+    max_bytes: u64,
+) -> Result<(Vec<u8>, Option<FileStatMeta>)> {
+    read_local_file_with_meta_capped(
+        path,
+        display_label,
+        max_bytes,
+        "file exceeds maximum text stream size limit",
+    )
+}
+
+/// Reads a local file capped at `max_bytes` via `File::open` + `Read::take(cap + 1)`.
+pub(crate) fn read_local_file_capped(
+    path: &Path,
+    max_bytes: u64,
+    over_cap_what: &'static str,
+) -> Result<Vec<u8>> {
+    let label = path.display().to_string();
+    let (bytes, _) = read_local_file_with_meta_capped(path, &label, max_bytes, over_cap_what)?;
+    Ok(bytes)
 }
 
 /// Reads raw file bytes, logical file path (for extension/grammar matching), and `(size, mtime_unix)`
@@ -213,8 +254,8 @@ fn open_local_stream_with_size(
     display_label: &str,
     max_bytes: u64,
 ) -> Result<(Box<dyn Read + Send>, u64)> {
-    let meta = match std::fs::metadata(path) {
-        Ok(m) => m,
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err(Error::Missing {
                 path: display_label.to_string(),
@@ -227,22 +268,22 @@ fn open_local_stream_with_size(
             });
         }
     };
+    let meta = file.metadata().map_err(|e| Error::Io {
+        path: display_label.to_string(),
+        source: e,
+    })?;
     if meta.is_dir() {
         return Err(Error::Io {
             path: display_label.to_string(),
             source: std::io::Error::other("is a directory"),
         });
     }
-    if meta.len() > max_bytes {
+    if meta.is_file() && meta.len() > max_bytes {
         return Err(Error::Unsupported {
             path: display_label.to_string(),
             what: "file exceeds maximum stream size limit",
         });
     }
-    let file = std::fs::File::open(path).map_err(|source| Error::Io {
-        path: display_label.to_string(),
-        source,
-    })?;
     Ok((Box::new(file.take(max_bytes)), meta.len()))
 }
 
@@ -466,20 +507,11 @@ fn normalize_eol_line<'a>(line: &'a str, eol: Option<&str>) -> &'a str {
 
 /// Loads a text file for comparison. See the module documentation.
 pub(crate) fn load_lines(path: &Path) -> Result<Vec<String>> {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(Error::Missing {
-                path: path.display().to_string(),
-            });
-        }
-        Err(e) => {
-            return Err(Error::Io {
-                path: path.display().to_string(),
-                source: e,
-            });
-        }
-    };
+    let bytes = read_local_file_capped(
+        path,
+        MAX_VFS_TEXT_FILE_BYTES,
+        "file exceeds maximum text stream size limit",
+    )?;
     let text = String::from_utf8_lossy(&bytes);
     Ok(split_lines(&text))
 }
@@ -524,20 +556,11 @@ fn load_lines_with_opts_and_formats(
     opts: &TextOptions,
     formats: Option<&FormatPluginRegistry>,
 ) -> Result<(Vec<String>, Option<String>)> {
-    let raw_bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(Error::Missing {
-                path: path.display().to_string(),
-            });
-        }
-        Err(e) => {
-            return Err(Error::Io {
-                path: path.display().to_string(),
-                source: e,
-            });
-        }
-    };
+    let raw_bytes = read_local_file_capped(
+        path,
+        MAX_VFS_TEXT_FILE_BYTES,
+        "file exceeds maximum text stream size limit",
+    )?;
     let path_str = path.to_string_lossy();
     transform_and_decode_lines(raw_bytes, &path_str, &path_str, opts, formats)
 }
@@ -968,6 +991,29 @@ mod tests {
         assert!(all_equal(&rs_cmp.script));
         assert!(is_read_only_vfs_target(&vfs, &left_rs));
         assert!(vfs_uri_points_to_file(&vfs, &left_rs));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_local_file_capped_enforces_byte_limit() {
+        let dir = std::env::temp_dir().join(format!("compare-local-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let file = dir.join("sample.txt");
+        std::fs::write(&file, b"0123456789abcdef0123456789abcdef").expect("write");
+
+        let exact = read_local_file_capped(&file, 32, "too large").expect("exact cap succeeds");
+        assert_eq!(exact.len(), 32);
+
+        let err = read_local_file_capped(&file, 16, "too large").unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Unsupported {
+                what: "too large",
+                ..
+            }
+        ));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

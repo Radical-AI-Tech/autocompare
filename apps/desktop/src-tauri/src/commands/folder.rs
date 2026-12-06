@@ -399,7 +399,9 @@ pub fn folder_cancel(session: String) -> Result<FolderCancelDto, String> {
     Ok(FolderCancelDto { session, cancelled })
 }
 
-/// Safely joins a relative path onto `root`, rejecting absolute paths or `..` traversal.
+/// Safely joins a relative path onto `root`, rejecting absolute paths, `..` traversal
+/// and symlinked intermediate directories (which would resolve outside `root`).
+/// The final component is left to the caller, which decides how to treat a symlink.
 fn resolve_inside_root(root: &Path, rel_path: &str) -> Result<PathBuf, String> {
     let trimmed = rel_path.trim();
     if trimmed.is_empty() {
@@ -409,7 +411,17 @@ fn resolve_inside_root(root: &Path, rel_path: &str) -> Result<PathBuf, String> {
     let mut out = root.to_path_buf();
     for comp in rel.components() {
         match comp {
-            Component::Normal(part) => out.push(part),
+            Component::Normal(part) => {
+                if out != root
+                    && std::fs::symlink_metadata(&out).is_ok_and(|m| m.file_type().is_symlink())
+                {
+                    return Err(format!(
+                        "refusing to traverse symlinked directory: {}",
+                        out.display()
+                    ));
+                }
+                out.push(part);
+            }
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 return Err(format!("unsafe relative path rejected: {rel_path}"));
@@ -425,6 +437,12 @@ fn copy_recursive_no_symlinks(src: &Path, dst: &Path) -> Result<u64, String> {
         .map_err(|e| format!("reading metadata for {} failed: {e}", src.display()))?;
     if meta.file_type().is_symlink() {
         return Err(format!("refusing to follow symlink: {}", src.display()));
+    }
+    if std::fs::symlink_metadata(dst).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(format!(
+            "refusing to write through symlink: {}",
+            dst.display()
+        ));
     }
     if meta.is_dir() {
         std::fs::create_dir_all(dst)
@@ -993,6 +1011,29 @@ mod tests {
         .map_err(|e| format!("bcss-vs-dir compare must succeed: {e}"))?;
         assert!(bcss_dto.total >= 4);
         let _ = folder_cancel(bcss_dto.session);
+        let _ = std::fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_inside_root_rejects_symlinked_parents_and_traversal() -> Result<(), String> {
+        let base = std::env::temp_dir().join(format!("ac-folder-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("root");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(root.join("real")).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&outside).map_err(|e| e.to_string())?;
+        std::os::unix::fs::symlink(&outside, root.join("link")).map_err(|e| e.to_string())?;
+
+        assert!(resolve_inside_root(&root, "real/file.txt").is_ok());
+        assert!(
+            resolve_inside_root(&root, "link").is_ok(),
+            "final symlink is the caller's call"
+        );
+        assert!(resolve_inside_root(&root, "link/file.txt").is_err());
+        assert!(resolve_inside_root(&root, "../outside/file.txt").is_err());
+        assert!(resolve_inside_root(&root, "/etc/passwd").is_err());
         let _ = std::fs::remove_dir_all(&base);
         Ok(())
     }

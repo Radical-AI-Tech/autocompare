@@ -68,6 +68,22 @@ pub enum JobStatus {
     Cancelled,
 }
 
+/// Ensures a background worker thread that unwinds never leaves `status` stuck at `Running`.
+struct PanicStatusGuard {
+    status: Arc<Mutex<JobStatus>>,
+    finished: bool,
+}
+
+impl Drop for PanicStatusGuard {
+    fn drop(&mut self) {
+        if !self.finished
+            && let Ok(mut lock) = self.status.lock()
+        {
+            *lock = JobStatus::Failed;
+        }
+    }
+}
+
 /// Progress update sent from a running background job.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct JobProgress {
@@ -304,6 +320,10 @@ impl JobRunner {
 
         let thread_builder = thread::Builder::new().name(name.to_string());
         let thread_handle = thread_builder.spawn(move || {
+            let mut guard = PanicStatusGuard {
+                status: Arc::clone(&status_for_thread),
+                finished: false,
+            };
             let res = work(cancel_for_thread, progress_fn);
             if let Ok(mut lock) = status_for_thread.lock() {
                 *lock = match &res {
@@ -312,10 +332,19 @@ impl JobRunner {
                     Err(_) => JobStatus::Failed,
                 };
             }
+            guard.finished = true;
             res
         });
 
-        let thread = thread_handle.ok();
+        let thread = match thread_handle {
+            Ok(h) => Some(h),
+            Err(_) => {
+                if let Ok(mut lock) = status.lock() {
+                    *lock = JobStatus::Failed;
+                }
+                None
+            }
+        };
 
         JobHandle {
             cancel_flag,
@@ -358,6 +387,10 @@ impl JobRunner {
 
         let thread_builder = thread::Builder::new().name("autocompare-job".to_string());
         let thread_handle = thread_builder.spawn(move || {
+            let mut guard = PanicStatusGuard {
+                status: Arc::clone(&status_for_thread),
+                finished: false,
+            };
             let res = work(cancel_for_thread, progress_fn);
             if let Ok(mut lock) = status_for_thread.lock() {
                 *lock = match &res {
@@ -366,10 +399,19 @@ impl JobRunner {
                     Err(_) => JobStatus::Failed,
                 };
             }
+            guard.finished = true;
             res
         });
 
-        let thread = thread_handle.ok();
+        let thread = match thread_handle {
+            Ok(h) => Some(h),
+            Err(_) => {
+                if let Ok(mut lock) = status.lock() {
+                    *lock = JobStatus::Failed;
+                }
+                None
+            }
+        };
 
         JobHandle {
             cancel_flag,

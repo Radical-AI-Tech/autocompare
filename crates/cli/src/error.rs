@@ -62,8 +62,17 @@ impl From<autocompare_sessions::SessionError> for CliError {
 }
 
 impl CliError {
-    /// Maps any CLI error to process exit code 2.
+    /// Maps any CLI error to process exit code 2 (`diff(1)` convention).
     pub fn exit_code(&self) -> ExitCode {
         ExitCode::from(2)
+    }
+
+    /// Error exit code for `mode`: in Beyond Compare mode `2` means
+    /// "rules-based identical", so errors use BC's documented error code `100`.
+    pub fn exit_code_for(&self, mode: crate::outcome::ExitCodeMode) -> ExitCode {
+        match mode {
+            crate::outcome::ExitCodeMode::BeyondCompare => ExitCode::from(100),
+            _ => self.exit_code(),
+        }
     }
 }

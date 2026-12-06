@@ -6,7 +6,9 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { comparatorList, comparatorRun } from "../../ipc/comparators.ts";
 import { mockInvoke } from "../../ipc/mockAdapter.ts";
 import {
+  __setBrowserOpfsBridgeForTests,
   createOpfsBridgeClient,
+  getBrowserOpfsBridge,
   type MessageEndpointLike,
 } from "../../ipc/opfsBridge.ts";
 import {
@@ -565,5 +567,68 @@ describe("Task 3 — Dedicated Web Worker Wasm OPFS Bridge", () => {
     assert.equal(sessions[0]?.id, savedId);
     assert.equal(sessions[0]?.name, "Real Wasm redb OPFS Session");
     bridge2.dispose();
+  });
+
+  it("disposes client and terminates worker when opfs_ping fails in getBrowserOpfsBridge", async () => {
+    const prevWindowDesc = Object.getOwnPropertyDescriptor(globalThis, "window");
+    const prevNavigatorDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    const prevWorkerDesc = Object.getOwnPropertyDescriptor(globalThis, "Worker");
+    let terminated = false;
+
+    class FailingPingWorker {
+      private readonly messageListeners: Array<(ev: { readonly data?: OpfsWorkerResponse }) => void> = [];
+
+      addEventListener(
+        type: "message" | "error",
+        listener: (ev: { readonly data?: OpfsWorkerResponse }) => void,
+      ): void {
+        if (type === "message") {
+          this.messageListeners.push(listener);
+        }
+      }
+
+      postMessage(req: OpfsWorkerRequest): void {
+        queueMicrotask(() => {
+          for (const fn of this.messageListeners) {
+            fn({ data: { id: req.id, ok: false, error: "ping failed" } });
+          }
+        });
+      }
+
+      terminate(): void {
+        terminated = true;
+      }
+    }
+
+    Object.defineProperty(globalThis, "window", {
+      value: {},
+      configurable: true,
+      writable: true,
+    });
+    Object.defineProperty(globalThis, "navigator", {
+      value: { storage: { getDirectory: async () => ({}) } },
+      configurable: true,
+      writable: true,
+    });
+    Object.defineProperty(globalThis, "Worker", {
+      value: FailingPingWorker,
+      configurable: true,
+      writable: true,
+    });
+
+    __setBrowserOpfsBridgeForTests(null);
+    try {
+      const bridge = await getBrowserOpfsBridge();
+      assert.equal(bridge, null);
+      assert.equal(terminated, true);
+    } finally {
+      __setBrowserOpfsBridgeForTests(null);
+      if (prevWindowDesc) Object.defineProperty(globalThis, "window", prevWindowDesc);
+      else delete (globalThis as Record<string, unknown>).window;
+      if (prevNavigatorDesc) Object.defineProperty(globalThis, "navigator", prevNavigatorDesc);
+      else delete (globalThis as Record<string, unknown>).navigator;
+      if (prevWorkerDesc) Object.defineProperty(globalThis, "Worker", prevWorkerDesc);
+      else delete (globalThis as Record<string, unknown>).Worker;
+    }
   });
 });

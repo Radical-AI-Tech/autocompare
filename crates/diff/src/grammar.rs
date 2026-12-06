@@ -406,15 +406,18 @@ fn strip_comments_and_strings_with_state(
         // 1. If currently inside a multiline comment:
         if state.comment.is_inside_comment() {
             let bend = state.comment.active_block_end.clone().unwrap_or_default();
+            if bend.is_empty() {
+                state.comment.nesting_depth = 0;
+                state.comment.active_block_start = None;
+                state.comment.active_block_end = None;
+                state.comment.is_nested = false;
+                return out;
+            }
             let bstart = state.comment.active_block_start.clone().unwrap_or_default();
             let is_nested = state.comment.is_nested;
             let rest = line.get(curr_boff..).unwrap_or("");
 
-            let next_end = if !bend.is_empty() {
-                rest.find(&bend)
-            } else {
-                None
-            };
+            let next_end = rest.find(&bend);
             let next_start = if is_nested && !bstart.is_empty() {
                 rest.find(&bstart)
             } else {
@@ -454,6 +457,11 @@ fn strip_comments_and_strings_with_state(
         // 2. If currently inside a multiline string:
         if state.string.is_inside_string() {
             let send = state.string.active_end_delim.clone().unwrap_or_default();
+            if send.is_empty() {
+                state.string.active_end_delim = None;
+                state.string.escape_char = None;
+                continue;
+            }
             let esc = state.string.escape_char;
             let rest = line.get(curr_boff..).unwrap_or("");
             let mut found_end: Option<usize> = None;
@@ -507,6 +515,9 @@ fn strip_comments_and_strings_with_state(
         // Check if string literal opens first
         let mut string_candidate: Option<(usize, &StringLiteralRule)> = None;
         for srule in string_rules {
+            if srule.start.is_empty() || srule.end.is_empty() {
+                continue;
+            }
             if let Some(pos) = rest.find(&srule.start) {
                 match string_candidate {
                     Some((best_pos, _)) if pos < best_pos => {
@@ -526,11 +537,14 @@ fn strip_comments_and_strings_with_state(
 
         for crule in comment_rules {
             if let Some(ref prefix) = crule.line_prefix
+                && !prefix.is_empty()
                 && let Some(pos) = rest.find(prefix)
             {
                 line_comment_pos = Some(line_comment_pos.map_or(pos, |p| p.min(pos)));
             }
-            if let (Some(bstart), Some(_)) = (&crule.block_start, &crule.block_end)
+            if let (Some(bstart), Some(bend)) = (&crule.block_start, &crule.block_end)
+                && !bstart.is_empty()
+                && !bend.is_empty()
                 && let Some(pos) = rest.find(bstart)
             {
                 match block_comment_candidate {
@@ -936,7 +950,7 @@ pub fn tokenize_line_with_parse_state<'a>(
         // Check string literals
         let mut string_match: Option<&StringLiteralRule> = None;
         for srule in string_rules {
-            if rest.starts_with(&srule.start) {
+            if !srule.start.is_empty() && !srule.end.is_empty() && rest.starts_with(&srule.start) {
                 string_match = Some(srule);
                 break;
             }
@@ -1014,12 +1028,15 @@ pub fn tokenize_line_with_parse_state<'a>(
 
         for rule in comment_rules {
             if let Some(ref prefix) = rule.line_prefix
+                && !prefix.is_empty()
                 && rest.starts_with(prefix)
             {
                 line_comment_match = true;
                 break;
             }
             if let (Some(bstart), Some(bend)) = (&rule.block_start, &rule.block_end)
+                && !bstart.is_empty()
+                && !bend.is_empty()
                 && rest.starts_with(bstart)
             {
                 block_match = Some((bstart.as_str(), bend.as_str(), rule.nested));
@@ -2008,5 +2025,57 @@ mod tests {
             compare_lines_importance("let s = \"hello\";", "let t = \"hello\";", &opt),
             Importance::ImportantDifference
         );
+    }
+
+    #[test]
+    fn test_empty_string_and_comment_delimiters_do_not_loop() {
+        let opt = GrammarOptions {
+            ignore_comments: true,
+            ignore_string_contents: true,
+            comment_rules: vec![
+                CommentRule {
+                    line_prefix: Some(String::new()),
+                    block_start: Some(String::new()),
+                    block_end: Some(String::new()),
+                    nested: false,
+                },
+                CommentRule {
+                    line_prefix: None,
+                    block_start: Some(String::new()),
+                    block_end: Some("*/".to_string()),
+                    nested: true,
+                },
+                CommentRule {
+                    line_prefix: None,
+                    block_start: Some("/*".to_string()),
+                    block_end: Some(String::new()),
+                    nested: false,
+                },
+            ],
+            string_rules: vec![
+                StringLiteralRule {
+                    start: String::new(),
+                    end: String::new(),
+                    escape: None,
+                    multiline: false,
+                },
+                StringLiteralRule {
+                    start: "\"".to_string(),
+                    end: String::new(),
+                    escape: None,
+                    multiline: true,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let line = "let x = \"abc\"; // keep";
+        assert_eq!(normalize_line(line, &opt), line);
+
+        let mut state = ParseState::default();
+        let toks =
+            tokenize_line_with_parse_state(line, &opt.comment_rules, &opt.string_rules, &mut state);
+        let rejoined: String = toks.iter().map(|t| t.text).collect();
+        assert_eq!(rejoined, line);
     }
 }
