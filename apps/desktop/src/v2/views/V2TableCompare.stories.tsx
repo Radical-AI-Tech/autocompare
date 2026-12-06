@@ -48,7 +48,7 @@ export const MultiSheetXlsxWorkbook: Story = {
     await expect(await canvas.findByTestId("v2/table-view")).toBeVisible();
     const sheetBar = await canvas.findByTestId("v2/table-sheet-bar", {}, { timeout: 5000 });
     await expect(sheetBar).toBeVisible();
-    const select = canvas.getByLabelText("Workbook sheet selector");
+    const select = canvas.getByLabelText("Workbook sheet");
     await userEvent.selectOptions(select, "Q1 Revenue");
     await expect(await canvas.findByText("LATAM", {}, { timeout: 5000 })).toBeVisible();
   },

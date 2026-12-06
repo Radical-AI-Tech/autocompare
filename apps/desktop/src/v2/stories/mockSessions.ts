@@ -1,8 +1,8 @@
 import type { SessionDocument } from "../../ipc/session";
+import { saveHomeSidebarPrefs } from "../utils/homePrefs";
+import { savePinnedSessionIds } from "../utils/sessionPrefs";
 
 const MOCK_SESSIONS_KEY = "autocompare:mockSessionStore:v1";
-const PINNED_SESSIONS_KEY = "autocompare:v2:pinnedSessions";
-const SIDEBAR_PREFS_KEY = "autocompare.v2.home.sidebar.v1";
 
 export const SAMPLE_SAVED_SESSIONS: Record<string, SessionDocument> = {
   "sess-api-diff": {
@@ -76,21 +76,15 @@ export function seedStorySessions(opts?: {
   if (typeof window === "undefined" || !window.localStorage) return;
   if (opts?.empty) {
     window.localStorage.setItem(MOCK_SESSIONS_KEY, JSON.stringify({}));
-    window.localStorage.setItem(PINNED_SESSIONS_KEY, JSON.stringify([]));
+    savePinnedSessionIds([]);
   } else {
     window.localStorage.setItem(MOCK_SESSIONS_KEY, JSON.stringify(SAMPLE_SAVED_SESSIONS));
-    window.localStorage.setItem(
-      PINNED_SESSIONS_KEY,
-      JSON.stringify(opts?.pinnedIds ?? ["sess-api-diff"]),
-    );
+    savePinnedSessionIds(opts?.pinnedIds ?? ["sess-api-diff"]);
   }
   if (opts?.sidebarOpen !== undefined || opts?.sidebarWidth !== undefined) {
-    window.localStorage.setItem(
-      SIDEBAR_PREFS_KEY,
-      JSON.stringify({
-        open: opts.sidebarOpen ?? true,
-        width: opts.sidebarWidth ?? 268,
-      }),
-    );
+    saveHomeSidebarPrefs({
+      open: opts.sidebarOpen ?? true,
+      width: opts.sidebarWidth ?? 268,
+    });
   }
 }

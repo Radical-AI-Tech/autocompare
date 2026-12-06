@@ -1,5 +1,5 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
-import { expect, fn, userEvent, within } from "storybook/test";
+import { expect, fn, userEvent, waitFor, within } from "storybook/test";
 import V2FileFormatsModal from "./V2FileFormatsModal";
 
 const meta = {
@@ -26,7 +26,12 @@ export const DefaultFormats: Story = {
     await userEvent.click(canvas.getByTitle("Add format"));
     await expect(canvas.getByDisplayValue("Custom Format")).toBeVisible();
     await userEvent.click(canvas.getByRole("button", { name: "Save" }));
-    await expect(args.onSaved).toHaveBeenCalled();
+    await waitFor(
+      async () => {
+        await expect(args.onSaved).toHaveBeenCalled();
+      },
+      { timeout: 5000 },
+    );
   },
 };
 

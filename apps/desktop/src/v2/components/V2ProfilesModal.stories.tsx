@@ -33,7 +33,7 @@ export const GlobalTab: Story = {
 export const VfsSchemesTab: Story = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
-    await userEvent.click(canvas.getByRole("button", { name: "VFS Schemes" }));
+    await userEvent.click(canvas.getByRole("button", { name: "VFS Providers" }));
     await expect(canvas.getByText("zip://")).toBeVisible();
   },
 };

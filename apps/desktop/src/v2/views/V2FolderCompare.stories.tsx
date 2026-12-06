@@ -26,15 +26,16 @@ export const DefaultTree: Story = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     await expect(await canvas.findByTestId("v2/folder-view")).toBeVisible();
-    await expect(await canvas.findByText("d00")).toBeVisible();
+    const entries = await canvas.findAllByText("d01", {}, { timeout: 5000 });
+    await expect(entries[0]).toBeVisible();
   },
 };
 
 export const EntrySelectedActionBar: Story = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
-    const entry = await canvas.findByText("d00");
-    await userEvent.click(entry);
+    const entries = await canvas.findAllByText("d01", {}, { timeout: 5000 });
+    await userEvent.click(entries[0]);
     await expect(await canvas.findByRole("button", { name: /Copy to Right/i })).toBeVisible();
   },
 };

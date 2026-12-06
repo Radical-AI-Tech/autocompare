@@ -17,6 +17,18 @@ interface StoryIndexJson {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const indexPath = path.resolve(__dirname, "../../storybook-static/index.json");
+const desktopRoot = path.resolve(__dirname, "../..");
+
+function loadAxeSource(): string | null {
+  const candidates = fs.globSync("node_modules/.pnpm/axe-core*/node_modules/axe-core/axe.min.js", {
+    cwd: desktopRoot,
+  });
+  const first = candidates[0];
+  if (!first) return null;
+  return fs.readFileSync(path.join(desktopRoot, first), "utf8");
+}
+
+const AXE_SOURCE = loadAxeSource();
 
 function loadStories(): StoryEntry[] {
   if (!fs.existsSync(indexPath)) {
@@ -149,6 +161,37 @@ async function openStoryAndVerify(
   expect(consoleErrors, `${story.id} (${theme}) console.error`).toEqual([]);
   expect(pageErrors, `${story.id} (${theme}) pageerror`).toEqual([]);
   expect(failedAssets, `${story.id} (${theme}) failed requests`).toEqual([]);
+
+  // Enforce Dark-mode WCAG AA accessibility via axe-core (Light is enforced by Vitest addon-a11y)
+  if (theme === "dark" && AXE_SOURCE && !isEmptyStory) {
+    await page.addScriptTag({ content: AXE_SOURCE });
+    const violations = await page.evaluate(async () => {
+      const w = window as unknown as {
+        axe?: {
+          run: (
+            el: Element,
+          ) => Promise<{ violations: Array<{ id: string; nodes: Array<{ html: string }> }> }>;
+        };
+      };
+      const root = document.getElementById("storybook-root") ?? document.body;
+      for (let attempt = 0; attempt < 20; attempt += 1) {
+        try {
+          const res = await w.axe!.run(root);
+          return res.violations.map(
+            (v) => `${v.id} (${v.nodes.length}): ${v.nodes[0]?.html.slice(0, 90) ?? ""}`,
+          );
+        } catch (err) {
+          if (String(err).includes("Axe is already running") && attempt < 19) {
+            await new Promise((r) => setTimeout(r, 60));
+            continue;
+          }
+          throw err;
+        }
+      }
+      return [];
+    });
+    expect(violations, `${story.id} (dark) axe-core violations`).toEqual([]);
+  }
 }
 
 test.describe("Storybook Visual Regression (Light & Dark)", () => {
