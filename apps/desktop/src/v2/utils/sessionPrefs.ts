@@ -124,3 +124,85 @@ export function saveFileWatchMode(mode: FileWatchMode): void {
     window.dispatchEvent(new CustomEvent("autocompare:filewatch-changed", { detail: safe }));
   }
 }
+
+export interface RecentSessionEntry {
+  readonly id: string;
+  readonly kind: Exclude<SessionKind, "home">;
+  readonly leftPath: string;
+  readonly rightPath: string;
+  readonly title: string;
+  readonly openedAt: number;
+}
+
+const RECENT_SESSIONS_KEY = "autocompare.v2.recentSessions";
+const MAX_RECENT_SESSIONS = 20;
+export const RECENT_SESSIONS_CHANGED_EVENT = "autocompare:recent-sessions-changed";
+
+function getBrowserStorage(): Storage | null {
+  try {
+    return typeof window !== "undefined" && window.localStorage ? window.localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+export function loadRecentSessions(): RecentSessionEntry[] {
+  const storage = getBrowserStorage();
+  if (!storage) return [];
+  try {
+    const raw = storage.getItem(RECENT_SESSIONS_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is RecentSessionEntry =>
+        typeof item === "object" &&
+        item !== null &&
+        typeof (item as RecentSessionEntry).id === "string" &&
+        typeof (item as RecentSessionEntry).kind === "string" &&
+        typeof (item as RecentSessionEntry).title === "string",
+    );
+  } catch {
+    return [];
+  }
+}
+
+function saveRecentSessions(items: readonly RecentSessionEntry[]): void {
+  const storage = getBrowserStorage();
+  if (storage) {
+    try {
+      storage.setItem(RECENT_SESSIONS_KEY, JSON.stringify(items));
+    } catch {
+      // Ignore quota/storage errors
+    }
+  }
+  if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+    window.dispatchEvent(new CustomEvent(RECENT_SESSIONS_CHANGED_EVENT));
+  }
+}
+
+export function recordRecentSession(
+  entry: Omit<RecentSessionEntry, "id" | "openedAt">,
+): RecentSessionEntry[] {
+  const current = loadRecentSessions();
+  const deduped = current.filter(
+    (r) => !(r.kind === entry.kind && r.leftPath === entry.leftPath && r.rightPath === entry.rightPath),
+  );
+  const nextItem: RecentSessionEntry = {
+    id: `${entry.kind}:${entry.leftPath}:${entry.rightPath}`,
+    kind: entry.kind,
+    leftPath: entry.leftPath,
+    rightPath: entry.rightPath,
+    title: entry.title,
+    openedAt: Date.now(),
+  };
+  const next = [nextItem, ...deduped].slice(0, MAX_RECENT_SESSIONS);
+  saveRecentSessions(next);
+  return next;
+}
+
+export function removeRecentSession(id: string): RecentSessionEntry[] {
+  const next = loadRecentSessions().filter((r) => r.id !== id);
+  saveRecentSessions(next);
+  return next;
+}

@@ -32,10 +32,7 @@ function mountApp(): void {
   );
 }
 
-// Auto-discover `/rpc-config.json` when served by `autocompare web --dist ...`,
-// bounded so local Tauri / mock startup never stalls.
-const bootstrapTimeout = new Promise<null>((resolve) => {
-  setTimeout(() => resolve(null), 350);
-});
-
-void Promise.race([bootstrapHttpRpcFromOrigin(), bootstrapTimeout]).finally(mountApp);
+// Kick off `/rpc-config.json` discovery in parallel (awaited lazily by `invoke()`),
+// so React mounts and paints immediately without network stall.
+void bootstrapHttpRpcFromOrigin();
+mountApp();

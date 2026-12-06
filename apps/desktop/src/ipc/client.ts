@@ -31,15 +31,21 @@ let originRpcBootstrapPromise: Promise<HttpRpcConfig | null> | null = null;
  */
 export function bootstrapHttpRpcFromOrigin(): Promise<HttpRpcConfig | null> {
   if (originRpcBootstrapPromise) return originRpcBootstrapPromise;
-  if (typeof window === "undefined" || typeof fetch !== "function") {
+  if (
+    typeof window === "undefined" ||
+    typeof fetch !== "function" ||
+    !isOutsideTauri() ||
+    isForcedMockIpc()
+  ) {
     originRpcBootstrapPromise = Promise.resolve(null);
     return originRpcBootstrapPromise;
   }
-  const w = window as unknown as { __AUTOCOMPARE_RPC__?: HttpRpcConfig };
-  if (w.__AUTOCOMPARE_RPC__ && typeof w.__AUTOCOMPARE_RPC__.url === "string") {
-    originRpcBootstrapPromise = Promise.resolve(w.__AUTOCOMPARE_RPC__);
+  const existing = getHttpRpcConfig();
+  if (existing !== null) {
+    originRpcBootstrapPromise = Promise.resolve(existing);
     return originRpcBootstrapPromise;
   }
+  const w = window as unknown as { __AUTOCOMPARE_RPC__?: HttpRpcConfig };
   originRpcBootstrapPromise = fetch("/rpc-config.json", { cache: "no-store" })
     .then(async (resp) => {
       if (!resp.ok) return null;
@@ -107,7 +113,10 @@ async function httpRpcInvoke<T>(
 }
 
 export async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
-  const rpcCfg = getHttpRpcConfig();
+  let rpcCfg = getHttpRpcConfig();
+  if (rpcCfg === null && !isForcedMockIpc() && isOutsideTauri()) {
+    rpcCfg = await bootstrapHttpRpcFromOrigin();
+  }
   if (rpcCfg !== null && !isForcedMockIpc()) {
     return httpRpcInvoke<T>(rpcCfg, cmd, args);
   }

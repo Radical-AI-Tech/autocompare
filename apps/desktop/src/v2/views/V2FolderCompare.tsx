@@ -342,8 +342,10 @@ export default function V2FolderCompare({
           : effectiveEntries.filter((e) => e.status !== "same");
     if (collapsedDirs.size === 0) return base;
     return base.filter((e) => {
-      for (const dir of collapsedDirs) {
-        if (e.relPath.startsWith(`${dir}/`)) return false;
+      let slash = e.relPath.indexOf("/");
+      while (slash !== -1) {
+        if (collapsedDirs.has(e.relPath.slice(0, slash))) return false;
+        slash = e.relPath.indexOf("/", slash + 1);
       }
       return true;
     });

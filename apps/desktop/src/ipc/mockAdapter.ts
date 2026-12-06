@@ -1132,12 +1132,6 @@ export async function mockInvoke<T>(cmd: string, _args?: Record<string, unknown>
   // this path.
   const store = mockSessionStoreRead();
 
-  const dumped = await loadDumped();
-  if (dumped === null) {
-    // Fixture file missing: preserve the pre-4A empty-fixture behavior so
-    // every view degrades to its "empty" state instead of crashing.
-    return Promise.resolve([] as unknown as T);
-  }
   switch (cmd) {
     case "session_list": {
       return Object.entries(store).map(([id, doc]) => ({
@@ -1216,6 +1210,15 @@ export async function mockInvoke<T>(cmd: string, _args?: Record<string, unknown>
       const outPath = strArg(args, ["out_path", "outPath"], "autocompare-report.html");
       return (outPath.startsWith("/") ? outPath : `/tmp/${outPath}`) as unknown as T;
     }
+  }
+
+  const dumped = await loadDumped();
+  if (dumped === null) {
+    // Fixture file missing: preserve the pre-4A empty-fixture behavior so
+    // every view degrades to its "empty" state instead of crashing.
+    return Promise.resolve([] as unknown as T);
+  }
+  switch (cmd) {
     case "text_compare": {
       const leftPath = strArg(args, ["left"], "");
       const rightPath = strArg(args, ["right"], "");

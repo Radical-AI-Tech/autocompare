@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Search } from "lucide-react";
 
 export interface PaletteCommand {
@@ -27,11 +27,11 @@ export default function V2CommandPalette({
   const [idx, setIdx] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (open) {
       setQuery("");
       setIdx(0);
-      setTimeout(() => inputRef.current?.focus(), 10);
+      inputRef.current?.focus({ preventScroll: true });
     }
   }, [open]);
 
@@ -42,10 +42,6 @@ export default function V2CommandPalette({
       (c) => c.label.toLowerCase().includes(q) || c.category.toLowerCase().includes(q),
     );
   }, [commands, query]);
-
-  useEffect(() => {
-    setIdx(0);
-  }, [query]);
 
   if (!open) return null;
 
@@ -61,7 +57,7 @@ export default function V2CommandPalette({
       data-testid="v2/command-palette"
       aria-modal="true"
       aria-label="Command palette"
-      className="fixed inset-0 z-50 flex items-start justify-center bg-black/30 pt-[14vh] backdrop-blur-[3px]"
+      className="fixed inset-0 z-50 flex items-start justify-center bg-black/35 pt-[14vh]"
       onClick={onClose}
     >
       <div
@@ -75,7 +71,10 @@ export default function V2CommandPalette({
             ref={inputRef}
             type="text"
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
+            onChange={(e) => {
+              setQuery(e.target.value);
+              setIdx(0);
+            }}
             onKeyDown={(e) => {
               if (e.key === "Escape") {
                 e.preventDefault();
@@ -99,7 +98,7 @@ export default function V2CommandPalette({
           </kbd>
         </div>
 
-        <div className="max-h-[320px] overflow-y-auto p-2">
+        <div className="h-[320px] overflow-y-auto p-2">
           {filtered.length === 0 ? (
             <div className="px-3 py-8 text-center text-[12px] text-[var(--v2-fg-muted)]">
               No matching commands
@@ -113,7 +112,7 @@ export default function V2CommandPalette({
                   type="button"
                   onMouseEnter={() => setIdx(i)}
                   onClick={() => execute(cmd)}
-                  className={`flex w-full items-center justify-between rounded-xl px-3 py-2 text-left text-[12.5px] transition-colors ${
+                  className={`flex w-full items-center justify-between rounded-xl px-3 py-2 text-left text-[12.5px] ${
                     selected
                       ? "bg-[var(--v2-accent-fill)] text-white"
                       : "text-[var(--v2-fg)] hover:bg-[var(--v2-surface-subtle)]"

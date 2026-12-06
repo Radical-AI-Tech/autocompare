@@ -234,10 +234,6 @@ export default function V2MenuBar({
           );
         })}
       </div>
-
-      <span className="v2-mono text-[10.5px] text-[var(--v2-fg-muted)]">
-        {comparators.length} plugins · Free &amp; Open Source
-      </span>
     </nav>
   );
 }

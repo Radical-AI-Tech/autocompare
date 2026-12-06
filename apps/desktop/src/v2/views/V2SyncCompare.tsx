@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, ArrowRight, ArrowLeftRight, Play, Trash2 } from "lucide-react";
 import { syncApply, syncPlan } from "../../ipc/sync";
 import type { SyncApplyReport, SyncDirection, SyncPlan, SyncStep } from "../../ipc/sync";
@@ -6,6 +6,7 @@ import V2ErrorBanner from "../components/V2ErrorBanner";
 import V2DualPathBar from "../components/V2DualPathBar";
 import V2EventLogBar from "../components/V2EventLogBar";
 import V2ConfirmModal from "../components/V2ConfirmModal";
+import { useVirtualRows } from "../hooks/useVirtualRows";
 import { isMissingFixtureError } from "../utils/demoGuard";
 import {
   appendEvent,
@@ -57,6 +58,18 @@ export default function V2SyncCompare({
   const [running, setRunning] = useState(false);
   const [confirmApplyOpen, setConfirmApplyOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const listScrollRef = useRef<HTMLDivElement | null>(null);
+  const syncSteps = plan?.steps ?? [];
+  const { startIndex, endIndex, totalHeight, offsetTop } = useVirtualRows({
+    count: syncSteps.length,
+    rowHeight: 26,
+    overscan: 16,
+    scrollRef: listScrollRef,
+  });
+  const windowedSteps = useMemo(
+    () => syncSteps.slice(startIndex, endIndex),
+    [syncSteps, startIndex, endIndex],
+  );
 
   useEffect(() => {
     setLeftDraft(leftPath);
@@ -338,7 +351,7 @@ export default function V2SyncCompare({
       <V2ErrorBanner message={error} onDismiss={() => setError(null)} />
 
       {/* Planned Sync Steps Table with Per-Row Exclude Checkbox */}
-      <div className="min-h-0 flex-1 overflow-y-auto text-[12px]">
+      <div ref={listScrollRef} className="min-h-0 flex-1 overflow-y-auto text-[12px]">
         {loading ? (
           <div className="flex h-full items-center justify-center text-[var(--v2-fg-muted)]">
             Computing sync plan…
@@ -350,18 +363,20 @@ export default function V2SyncCompare({
           </div>
         ) : (
           <div>
-            <div className="sticky top-0 grid grid-cols-[34px_130px_1fr_80px] border-b border-[var(--v2-border)] bg-[var(--v2-surface-subtle)] px-3 py-1 text-[11px] font-semibold text-[var(--v2-fg-secondary)]">
+            <div className="sticky top-0 z-10 grid grid-cols-[34px_130px_1fr_80px] border-b border-[var(--v2-border)] bg-[var(--v2-surface-subtle)] px-3 py-1 text-[11px] font-semibold text-[var(--v2-fg-secondary)]">
               <span>Run</span>
               <span>Action</span>
               <span>Relative Path</span>
               <span className="text-right">Kind</span>
             </div>
-            {plan.steps.map((step, i) => {
-              const badge = actionBadge(step.action);
-              const excluded = excludedPaths.has(step.rel_path);
-              return (
-                <div
-                  key={`${step.rel_path}-${i}`}
+            <div className="relative" style={{ height: totalHeight }}>
+              <div style={{ transform: `translateY(${offsetTop}px)` }}>
+                {windowedSteps.map((step, i) => {
+                  const badge = actionBadge(step.action);
+                  const excluded = excludedPaths.has(step.rel_path);
+                  return (
+                    <div
+                      key={`${step.rel_path}-${startIndex + i}`}
                   className="grid h-[26px] grid-cols-[34px_130px_1fr_80px] items-center border-b border-[var(--v2-border-subtle)]/60 px-3 hover:bg-[var(--v2-btn-hover)]/40"
                 >
                   <input
@@ -396,8 +411,10 @@ export default function V2SyncCompare({
                     {step.is_dir ? "Folder" : "File"}
                   </span>
                 </div>
-              );
-            })}
+                  );
+                })}
+              </div>
+            </div>
           </div>
         )}
       </div>

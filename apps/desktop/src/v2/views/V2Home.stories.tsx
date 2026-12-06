@@ -14,7 +14,6 @@ const meta = {
     demoMode: false,
     onNewSession: fn(),
     onOpenSessionManager: fn(),
-    onOpenNewSessionModal: fn(),
     onOpenCommandPalette: fn(),
     openComparisonsCount: 0,
     refreshSignal: 0,

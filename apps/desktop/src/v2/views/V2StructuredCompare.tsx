@@ -1,8 +1,9 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Braces, Search, Sparkles } from "lucide-react";
 import { textCompare, textGetRows } from "../../ipc/text";
 import V2DualPathBar from "../components/V2DualPathBar";
 import V2ErrorBanner from "../components/V2ErrorBanner";
+import { useVirtualRows } from "../hooks/useVirtualRows";
 import {
   canonicalizeJson,
   diffStructuredValues,
@@ -129,6 +130,18 @@ export default function V2StructuredCompare({
     });
   }, [nodes, filterMode, pathQuery]);
 
+  const listScrollRef = useRef<HTMLDivElement | null>(null);
+  const { startIndex, endIndex, totalHeight, offsetTop } = useVirtualRows({
+    count: visibleNodes.length,
+    rowHeight: 26,
+    overscan: 16,
+    scrollRef: listScrollRef,
+  });
+  const windowedNodes = useMemo(
+    () => visibleNodes.slice(startIndex, endIndex),
+    [visibleNodes, startIndex, endIndex],
+  );
+
   const handleCanonicalize = (): void => {
     if (parsedLeft.ok) setLeftText(canonicalizeJson(parsedLeft.value));
     if (parsedRight.ok) setRightText(canonicalizeJson(parsedRight.value));
@@ -251,8 +264,8 @@ export default function V2StructuredCompare({
       />
 
       {/* Top Half: Semantic AST Diff Table */}
-      <div className="min-h-0 flex-1 overflow-y-auto border-b border-[var(--v2-border)] text-[12px]">
-        <div className="sticky top-0 grid grid-cols-[1.2fr_90px_1fr_1fr] border-b border-[var(--v2-border)] bg-[var(--v2-surface-subtle)] px-3 py-1 text-[11px] font-semibold text-[var(--v2-fg-secondary)]">
+      <div ref={listScrollRef} className="min-h-0 flex-1 overflow-y-auto border-b border-[var(--v2-border)] text-[12px]">
+        <div className="sticky top-0 z-10 grid grid-cols-[1.2fr_90px_1fr_1fr] border-b border-[var(--v2-border)] bg-[var(--v2-surface-subtle)] px-3 py-1 text-[11px] font-semibold text-[var(--v2-fg-secondary)]">
           <span>JSONPath</span>
           <span>Status</span>
           <span>Left Value</span>
@@ -263,37 +276,41 @@ export default function V2StructuredCompare({
             No matching AST paths.
           </div>
         ) : (
-          visibleNodes.map((node) => {
-            const badge = badgeForKind(node.kind);
-            return (
-              <div
-                key={node.path}
-                className="v2-mono grid grid-cols-[1.2fr_90px_1fr_1fr] items-center border-b border-[var(--v2-border-subtle)]/60 px-3 py-1 text-[11.5px] hover:bg-[var(--v2-btn-hover)]/40"
-              >
-                <span className="truncate pr-2 font-medium text-[var(--v2-fg)]">{node.path}</span>
-                <div>
-                  <span
-                    style={{ backgroundColor: badge.bg, color: badge.fg }}
-                    className="inline-flex rounded px-1.5 py-0.5 font-sans text-[10px] font-semibold"
+          <div className="relative" style={{ height: totalHeight }}>
+            <div style={{ transform: `translateY(${offsetTop}px)` }}>
+              {windowedNodes.map((node) => {
+                const badge = badgeForKind(node.kind);
+                return (
+                  <div
+                    key={node.path}
+                    className="v2-mono grid h-[26px] grid-cols-[1.2fr_90px_1fr_1fr] items-center border-b border-[var(--v2-border-subtle)]/60 px-3 text-[11.5px] hover:bg-[var(--v2-btn-hover)]/40"
                   >
-                    {badge.label}
-                  </span>
-                </div>
-                <span
-                  className="truncate pr-2"
-                  style={node.kind !== "equal" && node.leftValue ? { color: "var(--v2-del-fg)" } : undefined}
-                >
-                  {node.leftValue || "—"}
-                </span>
-                <span
-                  className="truncate"
-                  style={node.kind !== "equal" && node.rightValue ? { color: "var(--v2-ins-fg)" } : undefined}
-                >
-                  {node.rightValue || "—"}
-                </span>
-              </div>
-            );
-          })
+                    <span className="truncate pr-2 font-medium text-[var(--v2-fg)]">{node.path}</span>
+                    <div>
+                      <span
+                        style={{ backgroundColor: badge.bg, color: badge.fg }}
+                        className="inline-flex rounded px-1.5 py-0.5 font-sans text-[10px] font-semibold"
+                      >
+                        {badge.label}
+                      </span>
+                    </div>
+                    <span
+                      className="truncate pr-2"
+                      style={node.kind !== "equal" && node.leftValue ? { color: "var(--v2-del-fg)" } : undefined}
+                    >
+                      {node.leftValue || "—"}
+                    </span>
+                    <span
+                      className="truncate"
+                      style={node.kind !== "equal" && node.rightValue ? { color: "var(--v2-ins-fg)" } : undefined}
+                    >
+                      {node.rightValue || "—"}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
         )}
       </div>
 

@@ -12,7 +12,6 @@ import {
   Sparkles,
   Star,
   Trash2,
-  Upload,
   X,
 } from "lucide-react";
 import appLogo from "../../assets/logo.png";
@@ -32,9 +31,13 @@ import {
 import { PREFS_HYDRATED_EVENT } from "../utils/prefsStoreBridge";
 import {
   loadPinnedSessionIds,
+  loadRecentSessions,
+  RECENT_SESSIONS_CHANGED_EVENT,
+  removeRecentSession,
   savePinnedSessionIds,
   sortSessionsWithPins,
   togglePinnedId,
+  type RecentSessionEntry,
 } from "../utils/sessionPrefs";
 import { matchSavedSessions, parseSpotlightPaths } from "../utils/spotlightSearch";
 import type { SessionKind } from "../types";
@@ -43,7 +46,6 @@ export interface V2HomeProps {
   readonly demoMode?: boolean;
   readonly onNewSession: (kind: SessionKind, left?: string, right?: string, title?: string) => void;
   readonly onOpenSessionManager: () => void;
-  readonly onOpenNewSessionModal?: () => void;
   readonly onOpenCommandPalette?: () => void;
   readonly openComparisonsCount?: number;
   readonly refreshSignal?: number;
@@ -66,13 +68,13 @@ export default function V2Home({
   demoMode = false,
   onNewSession,
   onOpenSessionManager,
-  onOpenNewSessionModal,
   onOpenCommandPalette,
   openComparisonsCount = 0,
   refreshSignal = 0,
 }: V2HomeProps): React.JSX.Element {
   const comparators = listComparators();
   const [sessions, setSessions] = useState<readonly SessionEntry[]>([]);
+  const [recentSessions, setRecentSessions] = useState<RecentSessionEntry[]>(() => loadRecentSessions());
   const [pinnedIds, setPinnedIds] = useState<string[]>(() => loadPinnedSessionIds());
   const [pinnedOnly, setPinnedOnly] = useState(false);
   const [sessionQuery, setSessionQuery] = useState("");
@@ -197,6 +199,26 @@ export default function V2Home({
     setSpotlightNavActive(spotlightQuery.trim().length > 0);
   }, [spotlightQuery]);
 
+  useEffect(() => {
+    const onRecentChanged = (): void => {
+      setRecentSessions(loadRecentSessions());
+    };
+    window.addEventListener(RECENT_SESSIONS_CHANGED_EVENT, onRecentChanged);
+    return () => window.removeEventListener(RECENT_SESSIONS_CHANGED_EVENT, onRecentChanged);
+  }, []);
+
+  const filteredRecent = useMemo(() => {
+    const q = sessionQuery.trim().toLowerCase();
+    if (!q) return recentSessions;
+    return recentSessions.filter(
+      (r) =>
+        r.title.toLowerCase().includes(q) ||
+        r.leftPath.toLowerCase().includes(q) ||
+        r.rightPath.toLowerCase().includes(q) ||
+        r.kind.toLowerCase().includes(q),
+    );
+  }, [recentSessions, sessionQuery]);
+
   const pinnedCount = useMemo(
     () => pinnedIds.filter((id) => sessions.some((s) => s.id === id)).length,
     [pinnedIds, sessions],
@@ -287,7 +309,7 @@ export default function V2Home({
                 />
               </div>
 
-              {/* Segmented All / Pinned Filter */}
+              {/* Segmented Recent / Pinned Filter */}
               <div className="grid grid-cols-2 gap-1 rounded-xl border border-[var(--v2-border)] bg-[var(--v2-bg)] p-1">
                 <button
                   type="button"
@@ -298,7 +320,7 @@ export default function V2Home({
                       : "text-[var(--v2-fg-muted)] hover:text-[var(--v2-fg)]"
                   }`}
                 >
-                  All
+                  Recent
                 </button>
                 <button
                   type="button"
@@ -314,9 +336,70 @@ export default function V2Home({
                 </button>
               </div>
 
-              {/* Saved Sessions List / Empty State */}
+              {/* Recent / Pinned Sessions List / Empty State */}
               <div className="min-h-0 flex-1 overflow-y-auto pr-0.5">
-                {loading ? (
+                {!pinnedOnly ? (
+                  filteredRecent.length === 0 ? (
+                    <div className="mt-4 flex flex-col items-center gap-1.5 rounded-2xl border border-dashed border-[var(--v2-border-strong)] bg-[var(--v2-bg)]/70 p-5 text-center">
+                      <Bookmark size={20} strokeWidth={1.6} className="text-[var(--v2-fg-muted)]" />
+                      <p className="text-[12px] font-semibold text-[var(--v2-fg)]">
+                        No recent sessions
+                      </p>
+                      <p className="text-[11px] leading-relaxed text-[var(--v2-fg-muted)]">
+                        Open any comparison to see your recently opened sessions here.
+                      </p>
+                    </div>
+                  ) : (
+                    <ul className="space-y-1">
+                      {filteredRecent.map((entry) => {
+                        const plugin = getComparator(entry.kind);
+                        const BadgeIcon = plugin?.icon ?? FileText;
+                        const accent = plugin?.accent ?? "#2563eb";
+                        const subtitle =
+                          entry.leftPath || entry.rightPath
+                            ? `${entry.leftPath || "—"} ↔ ${entry.rightPath || "—"}`
+                            : plugin?.title ?? entry.kind;
+                        return (
+                          <li key={entry.id}>
+                            <div className="group flex items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-[12px] text-[var(--v2-fg)] transition-colors hover:bg-[var(--v2-surface-subtle)]">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onNewSession(entry.kind, entry.leftPath, entry.rightPath, entry.title)
+                                }
+                                className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 text-left outline-none"
+                              >
+                                <span
+                                  className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg"
+                                  style={{ backgroundColor: `${accent}18`, color: accent }}
+                                >
+                                  <BadgeIcon size={14} strokeWidth={1.8} />
+                                </span>
+                                <div className="min-w-0 flex-1">
+                                  <div className="truncate font-medium">{entry.title}</div>
+                                  <div className="v2-mono truncate text-[10px] text-[var(--v2-fg-muted)]">
+                                    {subtitle}
+                                  </div>
+                                </div>
+                              </button>
+                              <button
+                                type="button"
+                                title="Remove from recent"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setRecentSessions(removeRecentSession(entry.id));
+                                }}
+                                className="hidden h-6 w-6 shrink-0 items-center justify-center rounded-lg text-[var(--v2-fg-muted)] hover:bg-[var(--v2-btn-active)] hover:text-[var(--v2-del-fg)] group-hover:inline-flex"
+                              >
+                                <Trash2 size={12} />
+                              </button>
+                            </div>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )
+                ) : loading ? (
                   <p className="px-2 py-6 text-center text-[12px] text-[var(--v2-fg-muted)]">
                     Loading sessions…
                   </p>
@@ -324,12 +407,10 @@ export default function V2Home({
                   <div className="mt-4 flex flex-col items-center gap-1.5 rounded-2xl border border-dashed border-[var(--v2-border-strong)] bg-[var(--v2-bg)]/70 p-5 text-center">
                     <Bookmark size={20} strokeWidth={1.6} className="text-[var(--v2-fg-muted)]" />
                     <p className="text-[12px] font-semibold text-[var(--v2-fg)]">
-                      {pinnedOnly ? "No pinned sessions" : "No saved sessions"}
+                      No pinned sessions
                     </p>
                     <p className="text-[11px] leading-relaxed text-[var(--v2-fg-muted)]">
-                      {pinnedOnly
-                        ? "Click the star icon on any saved session to pin it here."
-                        : "Start a comparison on the right or save your active workspace."}
+                      Click the star icon on any saved session to pin it here.
                     </p>
                   </div>
                 ) : (
@@ -636,17 +717,6 @@ export default function V2Home({
                     <span>Demo Folder Diff</span>
                   </button>
                 </>
-              ) : null}
-              {onOpenNewSessionModal ? (
-                <button
-                  type="button"
-                  title="Open New Session with Custom Paths…"
-                  onClick={onOpenNewSessionModal}
-                  className="flex h-9 items-center gap-1.5 rounded-full border border-[var(--v2-border)] bg-[var(--v2-surface)] px-3.5 text-[12px] font-medium text-[var(--v2-fg-secondary)] shadow-sm transition-colors hover:border-[var(--v2-border-strong)] hover:bg-[var(--v2-surface-subtle)] hover:text-[var(--v2-fg)]"
-                >
-                  <Upload size={14} />
-                  <span>Open Paths…</span>
-                </button>
               ) : null}
             </div>
           </div>

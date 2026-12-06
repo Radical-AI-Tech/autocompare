@@ -10,7 +10,7 @@
           "kind": "action",
           "id": "app.about",
           "command": "app_about",
-          "label": "About AutoCompare (Free & OSS)",
+          "label": "About AutoCompare",
           "nativeRole": "about"
         },
         { "kind": "separator" },
@@ -378,7 +378,7 @@
           "kind": "action",
           "id": "help.about",
           "command": "app_about",
-          "label": "About AutoCompare (Free & Open Source)"
+          "label": "About AutoCompare"
         }
       ]
     }

@@ -51,6 +51,96 @@ function asciiChar(b: number): string {
   return b >= 0x20 && b <= 0x7e ? String.fromCharCode(b) : "·";
 }
 
+interface HexRowEntry {
+  readonly rowOffset: number;
+  readonly left: ReadonlyArray<number | null>;
+  readonly right: ReadonlyArray<number | null>;
+  readonly differs: boolean;
+}
+
+const OverUnderHexPane = React.memo(function OverUnderHexPane({
+  side,
+  rows,
+  onSelectByte,
+}: {
+  readonly side: "left" | "right";
+  readonly rows: readonly HexRowEntry[];
+  readonly onSelectByte: (side: "left" | "right", absOffset: number) => void;
+}): React.JSX.Element {
+  const paneRef = useRef<HTMLDivElement | null>(null);
+  const { startIndex, endIndex, totalHeight, offsetTop } = useVirtualRows({
+    count: rows.length,
+    rowHeight: HEX_ROW_HEIGHT,
+    overscan: 16,
+    scrollRef: paneRef,
+  });
+  const windowed = useMemo(() => rows.slice(startIndex, endIndex), [rows, startIndex, endIndex]);
+
+  return (
+    <div ref={paneRef} className="min-h-0 flex-1 overflow-auto">
+      <div className="sticky top-0 z-10 grid grid-cols-[78px_1fr_140px] border-b border-[var(--v2-border)] bg-[var(--v2-chrome)] px-2 py-1 text-[10.5px] font-semibold text-[var(--v2-fg-secondary)]">
+        <span>Offset</span>
+        <span>{side === "left" ? "Top Pane — Left Hex (00–0F)" : "Bottom Pane — Right Hex (00–0F)"}</span>
+        <span>{side === "left" ? "Left ASCII" : "Right ASCII"}</span>
+      </div>
+      <div className="relative min-w-full" style={{ height: totalHeight }}>
+        <div style={{ transform: `translateY(${offsetTop}px)` }}>
+          {windowed.map((row) => {
+            const bytes = side === "left" ? row.left : row.right;
+            const other = side === "left" ? row.right : row.left;
+            return (
+              <div
+                key={`${side}-${row.rowOffset}`}
+                className="grid h-[21px] grid-cols-[78px_1fr_140px] items-center px-2 hover:bg-[var(--v2-btn-hover)]/40"
+              >
+                <span className="select-none text-[var(--v2-fg-muted)]">
+                  {row.rowOffset.toString(16).toUpperCase().padStart(8, "0")}
+                </span>
+                <div className="flex flex-wrap gap-1 pr-2">
+                  {bytes.map((b, idx) => {
+                    const absOff = row.rowOffset + idx;
+                    const diff = b !== other[idx];
+                    return (
+                      <span
+                        key={idx}
+                        onClick={() => {
+                          if (b !== null) onSelectByte(side, absOff);
+                        }}
+                        style={
+                          b !== null && diff
+                            ? { backgroundColor: "var(--v2-chg-bg)", color: "var(--v2-chg-fg)" }
+                            : undefined
+                        }
+                        className={`inline-block w-[18px] cursor-pointer rounded-[2px] text-center ${b === null ? "v2-hatch text-transparent" : ""} ${idx === 7 ? "mr-1.5" : ""}`}
+                      >
+                        {b === null ? ".." : hex2(b)}
+                      </span>
+                    );
+                  })}
+                </div>
+                <div className="truncate tracking-tight text-[var(--v2-fg-secondary)]">
+                  {bytes.map((b, idx) => (
+                    <span
+                      key={idx}
+                      style={
+                        b !== null && b !== other[idx]
+                          ? { backgroundColor: "var(--v2-chg-bg)", color: "var(--v2-chg-fg)" }
+                          : undefined
+                      }
+                    >
+                      {b === null ? " " : asciiChar(b)}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+});
+
 function byteKey(side: "left" | "right", absOffset: number): string {
   return `${side}:${absOffset}`;
 }
@@ -547,65 +637,16 @@ export default function V2HexCompare({
           </div>
         ) : paneOrientation === "over-under" ? (
           <div className="flex h-full flex-col divide-y divide-[var(--v2-border)]">
-            {(["left", "right"] as const).map((side) => (
-              <div key={side} className="min-h-0 flex-1 overflow-auto">
-                <div className="sticky top-0 z-10 grid grid-cols-[78px_1fr_140px] border-b border-[var(--v2-border)] bg-[var(--v2-chrome)] px-2 py-1 text-[10.5px] font-semibold text-[var(--v2-fg-secondary)]">
-                  <span>Offset</span>
-                  <span>{side === "left" ? "Top Pane — Left Hex (00–0F)" : "Bottom Pane — Right Hex (00–0F)"}</span>
-                  <span>{side === "left" ? "Left ASCII" : "Right ASCII"}</span>
-                </div>
-                {visibleRows.map((row) => {
-                  const bytes = side === "left" ? row.left : row.right;
-                  const other = side === "left" ? row.right : row.left;
-                  return (
-                    <div
-                      key={`${side}-${row.rowOffset}`}
-                      className="grid h-[21px] grid-cols-[78px_1fr_140px] items-center px-2 hover:bg-[var(--v2-btn-hover)]/40"
-                    >
-                      <span className="select-none text-[var(--v2-fg-muted)]">
-                        {row.rowOffset.toString(16).toUpperCase().padStart(8, "0")}
-                      </span>
-                      <div className="flex flex-wrap gap-1 pr-2">
-                        {bytes.map((b, idx) => {
-                          const absOff = row.rowOffset + idx;
-                          const diff = b !== other[idx];
-                          return (
-                            <span
-                              key={idx}
-                              onClick={() => {
-                                if (b !== null) setSelectedByte({ side, absOffset: absOff });
-                              }}
-                              style={
-                                b !== null && diff
-                                  ? { backgroundColor: "var(--v2-chg-bg)", color: "var(--v2-chg-fg)" }
-                                  : undefined
-                              }
-                              className={`inline-block w-[18px] cursor-pointer rounded-[2px] text-center ${b === null ? "v2-hatch text-transparent" : ""} ${idx === 7 ? "mr-1.5" : ""}`}
-                            >
-                              {b === null ? ".." : hex2(b)}
-                            </span>
-                          );
-                        })}
-                      </div>
-                      <div className="truncate tracking-tight text-[var(--v2-fg-secondary)]">
-                        {bytes.map((b, idx) => (
-                          <span
-                            key={idx}
-                            style={
-                              b !== null && b !== other[idx]
-                                ? { backgroundColor: "var(--v2-chg-bg)", color: "var(--v2-chg-fg)" }
-                                : undefined
-                            }
-                          >
-                            {b === null ? " " : asciiChar(b)}
-                          </span>
-                        ))}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            ))}
+            <OverUnderHexPane
+              side="left"
+              rows={visibleRows}
+              onSelectByte={(side, absOffset) => setSelectedByte({ side, absOffset })}
+            />
+            <OverUnderHexPane
+              side="right"
+              rows={visibleRows}
+              onSelectByte={(side, absOffset) => setSelectedByte({ side, absOffset })}
+            />
           </div>
         ) : (
           <div className="min-w-[980px]">

@@ -651,3 +651,37 @@ describe("tabModel (new empty home tabs)", () => {
     assert.deepEqual(s6.tabs.map((t) => t.id), ["home", "text-1", "folder-1"]);
   });
 });
+
+describe("sessionPrefs recent sessions MRU", () => {
+  it("records, deduplicates, and removes recent sessions cleanly", async () => {
+    const storeMap = new Map<string, string>();
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    (globalThis as { window: unknown }).window = {
+      localStorage: {
+        getItem: (k: string) => storeMap.get(k) ?? null,
+        setItem: (k: string, v: string) => { storeMap.set(k, v); },
+        removeItem: (k: string) => { storeMap.delete(k); },
+      },
+      dispatchEvent: () => true,
+    };
+    try {
+      const { loadRecentSessions, recordRecentSession, removeRecentSession } = await import(
+        "../utils/sessionPrefs.ts"
+      );
+      recordRecentSession({ kind: "text", leftPath: "/a.txt", rightPath: "/b.txt", title: "a ↔ b" });
+      recordRecentSession({ kind: "folder", leftPath: "/l", rightPath: "/r", title: "l ↔ r" });
+      recordRecentSession({ kind: "text", leftPath: "/a.txt", rightPath: "/b.txt", title: "a ↔ b" });
+
+      const list = loadRecentSessions();
+      assert.equal(list.length, 2);
+      assert.equal(list[0].kind, "text");
+      assert.equal(list[1].kind, "folder");
+
+      const afterRemove = removeRecentSession(list[0].id);
+      assert.equal(afterRemove.length, 1);
+      assert.equal(afterRemove[0].kind, "folder");
+    } finally {
+      (globalThis as { window: unknown }).window = prevWindow;
+    }
+  });
+});

@@ -1,6 +1,6 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CircleHelp, Command, Download, Home, Moon, Plus, Settings, Sun, X } from "lucide-react";
-import type { PaletteCommand } from "./components/V2CommandPalette";
+import V2CommandPalette, { type PaletteCommand } from "./components/V2CommandPalette";
 import V2MenuBar from "./components/V2MenuBar";
 import V2Toolbar from "./components/V2Toolbar";
 import { isClosableTab, useTabs } from "./hooks/useTabs";
@@ -40,15 +40,14 @@ registerBuiltinComparators();
 
 const V2Modal = lazy(() => import("./components/V2Modal"));
 const V2ConfirmModal = lazy(() => import("./components/V2ConfirmModal"));
-const V2NewSessionModal = lazy(() => import("./components/V2NewSessionModal"));
 const V2SessionManagerModal = lazy(() => import("./components/V2SessionManagerModal"));
 const V2SettingsModal = lazy(() => import("./components/V2SettingsModal"));
 const V2FileFormatsModal = lazy(() => import("./components/V2FileFormatsModal"));
 const V2ProfilesModal = lazy(() => import("./components/V2ProfilesModal"));
 const V2ReportExportModal = lazy(() => import("./components/V2ReportExportModal"));
 const V2ScriptRunnerModal = lazy(() => import("./components/V2ScriptRunnerModal"));
-const V2CommandPalette = lazy(() => import("./components/V2CommandPalette"));
 const V2ShortcutHelpModal = lazy(() => import("./components/V2ShortcutHelpModal"));
+const V2AboutModal = lazy(() => import("./components/V2AboutModal"));
 
 interface ViewErrorBoundaryState {
   readonly error: string | null;
@@ -130,7 +129,6 @@ export default function V2App(): React.JSX.Element {
   const [paneOrientation, setPaneOrientation] = useState<PaneOrientation>("side-by-side");
   const [commands, setCommands] = useState<V2ViewCommands>({});
   const [status, setStatus] = useState<V2StatusInfo>({ left: "", center: "", right: "" });
-  const [newSessionOpen, setNewSessionOpen] = useState(false);
   const [sessionManagerOpen, setSessionManagerOpen] = useState(false);
   const [sessionRefresh, setSessionRefresh] = useState(0);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -141,6 +139,7 @@ export default function V2App(): React.JSX.Element {
   const [scriptRunnerOpen, setScriptRunnerOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [aboutOpen, setAboutOpen] = useState(false);
   const [restoreDefaultsConfirmOpen, setRestoreDefaultsConfirmOpen] = useState(false);
   const [pendingCloseTabId, setPendingCloseTabId] = useState<string | null>(null);
   const importInputRef = useRef<HTMLInputElement | null>(null);
@@ -223,7 +222,6 @@ export default function V2App(): React.JSX.Element {
 
   const togglePalette = useCallback(() => setPaletteOpen((v) => !v), []);
   const toggleShortcuts = useCallback(() => setShortcutsOpen((v) => !v), []);
-  const openNewSession = useCallback(() => setNewSessionOpen(true), []);
   const openSettings = useCallback(() => setSettingsOpen(true), []);
   const openFileFormats = useCallback(() => setFileFormatsOpen(true), []);
   const openProfiles = useCallback(() => setProfilesOpen(true), []);
@@ -315,10 +313,7 @@ export default function V2App(): React.JSX.Element {
       const cur = activeTabRef.current;
       switch (command) {
         case "app_about":
-          showToast(
-            `AutoCompare v${APP_VERSION} · 100% Free & Open Source · ${listComparators().length} plugins`,
-            2600,
-          );
+          setAboutOpen(true);
           break;
         case "settings_open":
           openSettings();
@@ -336,7 +331,7 @@ export default function V2App(): React.JSX.Element {
           break;
         }
         case "session_new":
-          openNewSession();
+          openNewHomeTab();
           break;
         case "session_load":
           setSessionManagerOpen(true);
@@ -458,7 +453,7 @@ export default function V2App(): React.JSX.Element {
       handleRestoreDefaults,
       handleSaveWorkspaceSession,
       openFileFormats,
-      openNewSession,
+      openNewHomeTab,
       openProfiles,
       openSession,
       openSettings,
@@ -512,7 +507,7 @@ export default function V2App(): React.JSX.Element {
     onDroppedPaths: handleDroppedPaths,
     onTogglePalette: togglePalette,
     onToggleShortcuts: toggleShortcuts,
-    onOpenNewSession: openNewSession,
+    onOpenNewSession: openNewHomeTab,
     onOpenSettings: openSettings,
     onToggleTheme: toggleTheme,
     onToggleLayout: toggleLayout,
@@ -644,70 +639,65 @@ export default function V2App(): React.JSX.Element {
         className="flex h-[40px] shrink-0 items-center justify-between border-b border-[var(--v2-border)] bg-[var(--v2-chrome)] px-3"
       >
         <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto">
-          <div role="tablist" aria-label="Open comparison tabs" className="contents">
-            {tabs.map((tab, idx) => {
+          <div
+            data-testid="v2/tablist"
+            role="group"
+            aria-label="Open comparison tabs"
+            className="flex items-center gap-1.5"
+          >
+            {tabs.map((tab) => {
               const isActive = tab.id === activeTab.id;
               const hasClose = isClosableTab(tab);
               return (
-                <button
+                <div
                   key={tab.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={isActive}
-                  style={{ order: idx * 2 }}
-                  onClick={() => {
-                    setActiveId(tab.id);
-                    if (tab.kind === "home") setCommands({});
-                  }}
-                  className={`group flex h-[28px] max-w-[210px] shrink-0 cursor-pointer items-center gap-1.5 px-2.5 text-[12px] font-medium transition-all select-none outline-none ${
-                    hasClose ? "rounded-l-lg pr-1.5" : "rounded-lg"
-                  } ${
+                  className={`group flex h-[28px] max-w-[234px] shrink-0 items-center rounded-lg transition-all ${
                     isActive
-                      ? hasClose
-                        ? "border border-r-0 border-[var(--v2-border)] bg-[var(--v2-chrome-elevated)] text-[var(--v2-fg)] shadow-sm"
-                        : "border border-[var(--v2-border)] bg-[var(--v2-chrome-elevated)] text-[var(--v2-fg)] shadow-sm"
+                      ? "border border-[var(--v2-border)] bg-[var(--v2-chrome-elevated)] text-[var(--v2-fg)] shadow-sm"
                       : "text-[var(--v2-fg-secondary)] hover:bg-[var(--v2-surface-subtle)] hover:text-[var(--v2-fg)]"
                   }`}
                 >
-                  {tab.kind === "home" ? <Home size={12.5} strokeWidth={2} /> : null}
-                  <span className="truncate">{tab.title}</span>
-                  {tab.dirty ? (
-                    <span
-                      title="Unsaved changes"
-                      className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--v2-amber-bright)]"
-                    />
+                  <button
+                    type="button"
+                    data-testid={`v2/tab-${tab.id}`}
+                    aria-current={isActive ? "page" : undefined}
+                    onClick={() => {
+                      setActiveId(tab.id);
+                      if (tab.kind === "home") setCommands({});
+                    }}
+                    className={`flex h-full min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-[12px] font-medium select-none outline-none ${
+                      hasClose ? "pl-2.5 pr-1" : "px-2.5"
+                    }`}
+                  >
+                    {tab.kind === "home" ? <Home size={12.5} strokeWidth={2} /> : null}
+                    <span className="truncate">{tab.title}</span>
+                    {tab.dirty ? (
+                      <span
+                        title="Unsaved changes"
+                        className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--v2-amber-bright)]"
+                      />
+                    ) : null}
+                  </button>
+                  {hasClose ? (
+                    <button
+                      type="button"
+                      aria-label={`Close ${tab.title}`}
+                      onClick={(e) => requestCloseTab(tab.id, e)}
+                      className="mr-0.5 inline-flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-md text-[var(--v2-fg-muted)] transition-colors hover:bg-[var(--v2-border)]/50 hover:text-[var(--v2-fg)]"
+                    >
+                      <X size={11} />
+                    </button>
                   ) : null}
-                </button>
+                </div>
               );
             })}
           </div>
-          {tabs.map((tab, idx) => {
-            if (!isClosableTab(tab)) return null;
-            const isActive = tab.id === activeTab.id;
-            return (
-              <button
-                key={`${tab.id}-close`}
-                type="button"
-                aria-label={`Close ${tab.title}`}
-                style={{ order: idx * 2 + 1 }}
-                onClick={(e) => requestCloseTab(tab.id, e)}
-                className={`-ml-1.5 inline-flex h-[28px] w-6 shrink-0 items-center justify-center rounded-r-lg text-[var(--v2-fg-muted)] transition-colors hover:text-[var(--v2-fg)] ${
-                  isActive
-                    ? "border border-l-0 border-[var(--v2-border)] bg-[var(--v2-chrome-elevated)] shadow-sm"
-                    : "hover:bg-[var(--v2-surface-subtle)]"
-                }`}
-              >
-                <X size={11} />
-              </button>
-            );
-          })}
 
           <button
             type="button"
             data-testid="v2/new-tab"
             title="New tab"
             aria-label="New tab"
-            style={{ order: tabs.length * 2 + 2 }}
             onClick={openNewHomeTab}
             className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[var(--v2-fg-secondary)] transition-colors hover:bg-[var(--v2-surface-subtle)] hover:text-[var(--v2-fg)]"
           >
@@ -814,7 +804,7 @@ export default function V2App(): React.JSX.Element {
         <V2Toolbar
           commands={commands}
           onGoHome={() => setActiveId("home")}
-          onOpenSessions={openNewSession}
+          onOpenSessions={() => setSessionManagerOpen(true)}
         />
       ) : null}
 
@@ -828,7 +818,6 @@ export default function V2App(): React.JSX.Element {
                 demoMode={demoMode}
                 onNewSession={openSession}
                 onOpenSessionManager={() => setSessionManagerOpen(true)}
-                onOpenNewSessionModal={openNewSession}
                 onOpenCommandPalette={togglePalette}
                 openComparisonsCount={tabs.filter((t) => t.kind !== "home").length}
                 refreshSignal={sessionRefresh}
@@ -918,15 +907,8 @@ export default function V2App(): React.JSX.Element {
         </div>
       ) : null}
 
-      {/* Lazy-Loaded Modals & Command Palette */}
+      {/* Lazy-Loaded Modals */}
       <Suspense fallback={null}>
-        {newSessionOpen ? (
-          <V2NewSessionModal
-            open={newSessionOpen}
-            onClose={() => setNewSessionOpen(false)}
-            onCreate={openSession}
-          />
-        ) : null}
         {sessionManagerOpen ? (
           <V2SessionManagerModal
             open={sessionManagerOpen}
@@ -1018,6 +1000,14 @@ export default function V2App(): React.JSX.Element {
           <V2ShortcutHelpModal
             open={shortcutsOpen}
             onClose={() => setShortcutsOpen(false)}
+          />
+        ) : null}
+        {aboutOpen ? (
+          <V2AboutModal
+            open={aboutOpen}
+            version={APP_VERSION}
+            pluginCount={listComparators().length}
+            onClose={() => setAboutOpen(false)}
           />
         ) : null}
         {restoreDefaultsConfirmOpen ? (

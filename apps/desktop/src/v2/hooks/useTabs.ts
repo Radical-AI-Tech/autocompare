@@ -8,6 +8,7 @@ import { PREFS_HYDRATED_EVENT } from "../utils/prefsStoreBridge";
 import {
   isRestoreLastSessionEnabled,
   loadLastSessionSnapshot,
+  recordRecentSession,
   saveLastSessionSnapshot,
 } from "../utils/sessionPrefs";
 
@@ -139,6 +140,9 @@ export function useTabs({ onResetCommands }: UseTabsOptions) {
       const curActiveId = activeTabRef.current.id;
       setTabs((prev) => openTabInList(prev, curActiveId, next).tabs);
       setActiveId(id);
+      if (kind !== "home") {
+        recordRecentSession({ kind, leftPath: left, rightPath: right, title: baseTitle });
+      }
       onResetCommands();
     },
     [onResetCommands],

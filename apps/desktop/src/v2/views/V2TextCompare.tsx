@@ -150,6 +150,71 @@ function formatMtime(unix?: number): string {
   }
 }
 
+interface OverUnderPaneProps {
+  readonly side: TextSide;
+  readonly ariaLabel: string;
+  readonly headerLabel: string;
+  readonly rows: readonly TextRowDto[];
+  readonly lineNosByIndex: ReadonlyMap<number, { left: number | null; right: number | null }>;
+  readonly onSelectRow: (rowIndex: number, shiftKey: boolean) => void;
+}
+
+const OverUnderTextPane = React.memo(function OverUnderTextPane({
+  side,
+  ariaLabel,
+  headerLabel,
+  rows,
+  lineNosByIndex,
+  onSelectRow,
+}: OverUnderPaneProps): React.JSX.Element {
+  const paneRef = useRef<HTMLDivElement | null>(null);
+  const { startIndex, endIndex, totalHeight, offsetTop } = useVirtualRows({
+    count: rows.length,
+    rowHeight: ROW_HEIGHT,
+    overscan: 16,
+    scrollRef: paneRef,
+  });
+  const windowed = useMemo(() => rows.slice(startIndex, endIndex), [rows, startIndex, endIndex]);
+  const onlyKind = side === "left" ? "leftOnly" : "rightOnly";
+  const onlyBg = side === "left" ? "var(--v2-del-bg)" : "var(--v2-ins-bg)";
+  const keyPrefix = side === "left" ? "ou-l" : "ou-r";
+
+  return (
+    <div
+      ref={paneRef}
+      tabIndex={0}
+      aria-label={ariaLabel}
+      className="min-h-0 flex-1 overflow-auto outline-none"
+    >
+      <div className="sticky top-0 z-10 border-b border-[var(--v2-border)] bg-[var(--v2-chrome)] px-3 py-0.5 text-[10.5px] font-semibold text-[var(--v2-fg-secondary)]">
+        {headerLabel}
+      </div>
+      <div className="relative min-w-full" style={{ height: totalHeight }}>
+        <div style={{ transform: `translateY(${offsetTop}px)` }}>
+          {windowed.map((row) => {
+            const nos = lineNosByIndex.get(row.index) ?? { left: null, right: null };
+            const bg =
+              row.kind === onlyKind ? onlyBg : row.kind === "changed" ? "var(--v2-chg-bg)" : undefined;
+            return (
+              <div
+                key={`${keyPrefix}-${row.index}`}
+                onClick={(e) => onSelectRow(row.index, e.shiftKey)}
+                style={{ backgroundColor: bg, height: ROW_HEIGHT }}
+                className="grid grid-cols-[44px_1fr] px-2 hover:bg-[var(--v2-btn-hover)]/40"
+              >
+                <span className="select-none pr-2 text-right text-[var(--v2-fg-muted)]">
+                  {(side === "left" ? nos.left : nos.right) ?? ""}
+                </span>
+                <span className="whitespace-pre">{(side === "left" ? row.left : row.right) ?? ""}</span>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+});
+
 async function fetchSessionRows(session: string, expectedTotal: number): Promise<TextRowDto[]> {
   const cap = Math.min(Math.max(expectedTotal, PAGE_LIMIT), MAX_VIRTUAL_ROWS);
   const all: TextRowDto[] = [];
@@ -543,13 +608,19 @@ export default function V2TextCompare({
 
   const hunks = useMemo(() => collectHunks(effectiveRows), [effectiveRows]);
 
+  const rowByIndex = useMemo(() => {
+    const map = new Map<number, TextRowDto>();
+    for (const r of effectiveRows) map.set(r.index, r);
+    return map;
+  }, [effectiveRows]);
+
   const hunkMetaByIndex = useMemo(() => {
     const map = new Map<number, HunkMeta>();
-    for (const h of hunks) {
-      const members = effectiveRows.filter(
-        (r) => r.index >= h.start && r.index <= h.end && r.kind !== "equal",
-      );
-      members.forEach((m, i) => {
+    if (hunks.length === 0) return map;
+    let hIdx = 0;
+    let members: TextRowDto[] = [];
+    const flush = (h: TextHunk): void => {
+      for (let i = 0; i < members.length; i += 1) {
         const role: HunkRole =
           members.length === 1
             ? "single"
@@ -558,11 +629,45 @@ export default function V2TextCompare({
               : i === members.length - 1
                 ? "end"
                 : "middle";
-        map.set(m.index, { ordinal: h.ordinal, role, hunk: h });
-      });
+        map.set(members[i].index, { ordinal: h.ordinal, role, hunk: h });
+      }
+      members = [];
+    };
+    for (const r of effectiveRows) {
+      while (hIdx < hunks.length && r.index > hunks[hIdx].end) {
+        flush(hunks[hIdx]);
+        hIdx += 1;
+      }
+      if (hIdx >= hunks.length) break;
+      const h = hunks[hIdx];
+      if (r.kind !== "equal" && r.index >= h.start && r.index <= h.end) {
+        members.push(r);
+      }
+    }
+    if (hIdx < hunks.length && members.length > 0) {
+      flush(hunks[hIdx]);
     }
     return map;
   }, [hunks, effectiveRows]);
+
+  const minimapHunks = useMemo(() => {
+    const total = effectiveRows.length;
+    if (total === 0 || hunks.length === 0) return [];
+    return hunks.map((h) => {
+      const firstRow = rowByIndex.get(h.start);
+      const topPct = (h.start / total) * 100;
+      const heightPct = Math.max(1.2, ((h.end - h.start + 1) / total) * 100);
+      const isMinorHunk = firstRow ? unimportantIndices.has(firstRow.index) : false;
+      const color = isMinorHunk
+        ? "var(--v2-ruler-minor)"
+        : firstRow?.kind === "leftOnly"
+          ? "var(--v2-ruler-del)"
+          : firstRow?.kind === "rightOnly"
+            ? "var(--v2-ruler-ins)"
+            : "var(--v2-ruler-chg)";
+      return { ordinal: h.ordinal, start: h.start, topPct, heightPct, color };
+    });
+  }, [effectiveRows.length, hunks, rowByIndex, unimportantIndices]);
 
   const lineNosByIndex = useMemo(() => {
     let l = 0;
@@ -1413,34 +1518,20 @@ export default function V2TextCompare({
             scrollToRow(effectiveRows[idx].index);
           }}
         >
-          {effectiveRows.length > 0 &&
-            hunks.map((h) => {
-              const firstRow = effectiveRows.find((r) => r.index === h.start);
-              const topPct = (h.start / effectiveRows.length) * 100;
-              const heightPct = Math.max(1.2, ((h.end - h.start + 1) / effectiveRows.length) * 100);
-              const isMinorHunk = firstRow ? unimportantIndices.has(firstRow.index) : false;
-              const color = isMinorHunk
-                ? "var(--v2-ruler-minor)"
-                : firstRow?.kind === "leftOnly"
-                  ? "var(--v2-ruler-del)"
-                  : firstRow?.kind === "rightOnly"
-                    ? "var(--v2-ruler-ins)"
-                    : "var(--v2-ruler-chg)";
-              return (
-                <div
-                  key={h.ordinal}
-                  style={{
-                    position: "absolute",
-                    left: 2,
-                    right: 2,
-                    top: `${topPct}%`,
-                    height: `${heightPct}%`,
-                    backgroundColor: color,
-                    borderRadius: 1,
-                  }}
-                />
-              );
-            })}
+          {minimapHunks.map((mh) => (
+            <div
+              key={mh.ordinal}
+              style={{
+                position: "absolute",
+                left: 2,
+                right: 2,
+                top: `${mh.topPct}%`,
+                height: `${mh.heightPct}%`,
+                backgroundColor: mh.color,
+                borderRadius: 1,
+              }}
+            />
+          ))}
         </div>
 
         <div
@@ -1467,54 +1558,22 @@ export default function V2TextCompare({
             </div>
           ) : paneOrientation === "over-under" ? (
             <div className="v2-mono flex h-full flex-col divide-y divide-[var(--v2-border)] text-[12px] leading-[21px]">
-              <div
-                tabIndex={0}
-                aria-label="Top left pane diff rows"
-                className="min-h-0 flex-1 overflow-auto outline-none"
-              >
-                <div className="sticky top-0 z-10 border-b border-[var(--v2-border)] bg-[var(--v2-chrome)] px-3 py-0.5 text-[10.5px] font-semibold text-[var(--v2-fg-secondary)]">
-                  Top Pane (Left): {leftDraft || "Left"}
-                </div>
-                {visibleRows.map((row) => {
-                  const nos = lineNosByIndex.get(row.index) ?? { left: null, right: null };
-                  const bg = row.kind === "leftOnly" ? "var(--v2-del-bg)" : row.kind === "changed" ? "var(--v2-chg-bg)" : undefined;
-                  return (
-                    <div
-                      key={`ou-l-${row.index}`}
-                      onClick={(e) => handleSelectRow(row.index, e.shiftKey)}
-                      style={{ backgroundColor: bg }}
-                      className="grid grid-cols-[44px_1fr] px-2 hover:bg-[var(--v2-btn-hover)]/40"
-                    >
-                      <span className="select-none pr-2 text-right text-[var(--v2-fg-muted)]">{nos.left ?? ""}</span>
-                      <span className="whitespace-pre">{row.left ?? ""}</span>
-                    </div>
-                  );
-                })}
-              </div>
-              <div
-                tabIndex={0}
-                aria-label="Bottom right pane diff rows"
-                className="min-h-0 flex-1 overflow-auto outline-none"
-              >
-                <div className="sticky top-0 z-10 border-b border-[var(--v2-border)] bg-[var(--v2-chrome)] px-3 py-0.5 text-[10.5px] font-semibold text-[var(--v2-fg-secondary)]">
-                  Bottom Pane (Right): {rightDraft || "Right"}
-                </div>
-                {visibleRows.map((row) => {
-                  const nos = lineNosByIndex.get(row.index) ?? { left: null, right: null };
-                  const bg = row.kind === "rightOnly" ? "var(--v2-ins-bg)" : row.kind === "changed" ? "var(--v2-chg-bg)" : undefined;
-                  return (
-                    <div
-                      key={`ou-r-${row.index}`}
-                      onClick={(e) => handleSelectRow(row.index, e.shiftKey)}
-                      style={{ backgroundColor: bg }}
-                      className="grid grid-cols-[44px_1fr] px-2 hover:bg-[var(--v2-btn-hover)]/40"
-                    >
-                      <span className="select-none pr-2 text-right text-[var(--v2-fg-muted)]">{nos.right ?? ""}</span>
-                      <span className="whitespace-pre">{row.right ?? ""}</span>
-                    </div>
-                  );
-                })}
-              </div>
+              <OverUnderTextPane
+                side="left"
+                ariaLabel="Top left pane diff rows"
+                headerLabel={`Top Pane (Left): ${leftDraft || "Left"}`}
+                rows={visibleRows}
+                lineNosByIndex={lineNosByIndex}
+                onSelectRow={handleSelectRow}
+              />
+              <OverUnderTextPane
+                side="right"
+                ariaLabel="Bottom right pane diff rows"
+                headerLabel={`Bottom Pane (Right): ${rightDraft || "Right"}`}
+                rows={visibleRows}
+                lineNosByIndex={lineNosByIndex}
+                onSelectRow={handleSelectRow}
+              />
             </div>
           ) : (
             <div

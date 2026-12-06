@@ -1,8 +1,9 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { FolderOpen, GitMerge, Play } from "lucide-react";
 import { mergeFolderApply, mergeFolderPlan } from "../../ipc/merge";
 import type { FolderMergeApplyReport, TreeMergeAction, TreeMergePlan, TreeMergeStep } from "../../ipc/merge";
 import V2ErrorBanner from "../components/V2ErrorBanner";
+import { useVirtualRows } from "../hooks/useVirtualRows";
 import { isMissingFixtureError } from "../utils/demoGuard";
 import { browsePath } from "../utils/dialog";
 import type { FilterMode, V2StatusInfo, V2ViewCommands } from "../types";
@@ -112,6 +113,18 @@ export default function V2FolderMerge({
     }
     return effectiveSteps.filter(({ effectiveAction }) => effectiveAction !== "Conflict");
   }, [effectiveSteps, filterMode]);
+
+  const listScrollRef = useRef<HTMLDivElement | null>(null);
+  const { startIndex, endIndex, totalHeight, offsetTop } = useVirtualRows({
+    count: visibleSteps.length,
+    rowHeight: 28,
+    overscan: 16,
+    scrollRef: listScrollRef,
+  });
+  const windowedSteps = useMemo(
+    () => visibleSteps.slice(startIndex, endIndex),
+    [visibleSteps, startIndex, endIndex],
+  );
 
   const unresolvedConflicts = useMemo(
     () => effectiveSteps.filter(({ effectiveAction }) => effectiveAction === "Conflict").length,
@@ -346,7 +359,7 @@ export default function V2FolderMerge({
       <V2ErrorBanner message={error} onDismiss={() => setError(null)} />
 
       {/* Merge Steps Table with Per-Row Conflict Overrides */}
-      <div className="min-h-0 flex-1 overflow-y-auto text-[12px]">
+      <div ref={listScrollRef} className="min-h-0 flex-1 overflow-y-auto text-[12px]">
         {loading ? (
           <div className="flex h-full items-center justify-center text-[var(--v2-fg-muted)]">
             Planning 3-way folder merge…
@@ -357,17 +370,19 @@ export default function V2FolderMerge({
           </div>
         ) : (
           <div>
-            <div className="sticky top-0 grid grid-cols-[130px_1fr_220px] border-b border-[var(--v2-border)] bg-[var(--v2-surface-subtle)] px-3 py-1 text-[11px] font-semibold text-[var(--v2-fg-secondary)]">
+            <div className="sticky top-0 z-10 grid grid-cols-[130px_1fr_220px] border-b border-[var(--v2-border)] bg-[var(--v2-surface-subtle)] px-3 py-1 text-[11px] font-semibold text-[var(--v2-fg-secondary)]">
               <span>Merge Action</span>
               <span>Relative Path</span>
               <span className="text-right">Override / Resolve</span>
             </div>
-            {visibleSteps.map(({ step, effectiveAction, overridden }, i) => {
-              const badge = actionStyle(effectiveAction);
-              const isDir = step.action === "MakeDir";
-              return (
-                <div
-                  key={`${step.rel_path}-${i}`}
+            <div className="relative" style={{ height: totalHeight }}>
+              <div style={{ transform: `translateY(${offsetTop}px)` }}>
+                {windowedSteps.map(({ step, effectiveAction, overridden }, i) => {
+                  const badge = actionStyle(effectiveAction);
+                  const isDir = step.action === "MakeDir";
+                  return (
+                    <div
+                      key={`${step.rel_path}-${startIndex + i}`}
                   onDoubleClick={() => {
                     if (!isDir) openInTextMerge(step.rel_path);
                   }}
@@ -429,6 +444,8 @@ export default function V2FolderMerge({
                 </div>
               );
             })}
+              </div>
+            </div>
           </div>
         )}
       </div>
