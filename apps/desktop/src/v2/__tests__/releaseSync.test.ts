@@ -44,7 +44,7 @@ describe("Release & README version synchronization gate", () => {
 
     const downloads = mod.renderDownloadsBlock("1.2.3");
     assert.ok(downloads.includes("releases/tag/v1.2.3"));
-    assert.ok(downloads.includes("AutoCompare-1.2.3-macos-aarch64.dmg"));
+    assert.ok(downloads.includes("AutoCompare-1.2.3-macos-universal.dmg"));
     assert.ok(downloads.includes("AutoCompare_1.2.3_x64-setup.exe"));
     assert.ok(downloads.includes("AutoCompare_1.2.3_amd64.deb"));
     assert.ok(downloads.includes("autocompare-store-redb-wasm-v1.2.3.tar.gz"));

@@ -111,8 +111,14 @@ echo "==> Building AutoCompare v2 frontend..."
 
 # 4. Build macOS .app bundle via Tauri (skipping flaky AppleScript DMG step)
 echo "==> Building AutoCompare.app ($OUT_ARCH)..."
+# Capture the signing identity, then hide it from Tauri: this script signs the
+# bundle itself in step 5. An empty-but-set APPLE_SIGNING_IDENTITY (the value an
+# unconfigured GitHub secret expands to) makes Tauri run `codesign -s ""`, which
+# fails with "no identity found".
+SIGN_ID="${APPLE_SIGNING_IDENTITY:-}"
 (
   cd "$DESK"
+  unset APPLE_SIGNING_IDENTITY APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD
   TAURI_SKIP_UPDATE_CHECK=1 "${TAURI_CMD[@]}" build \
     --bundles app --ci \
     "${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"}" \
@@ -145,11 +151,23 @@ if [ -z "$APP_BUNDLE" ]; then
 fi
 echo "==> Found bundle: $APP_BUNDLE"
 
-# 5. Sign app bundle (Developer ID if APPLE_SIGNING_IDENTITY is set, else clean ad-hoc)
-SIGN_ID="${APPLE_SIGNING_IDENTITY:--}"
-echo "==> Signing AutoCompare.app (identity: $SIGN_ID)..."
+# 5. Sign app bundle: Developer ID (hardened runtime + secure timestamp, required
+#    for notarization) when APPLE_SIGNING_IDENTITY is set, else clean ad-hoc.
 xattr -cr "$APP_BUNDLE" 2>/dev/null || true
-codesign --force --deep --sign "$SIGN_ID" "$APP_BUNDLE"
+if [ -n "$SIGN_ID" ]; then
+  echo "==> Signing AutoCompare.app with Developer ID identity..."
+  if ! codesign --force --deep --options runtime --timestamp --sign "$SIGN_ID" "$APP_BUNDLE"; then
+    # Unsigned/ad-hoc is a supported release path: never block packaging on signing.
+    echo "WARNING: Developer ID signing failed; falling back to ad-hoc signing." >&2
+    [ -n "${GITHUB_ACTIONS:-}" ] && echo "::warning::Developer ID signing failed; DMG is ad-hoc signed (unsigned)."
+    SIGN_ID=""
+  fi
+fi
+if [ -z "$SIGN_ID" ]; then
+  echo "==> Ad-hoc signing AutoCompare.app (unsigned build)..."
+  codesign --force --deep --sign - "$APP_BUNDLE"
+fi
+codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
 
 # 6. Stage DMG contents with /Applications drag-install symlink
 STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/autocompare-dmg.XXXXXX")"
@@ -171,6 +189,12 @@ hdiutil create \
   -format UDZO \
   -imagekey zlib-level=9 \
   "$DMG_PATH"
+
+# Sign the DMG container too when a real identity exists (notarization prerequisite).
+if [ -n "$SIGN_ID" ]; then
+  codesign --force --timestamp --sign "$SIGN_ID" "$DMG_PATH" \
+    || echo "WARNING: DMG container signing failed; continuing with unsigned DMG container." >&2
+fi
 
 # 7. Emit SHA-256 checksum
 (cd "$OUT_DIR" && shasum -a 256 "$(basename "$DMG_PATH")" > "$(basename "$DMG_PATH").sha256")

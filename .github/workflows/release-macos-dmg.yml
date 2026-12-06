@@ -1,9 +1,9 @@
-name: Release macOS DMG
+name: Build macOS DMG (manual)
 
+# Manual, artifact-only DMG build (e.g. to test an x86_64 or aarch64-only DMG).
+# Tagged releases are built and published by release-cross-platform.yml, which is
+# the only workflow allowed to create/update a GitHub Release.
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
     inputs:
       arch:
@@ -16,13 +16,13 @@ on:
           - aarch64
           - x86_64
       tag:
-        description: "Optional release tag to attach DMG to (e.g. v1.0.0)"
+        description: "Optional version label for the DMG file name (e.g. v1.0.0)"
         required: false
         default: ""
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-macos-dmg:
@@ -32,7 +32,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       # NOTE: the top-level `inputs` context only exists for workflow_dispatch
       # events — referencing it on tag-push runs fails workflow evaluation in
@@ -62,7 +62,7 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: 22
           cache: npm
@@ -84,7 +84,7 @@ jobs:
 
       - name: Cache wasm-bindgen-cli binary
         id: cache_wb
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ~/.cargo/bin/wasm-bindgen
           key: wasm-bindgen-cli-${{ runner.os }}-${{ steps.wb_ver.outputs.version }}
@@ -108,53 +108,30 @@ jobs:
       - name: Run Rust workspace tests
         run: cargo test --workspace
 
-      - name: Build macOS DMG
+      - name: Import Apple Developer ID certificate (optional)
         env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: bash scripts/macos-import-cert.sh
+
+      - name: Build macOS DMG
         run: |
           chmod +x scripts/build-macos-dmg.sh
           scripts/build-macos-dmg.sh --arch "${{ steps.meta.outputs.arch }}" --version "${{ steps.meta.outputs.version }}"
 
-      - name: Notarize & Staple macOS DMG (optional when Apple secrets configured)
+      - name: Notarize & staple macOS DMG (best-effort, skipped for unsigned builds)
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: |
-          if [ -z "${APPLE_ID:-}" ] || [ -z "${APPLE_APP_SPECIFIC_PASSWORD:-}" ] || [ -z "${APPLE_TEAM_ID:-}" ]; then
-            echo "Apple notarization secrets not configured; skipping notarize/staple."
-            exit 0
-          fi
-          set -euo pipefail
-          DMG_FILE=$(ls dist/AutoCompare-*-macos-*.dmg | head -n 1)
-          xcrun notarytool submit "${DMG_FILE}" \
-            --apple-id "${APPLE_ID}" \
-            --password "${APPLE_APP_SPECIFIC_PASSWORD}" \
-            --team-id "${APPLE_TEAM_ID}" \
-            --wait
-          xcrun stapler staple "${DMG_FILE}"
-          spctl -a -t open --context context:primary-signature -v "${DMG_FILE}"
-          (cd dist && shasum -a 256 "$(basename "${DMG_FILE}")" > "$(basename "${DMG_FILE}").sha256")
+        run: bash scripts/macos-notarize.sh
 
       - name: Upload DMG & SHA-256 artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: AutoCompare-macos-${{ steps.meta.outputs.arch }}
           path: |
             dist/AutoCompare-*-macos-*.dmg
             dist/AutoCompare-*-macos-*.dmg.sha256
           if-no-files-found: error
-
-      - name: Attach DMG to GitHub Release
-        if: steps.meta.outputs.tag != ''
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ steps.meta.outputs.tag }}
-          name: AutoCompare ${{ steps.meta.outputs.tag }}
-          target_commitish: ${{ github.sha }}
-          draft: false
-          prerelease: ${{ contains(steps.meta.outputs.tag, '-') }}
-          generate_release_notes: true
-          files: |
-            dist/AutoCompare-*-macos-*.dmg
-            dist/AutoCompare-*-macos-*.dmg.sha256
