@@ -1,6 +1,6 @@
 {
   "name": "autocompare-desktop-web",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "description": "AutoCompare Tauri v2 desktop frontend (React 19 + Vite + Tailwind v4). Wave 0 scaffold.",
   "type": "module",

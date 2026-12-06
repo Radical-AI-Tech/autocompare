@@ -22,17 +22,17 @@ store-redb = ["dep:autocompare-store-redb"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-autocompare-comparator-api = { version = "1.0.0", path = "../../../crates/comparator-api" }
-autocompare-compare = { version = "1.0.0", path = "../../../crates/compare" }
-autocompare-diff = { version = "1.0.0", path = "../../../crates/diff" }
-autocompare-format-api = { version = "1.0.0", path = "../../../crates/format-api" }
-autocompare-grammar-api = { version = "1.0.0", path = "../../../crates/grammar-api" }
-autocompare-reports = { version = "1.0.0", path = "../../../crates/reports" }
-autocompare-sessions = { version = "1.0.0", path = "../../../crates/sessions" }
-autocompare-store-api = { version = "1.0.0", path = "../../../crates/store-api" }
-autocompare-store-redb = { version = "1.0.0", path = "../../../crates/store-redb", optional = true }
-autocompare-vfs = { version = "1.0.0", path = "../../../crates/vfs" }
-autocompare-vfs-api = { version = "1.0.0", path = "../../../crates/vfs-api" }
+autocompare-comparator-api = { version = "1.1.0", path = "../../../crates/comparator-api" }
+autocompare-compare = { version = "1.1.0", path = "../../../crates/compare" }
+autocompare-diff = { version = "1.1.0", path = "../../../crates/diff" }
+autocompare-format-api = { version = "1.1.0", path = "../../../crates/format-api" }
+autocompare-grammar-api = { version = "1.1.0", path = "../../../crates/grammar-api" }
+autocompare-reports = { version = "1.1.0", path = "../../../crates/reports" }
+autocompare-sessions = { version = "1.1.0", path = "../../../crates/sessions" }
+autocompare-store-api = { version = "1.1.0", path = "../../../crates/store-api" }
+autocompare-store-redb = { version = "1.1.0", path = "../../../crates/store-redb", optional = true }
+autocompare-vfs = { version = "1.1.0", path = "../../../crates/vfs" }
+autocompare-vfs-api = { version = "1.1.0", path = "../../../crates/vfs-api" }
 dirs = "7"
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = { version = "2", features = [] }

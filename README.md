@@ -22,16 +22,16 @@
 ## Download
 
 <!-- RELEASE_DOWNLOADS:START -->
-Current version: **[v1.0.0](../../releases/tag/v1.0.0)** · **[Latest release](../../releases/latest)**
+Current version: **[v1.1.0](../../releases/tag/v1.1.0)** · **[Latest release](../../releases/latest)**
 
-| Platform | Release Asset (`v1.0.0`) | Notes |
+| Platform | Release Asset (`v1.1.0`) | Notes |
 | :--- | :--- | :--- |
-| **macOS (Universal)** | `AutoCompare-1.0.0-macos-universal.dmg` | Apple Silicon + Intel; drag to `/Applications` (see unsigned-build note below) |
-| **Windows (x64)** | `AutoCompare_1.0.0_x64-setup.exe` · `AutoCompare_1.0.0_x64_en-US.msi` | NSIS & WiX MSI installers |
-| **Linux (x64)** | `AutoCompare_1.0.0_amd64.deb` · `AutoCompare-1.0.0-1.x86_64.rpm` | Debian/Ubuntu `.deb` & Fedora/RHEL `.rpm` |
-| **Linux Snap (experimental)** | `autocompare_1.0.0_amd64.snap` | `core24` GNOME snap (attached when the Snap build passes) |
-| **Headless CLI (`autocompare`)** | `autocompare-cli-v1.0.0-universal-apple-darwin.tar.gz` · `autocompare-cli-v1.0.0-x86_64-unknown-linux-gnu.tar.gz` · `autocompare-cli-v1.0.0-x86_64-pc-windows-msvc.zip` | Standalone CLI + `autocompare web` server |
-| **Wasm OPFS `redb` Bundle** | `autocompare-store-redb-wasm-v1.0.0.tar.gz` | Prebuilt `wasm32-unknown-unknown` + `wasm-bindgen` worker bundle |
+| **macOS (Universal)** | `AutoCompare-1.1.0-macos-universal.dmg` | Apple Silicon + Intel; drag to `/Applications` (see unsigned-build note below) |
+| **Windows (x64)** | `AutoCompare_1.1.0_x64-setup.exe` · `AutoCompare_1.1.0_x64_en-US.msi` | NSIS & WiX MSI installers |
+| **Linux (x64)** | `AutoCompare_1.1.0_amd64.deb` · `AutoCompare-1.1.0-1.x86_64.rpm` | Debian/Ubuntu `.deb` & Fedora/RHEL `.rpm` |
+| **Linux Snap (experimental)** | `autocompare_1.1.0_amd64.snap` | `core24` GNOME snap (attached when the Snap build passes) |
+| **Headless CLI (`autocompare`)** | `autocompare-cli-v1.1.0-universal-apple-darwin.tar.gz` · `autocompare-cli-v1.1.0-x86_64-unknown-linux-gnu.tar.gz` · `autocompare-cli-v1.1.0-x86_64-pc-windows-msvc.zip` | Standalone CLI + `autocompare web` server |
+| **Wasm OPFS `redb` Bundle** | `autocompare-store-redb-wasm-v1.1.0.tar.gz` | Prebuilt `wasm32-unknown-unknown` + `wasm-bindgen` worker bundle |
 | **SHA-256 Checksums** | `SHA256SUMS.txt` | Unified SHA-256 manifest for all release artifacts |
 
 > **macOS unsigned builds:** when the release is not Developer ID signed/notarized, Gatekeeper blocks the first launch.

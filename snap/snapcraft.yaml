@@ -1,5 +1,5 @@
 name: autocompare
-version: '1.0.0'
+version: '1.1.0'
 summary: Compare files and folders side by side
 description: AutoCompare desktop shell (Tauri v2) Linux snap wrapping the .deb bundle.
 grade: stable
