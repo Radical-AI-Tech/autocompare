@@ -119,7 +119,8 @@ export default function V2MediaCompare({
     async (mKind: MediaKind, l: string, r: string, tol: number): Promise<void> => {
       setLoading(true);
       setError(null);
-      if ((!l || !r) && !(!l && !r && shouldLoadSessionDefaults())) {
+      const singleSide: "left" | "right" | null = l && !r ? "left" : !l && r ? "right" : null;
+      if (!l && !r && !shouldLoadSessionDefaults()) {
         setPic(null);
         setAud(null);
         setLoading(false);
@@ -127,14 +128,15 @@ export default function V2MediaCompare({
       }
       try {
         if (mKind === "picture") {
-          const lEff = l || "tools/parity-harness/fixtures/pic_left.png";
-          const rEff = r || "tools/parity-harness/fixtures/pic_right.png";
+          const lEff = singleSide === "right" ? r : l || "tools/parity-harness/fixtures/pic_left.png";
+          const rEff = singleSide === "left" ? l : r || "tools/parity-harness/fixtures/pic_right.png";
           const res = await pictureCompare(lEff, rEff, tol > 0 ? tol : undefined);
+          if (singleSide) setViewMode("sideBySide");
           setPic(res);
           setAud(null);
         } else {
-          const lEff = l || "tools/parity-harness/fixtures/aud_left.wav";
-          const rEff = r || "tools/parity-harness/fixtures/aud_right.wav";
+          const lEff = singleSide === "right" ? r : l || "tools/parity-harness/fixtures/aud_left.wav";
+          const rEff = singleSide === "left" ? l : r || "tools/parity-harness/fixtures/aud_right.wav";
           const res = await audioCompare(lEff, rEff, tol > 0 ? tol : undefined);
           setAud(res);
           setPic(null);

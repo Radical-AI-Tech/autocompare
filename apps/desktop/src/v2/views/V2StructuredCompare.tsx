@@ -87,10 +87,22 @@ export default function V2StructuredCompare({
   }, [leftPath, rightPath]);
 
   const loadFromPaths = useCallback(async (l: string, r: string): Promise<void> => {
-    if (!l.trim() || !r.trim()) return;
+    const lt = l.trim();
+    const rt = r.trim();
+    if (!lt && !rt) return;
+    const singleSide: "left" | "right" | null = lt && !rt ? "left" : !lt && rt ? "right" : null;
     setError(null);
     try {
-      const sum = await textCompare(l.trim(), r.trim());
+      if (singleSide) {
+        const onlyPath = singleSide === "left" ? lt : rt;
+        const sum = await textCompare(onlyPath, onlyPath);
+        const page = await textGetRows(sum.session, 0, Math.min(Math.max(sum.rows, 200), 2000));
+        const lines = page.rows.filter((row) => row.left !== null).map((row) => row.left as string);
+        if (singleSide === "left") setLeftText(lines.join("\n"));
+        else setRightText(lines.join("\n"));
+        return;
+      }
+      const sum = await textCompare(lt, rt);
       const page = await textGetRows(sum.session, 0, Math.min(Math.max(sum.rows, 200), 2000));
       const lLines = page.rows.filter((row) => row.left !== null).map((row) => row.left as string);
       const rLines = page.rows.filter((row) => row.right !== null).map((row) => row.right as string);

@@ -18,7 +18,12 @@ import type { ReplaceTargetSide } from "../components/text/V2TextFindBar";
 import V2TextDiffRow, {
   renderHighlightedLine,
 } from "../components/text/V2TextDiffRow";
+import V2TextNotepadPane, {
+  type NotepadExitContext,
+  type NotepadSelectionRange,
+} from "../components/text/V2TextNotepadPane";
 import type { HunkMeta, HunkRole, TextHunk } from "../components/text/V2TextDiffRow";
+import { computeInMemoryDiffRows, computeLineDiffStatuses } from "../utils/inMemoryDiff";
 import { V2TextRulesModal } from "../components/text/V2TextModals";
 import type { RulesDialogTab, TextSessionRules } from "../components/text/V2TextModals";
 import { useSplitPane } from "../hooks/useSplitPane";
@@ -249,6 +254,31 @@ export default function V2TextCompare({
   const [loadTimeSec, setLoadTimeSec] = useState<number | null>(null);
   const [dirtyLeft, setDirtyLeft] = useState(false);
   const [dirtyRight, setDirtyRight] = useState(false);
+  const [editMode, setEditMode] = useState<"diff" | "notepad">("diff");
+  const [leftBuffer, setLeftBuffer] = useState("");
+  const [rightBuffer, setRightBuffer] = useState("");
+  const [notepadFocus, setNotepadFocus] = useState<{
+    readonly side: TextSide;
+    readonly selectAll: boolean;
+    readonly selection: NotepadSelectionRange | null;
+    readonly scrollTop: number;
+    readonly nonce: number;
+  } | null>(null);
+  const dragSelectRef = useRef<{
+    side: TextSide;
+    anchorRow: number;
+    anchorCol: number;
+    focusRow: number;
+    focusCol: number;
+    crossed: boolean;
+  } | null>(null);
+  const leftBufferRef = useRef("");
+  leftBufferRef.current = leftBuffer;
+  const rightBufferRef = useRef("");
+  rightBufferRef.current = rightBuffer;
+  const notepadDiffTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const notepadTypingRef = useRef(false);
+  const notepadUnsyncedRef = useRef<{ left: boolean; right: boolean }>({ left: false, right: false });
 
   // Comparison options & BC-style session rules
   const [filterMode, setFilterMode] = useState<FilterMode>("all");
@@ -357,10 +387,14 @@ export default function V2TextCompare({
       setDirtyRight(false);
       try {
         let dto: TextCompareDto;
+        const singleSide: TextSide | null = l && !r ? "left" : !l && r ? "right" : null;
         if (!l && !r) {
           if (!shouldLoadSessionDefaults()) {
             setSummary(null);
             setRows([]);
+            setLeftBuffer("");
+            setRightBuffer("");
+            notepadUnsyncedRef.current = { left: false, right: false };
             setLoading(false);
             return;
           }
@@ -368,15 +402,62 @@ export default function V2TextCompare({
           if (!demo) {
             setSummary(null);
             setRows([]);
+            setLeftBuffer("");
+            setRightBuffer("");
+            notepadUnsyncedRef.current = { left: false, right: false };
             setLoading(false);
             return;
           }
           dto = demo.summary;
           setLeftDraft(demo.left);
           setRightDraft(demo.right);
-        } else if (!l || !r) {
-          setSummary(null);
-          setRows([]);
+        } else if (singleSide) {
+          const onlyPath = singleSide === "left" ? l : r;
+          const cur = rulesRef.current;
+          const normEnc = (v: string): string | undefined =>
+            v !== "None" ? (v === "Current Locale (UTF-8)" ? "UTF-8" : v) : undefined;
+          const sideEnc = normEnc(singleSide === "left" ? cur.leftEncoding : cur.rightEncoding);
+          const rawDto = await textCompare(onlyPath, onlyPath, {
+            encoding: sideEnc,
+            leftEncoding: sideEnc,
+            rightEncoding: sideEnc,
+            eol: cur.eol,
+            convertFormat: cur.convertFormat === true,
+          });
+          const rawRows = await fetchSessionRows(rawDto.session, rawDto.rows);
+          const fileLines = extractSideLines(rawRows, "left");
+          const otherBuf = singleSide === "left" ? rightBufferRef.current : leftBufferRef.current;
+          const otherLines = otherBuf.length === 0 ? [] : otherBuf.split("\n");
+          const leftLines = singleSide === "left" ? fileLines : otherLines;
+          const rightLines = singleSide === "right" ? fileLines : otherLines;
+          const singleRows = computeInMemoryDiffRows(leftLines, rightLines, {
+            ignoreCase: cur.ignoreCase,
+            ignoreWhitespace: cur.ignoreWs,
+          });
+          const singleDto: TextCompareDto = {
+            ...rawDto,
+            leftPath: singleSide === "left" ? onlyPath : "",
+            rightPath: singleSide === "right" ? onlyPath : "",
+            leftLines: leftLines.length,
+            rightLines: rightLines.length,
+            leftMeta: singleSide === "left" ? rawDto.leftMeta : undefined,
+            rightMeta: singleSide === "right" ? rawDto.rightMeta : undefined,
+            rows: singleRows.length,
+          };
+          setSummary(singleDto);
+          undoStackRef.current = [];
+          redoStackRef.current = [];
+          setManualAnchors([]);
+          setAlignSource(null);
+          setRows(singleRows);
+          notepadUnsyncedRef.current = { left: false, right: false };
+          setLeftBuffer(leftLines.join("\n"));
+          setRightBuffer(rightLines.join("\n"));
+          setEditMode("diff");
+          const elapsed = ((typeof performance !== "undefined" ? performance.now() : Date.now()) - t0) / 1000;
+          setLoadTimeSec(Math.max(0.01, elapsed));
+          if (rawDto.encoding) setDetectedEncoding(rawDto.encoding);
+          if (rawDto.eol) setDetectedEol(rawDto.eol);
           setLoading(false);
           return;
         } else {
@@ -422,6 +503,9 @@ export default function V2TextCompare({
         setManualAnchors([]);
         setAlignSource(null);
         setRows(fetched);
+        notepadUnsyncedRef.current = { left: false, right: false };
+        setLeftBuffer(extractSideLines(fetched, "left").join("\n"));
+        setRightBuffer(extractSideLines(fetched, "right").join("\n"));
         const elapsed = ((typeof performance !== "undefined" ? performance.now() : Date.now()) - t0) / 1000;
         setLoadTimeSec(Math.max(0.01, elapsed));
         if (dto.encoding) setDetectedEncoding(dto.encoding);
@@ -583,7 +667,7 @@ export default function V2TextCompare({
     [],
   );
 
-  // Global Cmd+F, F7 (Align With...), and Escape
+  // Global Cmd+F, Cmd+H, Cmd+E (Free Edit Notepad toggle), F7 (Align With...), and Escape
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f") {
@@ -595,6 +679,27 @@ export default function V2TextCompare({
         setFindOpen(true);
         setReplaceOpen(true);
         setTimeout(() => findInputRef.current?.focus(), 20);
+      } else if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "e") {
+        e.preventDefault();
+        setEditMode((prev) => {
+          const next = prev === "notepad" ? "diff" : "notepad";
+          if (next === "notepad") {
+            const curLeft = extractSideLines(rowsRef.current, "left").join("\n");
+            const curRight = extractSideLines(rowsRef.current, "right").join("\n");
+            if (rowsRef.current.length > 0) {
+              setLeftBuffer(curLeft);
+              setRightBuffer(curRight);
+            }
+            setNotepadFocus((f) => ({
+              side: activeEditRef.current?.side ?? "left",
+              selectAll: false,
+              selection: null,
+              scrollTop: scrollRef.current?.scrollTop ?? 0,
+              nonce: (f?.nonce ?? 0) + 1,
+            }));
+          }
+          return next;
+        });
       } else if (e.key === "F7") {
         e.preventDefault();
         const targetIdx = activeEditRef.current?.rowIndex ?? selectedIndex;
@@ -1197,6 +1302,12 @@ export default function V2TextCompare({
       if (activeEditRef.current) {
         await flushActiveEdit(activeEditRef.current);
       }
+      if (notepadUnsyncedRef.current[side]) {
+        const buf = side === "left" ? leftBufferRef.current : rightBufferRef.current;
+        const lines = buf.length === 0 ? [] : buf.split("\n");
+        await textUpdateSide(summary.session, side, lines);
+        notepadUnsyncedRef.current[side] = false;
+      }
       const targetPath = side === "left" ? leftDraft : rightDraft;
       if (!targetPath) {
         setNotice(`No file path set for ${side} side.`);
@@ -1235,6 +1346,299 @@ export default function V2TextCompare({
     [handleCopyLine],
   );
 
+  const lineDiffStatuses = useMemo(() => computeLineDiffStatuses(effectiveRows), [effectiveRows]);
+
+  const recomputeInMemoryDiff = useCallback(
+    (nextLeft: string, nextRight: string): void => {
+      if (notepadDiffTimerRef.current !== null) {
+        clearTimeout(notepadDiffTimerRef.current);
+        notepadDiffTimerRef.current = null;
+      }
+      const runSync = (): void => {
+        const lLines = nextLeft.length === 0 ? [] : nextLeft.split("\n");
+        const rLines = nextRight.length === 0 ? [] : nextRight.split("\n");
+        const curRules = rulesRef.current;
+        const computed = computeInMemoryDiffRows(lLines, rLines, {
+          ignoreCase: curRules.ignoreCase,
+          ignoreWhitespace: curRules.ignoreWs,
+        });
+        setRows(computed);
+        notepadTypingRef.current = false;
+      };
+      // Instant (<1ms) synchronous diff for normal files; light 25ms debounce only for huge buffers
+      if (nextLeft.length + nextRight.length < 120_000) {
+        runSync();
+      } else {
+        notepadDiffTimerRef.current = setTimeout(runSync, 25);
+      }
+    },
+    [],
+  );
+
+  const handleNotepadChange = useCallback(
+    (side: TextSide, nextText: string): void => {
+      notepadTypingRef.current = true;
+      setEditMode("notepad");
+      if (side === "left") {
+        setLeftBuffer(nextText);
+        leftBufferRef.current = nextText;
+        setDirtyLeft(true);
+        notepadUnsyncedRef.current.left = true;
+        recomputeInMemoryDiff(nextText, rightBufferRef.current);
+      } else {
+        setRightBuffer(nextText);
+        rightBufferRef.current = nextText;
+        setDirtyRight(true);
+        notepadUnsyncedRef.current.right = true;
+        recomputeInMemoryDiff(leftBufferRef.current, nextText);
+      }
+      onDirtyChange(true);
+    },
+    [onDirtyChange, recomputeInMemoryDiff],
+  );
+
+  const nearestSideLineIndex = useCallback(
+    (rowIndex: number, side: TextSide): number => {
+      const exact = rowIndexToSideLineIndex(rowsRef.current, rowIndex, side);
+      if (exact >= 0) return exact;
+      let count = 0;
+      for (const r of rowsRef.current) {
+        const has = side === "left" ? r.left !== null : r.right !== null;
+        if (r.index >= rowIndex && has) return count;
+        if (has) count += 1;
+      }
+      return Math.max(0, count - 1);
+    },
+    [],
+  );
+
+  const lineColToOffset = useCallback((lines: readonly string[], lineIdx: number, col: number): number => {
+    const clampedLine = Math.max(0, Math.min(Math.max(0, lines.length - 1), lineIdx));
+    let offset = 0;
+    for (let i = 0; i < clampedLine; i += 1) {
+      offset += lines[i].length + 1;
+    }
+    return offset + Math.max(0, Math.min(col, lines[clampedLine]?.length ?? 0));
+  }, []);
+
+  const enterNotepadMode = useCallback(
+    (side: TextSide, selectAll: boolean, selection: NotepadSelectionRange | null = null): void => {
+      const cur = activeEditRef.current;
+      const baseLeftLines = extractSideLines(rowsRef.current, "left");
+      const baseRightLines = extractSideLines(rowsRef.current, "right");
+      if (cur && cur.text !== cur.original) {
+        const sideIdx = rowIndexToSideLineIndex(rowsRef.current, cur.rowIndex, cur.side);
+        if (sideIdx >= 0) {
+          if (cur.side === "left") baseLeftLines[sideIdx] = cur.text;
+          else baseRightLines[sideIdx] = cur.text;
+        }
+      }
+      if (rowsRef.current.length > 0) {
+        const nextL = baseLeftLines.join("\n");
+        const nextR = baseRightLines.join("\n");
+        setLeftBuffer(nextL);
+        setRightBuffer(nextR);
+        leftBufferRef.current = nextL;
+        rightBufferRef.current = nextR;
+      }
+      const savedScrollTop = scrollRef.current?.scrollTop ?? 0;
+      setActiveEdit(null);
+      setEditMode("notepad");
+      setNotepadFocus((prev) => ({
+        side,
+        selectAll,
+        selection,
+        scrollTop: savedScrollTop,
+        nonce: (prev?.nonce ?? 0) + 1,
+      }));
+    },
+    [],
+  );
+
+  const handlePromoteRange = useCallback(
+    (
+      side: TextSide,
+      anchorRow: number,
+      anchorCol: number,
+      focusRow: number,
+      focusCol: number,
+    ): void => {
+      const lines = extractSideLines(rowsRef.current, side);
+      const cur = activeEditRef.current;
+      if (cur && cur.side === side && cur.text !== cur.original) {
+        const curSideIdx = rowIndexToSideLineIndex(rowsRef.current, cur.rowIndex, side);
+        if (curSideIdx >= 0) lines[curSideIdx] = cur.text;
+      }
+      const anchorLine = nearestSideLineIndex(anchorRow, side);
+      const focusLine = nearestSideLineIndex(focusRow, side);
+      const aOff = lineColToOffset(lines, anchorLine, anchorCol);
+      const fOff = lineColToOffset(lines, focusLine, focusCol);
+      enterNotepadMode(side, false, {
+        start: Math.min(aOff, fOff),
+        end: Math.max(aOff, fOff),
+        direction: fOff >= aOff ? "forward" : "backward",
+      });
+    },
+    [nearestSideLineIndex, lineColToOffset, enterNotepadMode],
+  );
+
+  const handleShiftArrowSelect = useCallback(
+    (
+      rowIndex: number,
+      side: TextSide,
+      delta: -1 | 1,
+      selStart: number,
+      selEnd: number,
+    ): void => {
+      const lines = extractSideLines(rowsRef.current, side);
+      const cur = activeEditRef.current;
+      const sideIdx = rowIndexToSideLineIndex(rowsRef.current, rowIndex, side);
+      if (sideIdx < 0) return;
+      if (cur && cur.rowIndex === rowIndex && cur.side === side && cur.text !== cur.original) {
+        lines[sideIdx] = cur.text;
+      }
+      const nextLine = Math.max(0, Math.min(lines.length - 1, sideIdx + delta));
+      const anchorCol = delta > 0 ? selStart : selEnd;
+      const focusCol = delta > 0 ? selEnd : selStart;
+      const aOff = lineColToOffset(lines, sideIdx, anchorCol);
+      const fOff = lineColToOffset(lines, nextLine, focusCol);
+      enterNotepadMode(side, false, {
+        start: Math.min(aOff, fOff),
+        end: Math.max(aOff, fOff),
+        direction: fOff >= aOff ? "forward" : "backward",
+      });
+    },
+    [lineColToOffset, enterNotepadMode],
+  );
+
+  const handleCellMouseDown = useCallback(
+    (rowIndex: number, side: TextSide, col: number, shiftKey: boolean): void => {
+      if (shiftKey) {
+        const cur = activeEditRef.current;
+        if (cur && cur.side === side && cur.rowIndex !== rowIndex) {
+          handlePromoteRange(side, cur.rowIndex, cur.col, rowIndex, col);
+          return;
+        }
+      }
+      dragSelectRef.current = {
+        side,
+        anchorRow: rowIndex,
+        anchorCol: col,
+        focusRow: rowIndex,
+        focusCol: col,
+        crossed: false,
+      };
+    },
+    [handlePromoteRange],
+  );
+
+  const handleCellMouseMoveDrag = useCallback(
+    (rowIndex: number, side: TextSide, col: number): void => {
+      const drag = dragSelectRef.current;
+      if (!drag || drag.side !== side) return;
+      drag.focusRow = rowIndex;
+      drag.focusCol = col;
+      if (rowIndex !== drag.anchorRow) {
+        drag.crossed = true;
+        if (typeof window !== "undefined") {
+          window.getSelection()?.removeAllRanges();
+        }
+        setSelectionAnchor(drag.anchorRow);
+        setSelectedIndex(rowIndex);
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    const onMouseUp = (): void => {
+      const drag = dragSelectRef.current;
+      dragSelectRef.current = null;
+      if (!drag || !drag.crossed) return;
+      if (typeof window !== "undefined") {
+        window.getSelection()?.removeAllRanges();
+      }
+      handlePromoteRange(
+        drag.side,
+        drag.anchorRow,
+        drag.anchorCol,
+        drag.focusRow,
+        drag.focusCol,
+      );
+    };
+    window.addEventListener("mouseup", onMouseUp);
+    return () => window.removeEventListener("mouseup", onMouseUp);
+  }, [handlePromoteRange]);
+
+  const enterDiffMode = useCallback((ctx?: NotepadExitContext): void => {
+    let latestRows = rowsRef.current;
+    if (notepadDiffTimerRef.current !== null || notepadTypingRef.current) {
+      if (notepadDiffTimerRef.current !== null) {
+        clearTimeout(notepadDiffTimerRef.current);
+        notepadDiffTimerRef.current = null;
+      }
+      const lLines = leftBufferRef.current.length === 0 ? [] : leftBufferRef.current.split("\n");
+      const rLines = rightBufferRef.current.length === 0 ? [] : rightBufferRef.current.split("\n");
+      const curRules = rulesRef.current;
+      latestRows = computeInMemoryDiffRows(lLines, rLines, {
+        ignoreCase: curRules.ignoreCase,
+        ignoreWhitespace: curRules.ignoreWs,
+      });
+      setRows(latestRows);
+      notepadTypingRef.current = false;
+    }
+    if (summary) {
+      if (notepadUnsyncedRef.current.left) {
+        const lLines = leftBufferRef.current.length === 0 ? [] : leftBufferRef.current.split("\n");
+        notepadUnsyncedRef.current.left = false;
+        void textUpdateSide(summary.session, "left", lLines).catch(() => undefined);
+      }
+      if (notepadUnsyncedRef.current.right) {
+        const rLines = rightBufferRef.current.length === 0 ? [] : rightBufferRef.current.split("\n");
+        notepadUnsyncedRef.current.right = false;
+        void textUpdateSide(summary.session, "right", rLines).catch(() => undefined);
+      }
+    }
+    setEditMode("diff");
+    const targetScrollTop = ctx?.scrollTop ?? 0;
+    const caret = ctx?.restoreCaret ?? null;
+    if (caret && latestRows.length > 0) {
+      const targetRowIdx = sideLineIndexToRowIndex(latestRows, caret.lineIdx, caret.side);
+      if (targetRowIdx >= 0) {
+        const rowObj = latestRows.find((r) => r.index === targetRowIdx);
+        const lineText = (caret.side === "left" ? rowObj?.left : rowObj?.right) ?? "";
+        setSelectionAnchor(targetRowIdx);
+        setSelectedIndex(targetRowIdx);
+        setActiveEdit((prev) => ({
+          rowIndex: targetRowIdx,
+          side: caret.side,
+          text: lineText,
+          original: lineText,
+          col: Math.min(caret.col, lineText.length),
+          focusNonce: (prev?.focusNonce ?? 0) + 1,
+        }));
+      }
+    }
+    if (targetScrollTop > 0) {
+      requestAnimationFrame(() => {
+        if (scrollRef.current) {
+          scrollRef.current.scrollTop = targetScrollTop;
+        }
+      });
+    }
+  }, [summary]);
+
+  const handleSelectAllPane = useCallback(
+    (side: TextSide): void => {
+      enterNotepadMode(side, true, null);
+    },
+    [enterNotepadMode],
+  );
+
+  const isBlankScratchpad =
+    !loading && rows.length === 0 && !leftDraft.trim() && !rightDraft.trim();
+  const showNotepad = editMode === "notepad" || isBlankScratchpad;
+
   const selectedRow = useMemo(
     () =>
       selectedIndex === null
@@ -1261,6 +1665,26 @@ export default function V2TextCompare({
     }
     return "";
   }, [activeEdit, selectedIndex, lineNosByIndex]);
+
+  const handleSaveActiveFiles = useCallback(async (): Promise<void> => {
+    const leftDirtyNow =
+      dirtyLeft || notepadUnsyncedRef.current.left || activeEditRef.current?.side === "left";
+    const rightDirtyNow =
+      dirtyRight || notepadUnsyncedRef.current.right || activeEditRef.current?.side === "right";
+    if (leftDirtyNow || rightDirtyNow) {
+      if (leftDirtyNow && leftDraft.trim()) await handleSaveSide("left");
+      if (rightDirtyNow && rightDraft.trim()) await handleSaveSide("right");
+      return;
+    }
+    const activeEl = typeof document !== "undefined" ? document.activeElement : null;
+    const preferredSide: TextSide =
+      activeEl?.getAttribute?.("data-testid") === "v2/text-notepad-right"
+        ? "right"
+        : leftDraft.trim()
+          ? "left"
+          : "right";
+    await handleSaveSide(preferredSide);
+  }, [dirtyLeft, dirtyRight, leftDraft, rightDraft, handleSaveSide]);
 
   // Register unified top toolbar commands
   useEffect(() => {
@@ -1297,6 +1721,7 @@ export default function V2TextCompare({
       nextSection: () => stepSection(1),
       swapSides: () => onPathsChange(rightDraft, leftDraft),
       reload: () => void runCompare(leftDraft, rightDraft),
+      saveFile: () => void handleSaveActiveFiles(),
     });
   }, [
     onRegisterCommands,
@@ -1315,6 +1740,7 @@ export default function V2TextCompare({
     leftDraft,
     rightDraft,
     runCompare,
+    handleSaveActiveFiles,
   ]);
 
   // Publish clean 3-zone status bar
@@ -1557,6 +1983,26 @@ export default function V2TextCompare({
             <div className="flex h-full items-center justify-center text-[12px] text-[var(--v2-fg-muted)]">
               Comparing files…
             </div>
+          ) : showNotepad ? (
+            <V2TextNotepadPane
+              leftText={leftBuffer}
+              rightText={rightBuffer}
+              leftStatuses={lineDiffStatuses.left}
+              rightStatuses={lineDiffStatuses.right}
+              splitPct={splitPct}
+              dragging={dragging}
+              autoFocusSide={notepadFocus?.side ?? null}
+              autoSelectAll={notepadFocus?.selectAll ?? false}
+              autoSelection={notepadFocus?.selection ?? null}
+              initialScrollTop={notepadFocus?.scrollTop ?? 0}
+              focusNonce={notepadFocus?.nonce ?? 0}
+              allowAutoReturn={!isBlankScratchpad}
+              onLeftChange={(next) => handleNotepadChange("left", next)}
+              onRightChange={(next) => handleNotepadChange("right", next)}
+              onExitNotepad={enterDiffMode}
+              onStartDrag={startDrag}
+              onResetSplit={resetSplit}
+            />
           ) : visibleRows.length === 0 ? (
             <div className="flex h-full flex-col items-center justify-center gap-2 text-center">
               <p className="text-[13px] font-medium text-[var(--v2-fg-secondary)]">
@@ -1633,6 +2079,10 @@ export default function V2TextCompare({
                       onArrowVertical={handleArrowVertical}
                       onMultiLinePaste={handleMultiLinePaste}
                       onBlurCommit={handleBlurCommit}
+                      onSelectAllPane={handleSelectAllPane}
+                      onShiftArrowSelect={handleShiftArrowSelect}
+                      onCellMouseDown={handleCellMouseDown}
+                      onCellMouseMoveDrag={handleCellMouseMoveDrag}
                       onCopyHunk={handleCopyHunkSync}
                       onCopyLine={handleCopyLineSync}
                       onContextMenuCell={handleContextMenuCell}

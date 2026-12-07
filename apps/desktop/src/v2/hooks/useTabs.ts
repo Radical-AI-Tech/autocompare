@@ -138,7 +138,11 @@ export function useTabs({ onResetCommands }: UseTabsOptions) {
         customTitle ??
         (left && right
           ? `${left.split("/").pop() ?? left} ↔ ${right.split("/").pop() ?? right}`
-          : kindLabel);
+          : left
+            ? `${left.split("/").pop() ?? left} ↔ …`
+            : right
+              ? `… ↔ ${right.split("/").pop() ?? right}`
+              : kindLabel);
       const next: V2Tab = {
         id,
         kind,
@@ -213,7 +217,11 @@ export function useTabs({ onResetCommands }: UseTabsOptions) {
       const title =
         lt && rt
           ? `${lt.split("/").pop() ?? lt} ↔ ${rt.split("/").pop() ?? rt}`
-          : cur.title;
+          : lt
+            ? `${lt.split("/").pop() ?? lt} ↔ …`
+            : rt
+              ? `… ↔ ${rt.split("/").pop() ?? rt}`
+              : cur.title;
       setTabs((prev) =>
         prev.map((t) => {
           if (t.id !== activeId) return t;

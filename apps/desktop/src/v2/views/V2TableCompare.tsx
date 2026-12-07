@@ -103,6 +103,7 @@ export default function V2TableCompare({
           sheet: selectedSheet || undefined,
         };
         let dto: TableSummary;
+        const singleSide: "left" | "right" | null = l && !r ? "left" : !l && r ? "right" : null;
         if (!l && !r) {
           if (!shouldLoadSessionDefaults()) {
             setSummary(null);
@@ -114,9 +115,30 @@ export default function V2TableCompare({
           dto = demo.summary;
           setLeftDraft(demo.left);
           setRightDraft(demo.right);
-        } else if (!l || !r) {
-          setSummary(null);
-          setPage(null);
+        } else if (singleSide) {
+          const onlyPath = singleSide === "left" ? l : r;
+          const rawDto = await tableCompare(onlyPath, onlyPath, byKey, byKey ? keyColumns : [], opts);
+          const rawPg = await tableGetPage(rawDto.sessionId, 0, 200, 0, 32);
+          setSummary({
+            ...rawDto,
+            leftRows: singleSide === "left" ? rawDto.leftRows : 0,
+            rightRows: singleSide === "right" ? rawDto.rightRows : 0,
+            leftCols: singleSide === "left" ? rawDto.leftCols : 0,
+            rightCols: singleSide === "right" ? rawDto.rightCols : 0,
+            leftMeta: singleSide === "left" ? rawDto.leftMeta : null,
+            rightMeta: singleSide === "right" ? rawDto.rightMeta : null,
+            equal: false,
+            diffRows: singleSide === "left" ? rawDto.leftRows : rawDto.rightRows,
+          });
+          setPage({
+            ...rawPg,
+            headerL: singleSide === "left" ? rawPg.headerL : [],
+            headerR: singleSide === "right" ? rawPg.headerR : [],
+            rowsL: singleSide === "left" ? rawPg.rowsL : [],
+            rowsR: singleSide === "right" ? rawPg.rowsR : [],
+            totalRowsL: singleSide === "left" ? rawPg.totalRowsL : 0,
+            totalRowsR: singleSide === "right" ? rawPg.totalRowsR : 0,
+          });
           setLoading(false);
           return;
         } else {
@@ -236,6 +258,30 @@ export default function V2TableCompare({
     [diffList, selectedRow, selectAndScrollRow],
   );
 
+  const handleSaveSide = useCallback(
+    async (side: "left" | "right"): Promise<void> => {
+      if (!summary) return;
+      const targetPath = side === "left" ? leftDraft : rightDraft;
+      if (!targetPath.trim()) {
+        setNotice(`Enter a ${side} CSV file path before saving.`);
+        return;
+      }
+      const parsedTarget = side === "left" ? parsedLeftVfs : parsedRightVfs;
+      if (parsedTarget.readOnly) {
+        setError(`Cannot save directly into read-only VFS URI (${targetPath.trim()}).`);
+        return;
+      }
+      try {
+        const res = await tableSaveSide(summary.sessionId, side, targetPath.trim());
+        setNotice(`Saved ${side} CSV (${res.rowsWritten} rows, ${res.bytesWritten} B)`);
+        void resetBaseline();
+      } catch (e) {
+        setError(e instanceof Error ? e.message : String(e));
+      }
+    },
+    [summary, leftDraft, rightDraft, parsedLeftVfs, parsedRightVfs, resetBaseline],
+  );
+
   useEffect(() => {
     onRegisterCommands({
       filterMode,
@@ -251,8 +297,12 @@ export default function V2TableCompare({
       nextSection: () => stepDiff(1),
       swapSides: () => onPathsChange(rightDraft, leftDraft),
       reload: () => void runCompare(leftDraft, rightDraft),
+      saveFile: () => {
+        if (leftDraft.trim()) void handleSaveSide("left");
+        else if (rightDraft.trim()) void handleSaveSide("right");
+      },
     });
-  }, [onRegisterCommands, filterMode, diffList.length, stepDiff, onPathsChange, leftDraft, rightDraft, runCompare]);
+  }, [onRegisterCommands, filterMode, diffList.length, stepDiff, onPathsChange, leftDraft, rightDraft, runCompare, handleSaveSide]);
 
   useEffect(() => {
     onStatusChange({
@@ -292,30 +342,6 @@ export default function V2TableCompare({
       setError(e instanceof Error ? e.message : String(e));
     }
   }, [editingCell, summary, page]);
-
-  const handleSaveSide = useCallback(
-    async (side: "left" | "right"): Promise<void> => {
-      if (!summary) return;
-      const targetPath = side === "left" ? leftDraft : rightDraft;
-      if (!targetPath.trim()) {
-        setNotice(`Enter a ${side} CSV file path before saving.`);
-        return;
-      }
-      const parsedTarget = side === "left" ? parsedLeftVfs : parsedRightVfs;
-      if (parsedTarget.readOnly) {
-        setError(`Cannot save directly into read-only VFS URI (${targetPath.trim()}).`);
-        return;
-      }
-      try {
-        const res = await tableSaveSide(summary.sessionId, side, targetPath.trim());
-        setNotice(`Saved ${side} CSV (${res.rowsWritten} rows, ${res.bytesWritten} B)`);
-        void resetBaseline();
-      } catch (e) {
-        setError(e instanceof Error ? e.message : String(e));
-      }
-    },
-    [summary, leftDraft, rightDraft, parsedLeftVfs, parsedRightVfs, resetBaseline],
-  );
 
   const handleSearch = async (): Promise<void> => {
     if (!summary || !findQuery.trim()) {

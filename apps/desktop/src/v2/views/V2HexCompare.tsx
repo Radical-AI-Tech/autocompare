@@ -429,6 +429,10 @@ export default function V2HexCompare({
       },
       swapSides: () => onPathsChange(rightDraft, leftDraft),
       reload: () => void runCompare(leftDraft, rightDraft),
+      saveFile: () => {
+        if (leftDraft.trim()) void handleSaveSide("left");
+        else if (rightDraft.trim()) void handleSaveSide("right");
+      },
     });
   }, [
     onRegisterCommands,
@@ -441,6 +445,7 @@ export default function V2HexCompare({
     leftDraft,
     rightDraft,
     runCompare,
+    handleSaveSide,
   ]);
 
   useEffect(() => {

@@ -90,11 +90,21 @@
         },
         {
           "kind": "action",
+          "id": "file.save",
+          "command": "file_save",
+          "label": "Save File",
+          "accelerator": "CmdOrCtrl+S",
+          "shortcutDisplay": "⌘S",
+          "requiresView": "comparison",
+          "requiresCapability": "saveFile"
+        },
+        {
+          "kind": "action",
           "id": "file.save-session",
           "command": "session_save",
           "label": "Save Session",
-          "accelerator": "CmdOrCtrl+S",
-          "shortcutDisplay": "⌘S",
+          "accelerator": "CmdOrCtrl+Shift+S",
+          "shortcutDisplay": "⇧⌘S",
           "requiresView": "comparison"
         },
         {

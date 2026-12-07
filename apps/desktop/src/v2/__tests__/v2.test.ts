@@ -46,6 +46,10 @@ import {
   resolveComparatorId,
 } from "../plugins/registry.ts";
 import {
+  computeInMemoryDiffRows,
+  computeLineDiffStatuses,
+} from "../utils/inMemoryDiff.ts";
+import {
   HOME_TAB,
   closeAllTabsInList,
   closeTabInList,
@@ -763,5 +767,31 @@ describe("tableCompareDemo", () => {
         ),
       /ENOENT: missing_a\.csv/,
     );
+  });
+});
+
+describe("inMemoryDiff (instant notepad diff engine)", () => {
+  it("computes aligned equal, changed (with inline spans), leftOnly, and rightOnly rows + line statuses", () => {
+    const rows = computeInMemoryDiffRows(
+      ["alpha", "beta old", "only-left", "omega"],
+      ["alpha", "beta new", "omega", "only-right"],
+    );
+    assert.deepEqual(
+      rows.map((r) => [r.kind, r.left, r.right]),
+      [
+        ["equal", "alpha", "alpha"],
+        ["changed", "beta old", "beta new"],
+        ["leftOnly", "only-left", null],
+        ["equal", "omega", "omega"],
+        ["rightOnly", null, "only-right"],
+      ],
+    );
+    assert.equal(rows[1].inline.length, 1);
+    assert.deepEqual(rows[1].inline[0], { aStart: 5, aEnd: 8, bStart: 5, bEnd: 8 });
+    const statuses = computeLineDiffStatuses(rows);
+    assert.equal(statuses.left.get(0), "equal");
+    assert.equal(statuses.left.get(1), "changed");
+    assert.equal(statuses.left.get(2), "leftOnly");
+    assert.equal(statuses.right.get(3), "rightOnly");
   });
 });

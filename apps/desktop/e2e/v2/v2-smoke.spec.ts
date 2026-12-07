@@ -52,10 +52,10 @@ test("v2 smoke: Home, all 8 native views, shortcuts, and centered modals", async
     await expect(page.getByTestId("v2/home")).toBeVisible();
   }
 
-  // 3. Cmd+S saves active comparison session
+  // 3. Cmd+Shift+S saves active comparison session
   await page.getByTestId("v2/home-card-text").click();
   await expect(page.getByTestId("v2/text-view")).toBeVisible();
-  await page.keyboard.press("Control+s");
+  await page.keyboard.press("Control+Shift+s");
   await expect(page.getByTestId("v2/toast")).toContainText("Session saved");
 
   // 4. Cmd+K opens Command Palette and Esc closes it

@@ -356,6 +356,9 @@ export default function V2App(): React.JSX.Element {
         case "tab_close":
           if (isClosableTab(cur)) requestCloseTab(cur.id);
           break;
+        case "file_save":
+          cmds.saveFile?.();
+          break;
         case "session_save":
           if (cur.kind !== "home") void handleSaveWorkspaceSession();
           break;
@@ -549,7 +552,10 @@ export default function V2App(): React.JSX.Element {
     ];
     if (activeTab.kind !== "home") {
       list.push(
-        { id: "save-sess", category: "Session", label: "Save Active Session", shortcut: "⌘S", run: () => void handleSaveWorkspaceSession() },
+        ...(commands.saveFile
+          ? [{ id: "save-file", category: "File", label: "Save File", shortcut: "⌘S", run: () => commandsRef.current.saveFile?.() }]
+          : []),
+        { id: "save-sess", category: "Session", label: "Save Active Session", shortcut: "⇧⌘S", run: () => void handleSaveWorkspaceSession() },
         { id: "export-rep", category: "Report", label: "Export HTML / Markdown / JSON Report", run: () => setExportOpen(true) },
       );
       if (commands.swapSides) {
@@ -773,6 +779,7 @@ export default function V2App(): React.JSX.Element {
               <button
                 type="button"
                 data-testid="v2/save-session"
+                title="Save Session (Cmd+Shift+S)"
                 onClick={() => void handleSaveWorkspaceSession()}
                 className="v2-btn h-[26px] text-[11px]"
               >

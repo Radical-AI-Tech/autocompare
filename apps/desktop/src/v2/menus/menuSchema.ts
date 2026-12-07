@@ -11,7 +11,8 @@ export type MenuCapabilityKey =
   | "canCopy"
   | "hasSections"
   | "swapSides"
-  | "reload";
+  | "reload"
+  | "saveFile";
 
 export type PaneOrientation = "side-by-side" | "over-under";
 
@@ -114,6 +115,8 @@ export function hasCapability(
       return typeof commands.swapSides === "function";
     case "reload":
       return typeof commands.reload === "function";
+    case "saveFile":
+      return typeof commands.saveFile === "function";
   }
 }
 

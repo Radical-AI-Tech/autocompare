@@ -162,3 +162,117 @@ test("text compare: Ctrl+H opens Find & Replace and replaces text cleanly", asyn
   await expect(page.getByTestId("v2/error-banner")).toHaveCount(0);
   await expect(page.getByTestId("v2/statusbar")).toContainText("Replaced");
 });
+
+test("text compare: Cmd+A seamlessly promotes to full-pane in-memory notepad and Escape returns to Aligned Diff with full gutter", async ({ page }) => {
+  const row0 = page.getByTestId("v2/text-row-0");
+  await expect(row0).toBeVisible({ timeout: 10000 });
+
+  // No explicit mode toggle bar should be shown
+  await expect(page.getByTestId("v2/text-mode-diff")).toHaveCount(0);
+  await expect(page.getByTestId("v2/text-mode-notepad")).toHaveCount(0);
+
+  // Clicking a line and pressing Ctrl+A silently promotes to full-pane notepad with all text selected
+  await row0.locator("div").first().click();
+  const lineEditor = row0.locator("input[type='text']").first();
+  await expect(lineEditor).toBeVisible();
+  await lineEditor.press("Control+a");
+
+  const leftArea = page.getByTestId("v2/text-notepad-left");
+  const rightArea = page.getByTestId("v2/text-notepad-right");
+  await expect(leftArea).toBeVisible();
+  await expect(rightArea).toBeVisible();
+
+  const selStats = await leftArea.evaluate((el: HTMLTextAreaElement) => ({
+    len: el.value.length,
+    sel: (el.selectionEnd ?? 0) - (el.selectionStart ?? 0),
+  }));
+  expect(selStats.len).toBeGreaterThan(10);
+  expect(selStats.sel).toBe(selStats.len);
+
+  // Replacing both buffers computes live in-memory diff; Escape silently returns to Aligned Diff with full gutter
+  await leftArea.fill("line one\nline two edited\nline three");
+  await rightArea.fill("line one\nline two original\nline three");
+  await rightArea.press("Escape");
+
+  await expect(page.getByTestId("v2/text-row-1")).toContainText("line two edited");
+  await expect(page.getByTestId("v2/text-row-1")).toContainText("line two original");
+  await expect(page.getByLabel("Difference overview map")).toBeVisible();
+  await expect(page.getByTestId("v2/copy-block-left-1")).toBeVisible();
+});
+
+test("text compare: Shift+ArrowDown and mouse drag multi-line select cut lines cleanly", async ({ page }) => {
+  const row0 = page.getByTestId("v2/text-row-0");
+  await expect(row0).toBeVisible({ timeout: 10000 });
+
+  // 1) Keyboard Shift+ArrowDown from row 0 selects into line 1 and cuts cleanly
+  await row0.locator("div").first().click();
+  const lineEditor = row0.locator("input[type='text']").first();
+  await expect(lineEditor).toBeVisible();
+  await lineEditor.press("Home");
+  await lineEditor.press("Shift+ArrowDown");
+
+  const leftArea = page.getByTestId("v2/text-notepad-left");
+  await expect(leftArea).toBeVisible();
+  const beforeLen = await leftArea.evaluate((el: HTMLTextAreaElement) => el.value.length);
+  const shiftSel = await leftArea.evaluate((el: HTMLTextAreaElement) =>
+    el.value.slice(el.selectionStart ?? 0, el.selectionEnd ?? 0),
+  );
+  expect(shiftSel).toContain("\n");
+
+  // Cut/delete selected multi-line text
+  await leftArea.press("Backspace");
+  const afterShiftLen = await leftArea.evaluate((el: HTMLTextAreaElement) => el.value.length);
+  expect(afterShiftLen).toBeLessThan(beforeLen);
+
+  // Return to Aligned Diff via Escape
+  await leftArea.press("Escape");
+  await expect(page.getByTestId("v2/text-row-0")).toBeVisible();
+
+  // 2) Mouse drag-select from row 0 across to row 2 on left side selects multiple lines for cut
+  const cell0 = page.getByTestId("v2/text-row-0").locator("div").first();
+  const cell2 = page.getByTestId("v2/text-row-2").locator("div").first();
+  const box0 = await cell0.boundingBox();
+  const box2 = await cell2.boundingBox();
+  expect(box0 && box2).toBeTruthy();
+  await page.mouse.move(box0!.x + 12, box0!.y + box0!.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(box2!.x + 40, box2!.y + box2!.height / 2, { steps: 6 });
+  await page.mouse.up();
+
+  await expect(leftArea).toBeVisible();
+  const dragSel = await leftArea.evaluate((el: HTMLTextAreaElement) =>
+    el.value.slice(el.selectionStart ?? 0, el.selectionEnd ?? 0),
+  );
+  expect(dragSel).toContain("\n");
+  const preDragCutLen = await leftArea.evaluate((el: HTMLTextAreaElement) => el.value.length);
+  await leftArea.press("Backspace");
+  const postDragCutLen = await leftArea.evaluate((el: HTMLTextAreaElement) => el.value.length);
+  expect(postDragCutLen).toBeLessThan(preDragCutLen);
+});
+
+test("text compare: loading a single file displays its contents immediately without waiting for second file", async ({ page }) => {
+  await expect(page.getByTestId("v2/text-row-0")).toBeVisible({ timeout: 10000 });
+
+  // Clear right path and submit only left path
+  await page.getByTestId("v2/path-left").fill("tools/parity-harness/fixtures/t_left.txt");
+  await page.getByTestId("v2/path-right").fill("");
+  await page.getByTestId("v2/path-left").press("Enter");
+
+  await expect(page.getByTestId("v2/error-banner")).toHaveCount(0);
+  await expect(page.getByTestId("v2/text-row-0")).toBeVisible({ timeout: 10000 });
+  const rowText = await page.getByTestId("v2/text-row-0").textContent();
+  expect((rowText ?? "").trim().length).toBeGreaterThan(0);
+});
+
+test("text compare: Ctrl+S saves the active file (not the session) and Ctrl+Shift+S saves the session", async ({ page }) => {
+  await expect(page.getByTestId("v2/text-row-0")).toBeVisible({ timeout: 10000 });
+
+  // Ctrl+S should save the file and show file-saved status, NOT the "Session saved" toast
+  await page.keyboard.press("Control+s");
+  await expect(page.getByTestId("v2/statusbar")).toContainText("Saved ");
+  await expect(page.getByTestId("v2/toast")).toHaveCount(0);
+
+  // Ctrl+Shift+S should save the workspace session
+  await page.keyboard.press("Control+Shift+s");
+  await expect(page.getByTestId("v2/toast")).toContainText("Session saved");
+});

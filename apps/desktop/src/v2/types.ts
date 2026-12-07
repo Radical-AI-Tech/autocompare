@@ -52,4 +52,5 @@ export interface V2ViewCommands {
   readonly hasSections?: boolean;
   readonly swapSides?: () => void;
   readonly reload?: () => void;
+  readonly saveFile?: () => void;
 }

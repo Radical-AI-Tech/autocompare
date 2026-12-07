@@ -80,8 +80,12 @@ export function useV2Shortcuts({
       }
       if (mod && key === "s") {
         e.preventDefault();
-        if (activeTabRef.current.kind !== "home") {
-          void onSaveSession();
+        if (e.shiftKey) {
+          if (activeTabRef.current.kind !== "home") {
+            void onSaveSession();
+          }
+        } else {
+          commandsRef.current.saveFile?.();
         }
         return;
       }

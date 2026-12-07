@@ -172,6 +172,8 @@ interface SeamlessLineInputProps {
   readonly onArrowVertical: (delta: -1 | 1, col: number) => void;
   readonly onMultiLinePaste: (selStart: number, selEnd: number, text: string) => void;
   readonly onBlurCommit: () => void;
+  readonly onSelectAllPane?: () => void;
+  readonly onShiftArrowSelect?: (delta: -1 | 1, selStart: number, selEnd: number) => void;
 }
 
 function SeamlessLineInput({
@@ -186,6 +188,8 @@ function SeamlessLineInput({
   onArrowVertical,
   onMultiLinePaste,
   onBlurCommit,
+  onSelectAllPane,
+  onShiftArrowSelect,
 }: SeamlessLineInputProps): React.JSX.Element {
   const ref = useRef<HTMLInputElement | null>(null);
   const targetColRef = useRef(targetCol);
@@ -213,6 +217,13 @@ function SeamlessLineInput({
         const el = e.currentTarget;
         const start = el.selectionStart ?? 0;
         const end = el.selectionEnd ?? start;
+        if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "a") {
+          if (onSelectAllPane) {
+            e.preventDefault();
+            onSelectAllPane();
+            return;
+          }
+        }
         if (e.key === "Enter") {
           e.preventDefault();
           onSplitEnter(start);
@@ -224,10 +235,18 @@ function SeamlessLineInput({
           onDeleteEnd();
         } else if (e.key === "ArrowUp") {
           e.preventDefault();
-          onArrowVertical(-1, start);
+          if (e.shiftKey && onShiftArrowSelect) {
+            onShiftArrowSelect(-1, start, end);
+          } else {
+            onArrowVertical(-1, start);
+          }
         } else if (e.key === "ArrowDown") {
           e.preventDefault();
-          onArrowVertical(1, start);
+          if (e.shiftKey && onShiftArrowSelect) {
+            onShiftArrowSelect(1, start, end);
+          } else {
+            onArrowVertical(1, start);
+          }
         } else if (e.key === "Home" && !e.metaKey && !e.ctrlKey && !e.altKey) {
           e.preventDefault();
           el.setSelectionRange(0, e.shiftKey ? end : 0);
@@ -290,6 +309,21 @@ export interface V2TextDiffRowProps {
     pasted: string,
   ) => void;
   readonly onBlurCommit: () => void;
+  readonly onSelectAllPane?: (side: TextSide) => void;
+  readonly onShiftArrowSelect?: (
+    index: number,
+    side: TextSide,
+    delta: -1 | 1,
+    selStart: number,
+    selEnd: number,
+  ) => void;
+  readonly onCellMouseDown?: (
+    index: number,
+    side: TextSide,
+    col: number,
+    shiftKey: boolean,
+  ) => void;
+  readonly onCellMouseMoveDrag?: (index: number, side: TextSide, col: number) => void;
   readonly onCopyHunk: (hunk: TextHunk, dir: TextSide) => void;
   readonly onCopyLine: (index: number, dir: TextSide) => void;
   readonly onContextMenuCell?: (e: React.MouseEvent, index: number, side: TextSide) => void;
@@ -334,6 +368,10 @@ const V2TextDiffRow = React.memo(function V2TextDiffRow({
   onArrowVertical,
   onMultiLinePaste,
   onBlurCommit,
+  onSelectAllPane,
+  onShiftArrowSelect,
+  onCellMouseDown,
+  onCellMouseMoveDrag,
   onCopyHunk,
   onCopyLine,
   onContextMenuCell,
@@ -477,6 +515,16 @@ const V2TextDiffRow = React.memo(function V2TextDiffRow({
         onContextMenu={(e) => {
           if (onContextMenuCell) onContextMenuCell(e, row.index, "left");
         }}
+        onMouseDown={(e) => {
+          if (e.button !== 0 || isLeftPickTarget) return;
+          const col = row.left !== null ? estimateClickCol(e, row.left) : 0;
+          onCellMouseDown?.(row.index, "left", col, e.shiftKey);
+        }}
+        onMouseMove={(e) => {
+          if (e.buttons !== 1 || isLeftPickTarget) return;
+          const col = row.left !== null ? estimateClickCol(e, row.left) : 0;
+          onCellMouseMoveDrag?.(row.index, "left", col);
+        }}
         onClick={(e) => {
           if (isLeftPickTarget && onPickAlignTarget) {
             e.preventDefault();
@@ -510,6 +558,12 @@ const V2TextDiffRow = React.memo(function V2TextDiffRow({
             onArrowVertical={(delta, col) => onArrowVertical(row.index, "left", delta, col)}
             onMultiLinePaste={(s, end, txt) => onMultiLinePaste(row.index, "left", s, end, txt)}
             onBlurCommit={onBlurCommit}
+            onSelectAllPane={onSelectAllPane ? () => onSelectAllPane("left") : undefined}
+            onShiftArrowSelect={
+              onShiftArrowSelect
+                ? (delta, s, end) => onShiftArrowSelect(row.index, "left", delta, s, end)
+                : undefined
+            }
           />
         ) : row.left !== null ? (
           renderHighlightedLine(
@@ -607,6 +661,16 @@ const V2TextDiffRow = React.memo(function V2TextDiffRow({
         onContextMenu={(e) => {
           if (onContextMenuCell) onContextMenuCell(e, row.index, "right");
         }}
+        onMouseDown={(e) => {
+          if (e.button !== 0 || isRightPickTarget) return;
+          const col = row.right !== null ? estimateClickCol(e, row.right) : 0;
+          onCellMouseDown?.(row.index, "right", col, e.shiftKey);
+        }}
+        onMouseMove={(e) => {
+          if (e.buttons !== 1 || isRightPickTarget) return;
+          const col = row.right !== null ? estimateClickCol(e, row.right) : 0;
+          onCellMouseMoveDrag?.(row.index, "right", col);
+        }}
         onClick={(e) => {
           if (isRightPickTarget && onPickAlignTarget) {
             e.preventDefault();
@@ -640,6 +704,12 @@ const V2TextDiffRow = React.memo(function V2TextDiffRow({
             onArrowVertical={(delta, col) => onArrowVertical(row.index, "right", delta, col)}
             onMultiLinePaste={(s, end, txt) => onMultiLinePaste(row.index, "right", s, end, txt)}
             onBlurCommit={onBlurCommit}
+            onSelectAllPane={onSelectAllPane ? () => onSelectAllPane("right") : undefined}
+            onShiftArrowSelect={
+              onShiftArrowSelect
+                ? (delta, s, end) => onShiftArrowSelect(row.index, "right", delta, s, end)
+                : undefined
+            }
           />
         ) : row.right !== null ? (
           renderHighlightedLine(
