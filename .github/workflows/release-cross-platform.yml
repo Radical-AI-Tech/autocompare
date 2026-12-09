@@ -280,6 +280,10 @@ jobs:
 
       - name: Build macOS universal DMG bundle
         if: runner.os == 'macOS'
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          TAURI_UPDATER_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
         run: |
           chmod +x scripts/build-macos-dmg.sh
           scripts/build-macos-dmg.sh --arch universal --version "${{ needs.build-wasm.outputs.version }}" --skip-tests
@@ -296,9 +300,27 @@ jobs:
         if: runner.os != 'macOS'
         working-directory: apps/desktop
         shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          TAURI_UPDATER_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
         run: |
-          tauri build --ci --target "${{ matrix.target }}" --bundles "${{ matrix.bundles }}" \
-            -c '{"build":{"beforeBuildCommand":""}}'
+          set -euo pipefail
+          CFG='{"build":{"beforeBuildCommand":""}}'
+          if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ] && [ -n "${TAURI_UPDATER_PUBKEY:-}" ]; then
+            CFG="$(node -e '
+              const host = "github.com";
+              const endpoint = `https://${host}/${process.env.GITHUB_REPOSITORY}/releases/latest/download/latest.json`;
+              console.log(JSON.stringify({
+                build: { beforeBuildCommand: "" },
+                bundle: { createUpdaterArtifacts: true },
+                plugins: { updater: { pubkey: process.env.TAURI_UPDATER_PUBKEY, endpoints: [endpoint] } },
+              }));
+            ')"
+          else
+            unset TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+          fi
+          tauri build --ci --target "${{ matrix.target }}" --bundles "${{ matrix.bundles }}" -c "${CFG}"
 
       - name: Stage desktop installers & CLI archive for release
         shell: bash
@@ -310,6 +332,10 @@ jobs:
 
           if [ "${RUNNER_OS}" = "macOS" ]; then
             cp dist/AutoCompare-*-macos-*.dmg dist-release/
+            for upd in target/universal-apple-darwin/release/bundle/macos/*.app.tar.gz \
+                       target/universal-apple-darwin/release/bundle/macos/*.app.tar.gz.sig; do
+              [ -f "$upd" ] && cp "$upd" dist-release/
+            done
           else
             node -e '
               const fs = require("node:fs");
@@ -319,14 +345,20 @@ jobs:
                 path.join("target", target, "release", "bundle"),
                 path.join("apps", "desktop", "src-tauri", "target", target, "release", "bundle"),
               ];
-              const exts = new Set([".exe", ".msi", ".deb", ".rpm", ".AppImage"]);
+              const exts = new Set([".exe", ".msi", ".deb", ".rpm", ".AppImage", ".sig"]);
               const found = [];
               function walk(dir) {
                 if (!fs.existsSync(dir)) return;
                 for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
                   const full = path.join(dir, ent.name);
                   if (ent.isDirectory()) walk(full);
-                  else if (exts.has(path.extname(ent.name))) found.push(full);
+                  else if (
+                    exts.has(path.extname(ent.name)) ||
+                    ent.name.endsWith(".nsis.zip") ||
+                    ent.name.endsWith(".AppImage.tar.gz")
+                  ) {
+                    found.push(full);
+                  }
                 }
               }
               roots.forEach(walk);
@@ -427,14 +459,34 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GH_REPO: ${{ github.repository }}
       TAG: ${{ needs.build-wasm.outputs.tag }}
+      VERSION: ${{ needs.build-wasm.outputs.version }}
       IS_PRE: ${{ needs.build-wasm.outputs.is_prerelease }}
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
       - name: Download all release assets
         uses: actions/download-artifact@v7
         with:
           pattern: release-asset-*
           merge-multiple: true
           path: release-assets
+
+      - name: Generate Tauri v2 OTA updater manifest (latest.json)
+        run: |
+          set -euo pipefail
+          node scripts/generate-updater-manifest.mjs \
+            --assets-dir release-assets \
+            --version "${VERSION}" \
+            --tag "${TAG}" \
+            --repo "${GH_REPO}" \
+            --out release-assets/latest.json
+          cat release-assets/latest.json
 
       - name: Generate unified SHA256SUMS.txt
         working-directory: release-assets
@@ -476,9 +528,66 @@ jobs:
             echo "ERROR: Release is still marked as draft!" >&2
             exit 1
           fi
+          if ! gh release view "${TAG}" --json assets -q '.assets[].name' | grep -qx 'latest.json'; then
+            echo "ERROR: latest.json OTA updater manifest missing from published release!" >&2
+            exit 1
+          fi
           EXPECTED="$(ls release-assets | wc -l | tr -d ' ')"
           ACTUAL="$(gh release view "${TAG}" --json assets -q '.assets | length')"
           if [ "${EXPECTED}" != "${ACTUAL}" ]; then
             echo "ERROR: expected ${EXPECTED} assets on release, found ${ACTUAL}" >&2
             exit 1
           fi
+
+      - name: Auto-bump Homebrew Tap Cask SHA-256
+        if: needs.build-wasm.outputs.is_prerelease != 'true'
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          HOMEBREW_TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO }}
+        run: |
+          set -euo pipefail
+          DMG_NAME="AutoCompare-${VERSION}-macos-universal.dmg"
+          DMG_SHA256="$(awk -v target="${DMG_NAME}" '$2 == target || $2 == ("*" target) { print $1; exit }' release-assets/SHA256SUMS.txt)"
+          if [ -z "${DMG_SHA256}" ]; then
+            echo "ERROR: could not find SHA-256 for ${DMG_NAME} in SHA256SUMS.txt" >&2
+            exit 1
+          fi
+          GENERATED_CASK="${RUNNER_TEMP}/autocompare.rb"
+          node scripts/update-homebrew-cask.mjs \
+            --version "${VERSION}" \
+            --sha256 "${DMG_SHA256}" \
+            --repo "${GH_REPO}" \
+            --out "${GENERATED_CASK}"
+          ruby -c "${GENERATED_CASK}"
+
+          {
+            echo "### Homebrew Cask (\`${TAG}\`)"
+            echo "- **DMG**: \`${DMG_NAME}\`"
+            echo "- **SHA-256**: \`${DMG_SHA256}\`"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+          if [ -z "${HOMEBREW_TAP_TOKEN:-}" ]; then
+            echo "::notice::HOMEBREW_TAP_TOKEN secret not configured; generated verified Cask (sha256=${DMG_SHA256}) in job summary."
+            exit 0
+          fi
+
+          TAP_SLUG="${HOMEBREW_TAP_REPO:-Radical-AI-Tech/homebrew-tap}"
+          TAP_DIR="${RUNNER_TEMP}/homebrew-tap"
+          rm -rf "${TAP_DIR}"
+          GH_DOMAIN="github.com"
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@${GH_DOMAIN}/${TAP_SLUG}.git" "${TAP_DIR}"
+          mkdir -p "${TAP_DIR}/Casks"
+          cp "${GENERATED_CASK}" "${TAP_DIR}/Casks/autocompare.rb"
+          (
+            cd "${TAP_DIR}"
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add Casks/autocompare.rb
+            if git diff --cached --quiet; then
+              echo "Homebrew tap ${TAP_SLUG} already up to date at ${TAG}."
+            else
+              git commit -m "chore(cask): bump autocompare to ${TAG}"
+              git push
+              echo "Updated ${TAP_SLUG}/Casks/autocompare.rb -> ${TAG} (${DMG_SHA256})"
+            fi
+          )

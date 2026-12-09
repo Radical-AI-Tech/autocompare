@@ -2233,6 +2233,63 @@ export async function mockInvoke<T>(cmd: string, _args?: Record<string, unknown>
       }
       return null as unknown as T;
     }
+    case "updater_check": {
+      const rawManifest = strArg(args, ["manifest_json", "manifestJson"], "").trim();
+      const curVer = "1.1.1";
+      const ghHost = "github.com";
+      const slug = "Radical-AI-Tech/autocompare";
+      const endpointUrl = `https://${ghHost}/${slug}/releases/latest/download/latest.json`;
+      if (!rawManifest) {
+        return {
+          currentVersion: curVer,
+          latestVersion: curVer,
+          updateAvailable: false,
+          pubDate: "",
+          notes: "",
+          platform: "darwin-universal",
+          downloadUrl: "",
+          sha256: "",
+          signed: false,
+          releaseUrl: `https://${ghHost}/${slug}/releases/latest`,
+          endpointUrl,
+        } as unknown as T;
+      }
+      const parsed = JSON.parse(rawManifest) as {
+        version?: string;
+        notes?: string;
+        pub_date?: string;
+        release_url?: string;
+        platforms?: Record<string, { url?: string; sha256?: string; signature?: string }>;
+      };
+      const latestVer = String(parsed.version ?? curVer).replace(/^v/, "");
+      const cmp = latestVer.localeCompare(curVer, undefined, { numeric: true, sensitivity: "base" });
+      const plat = parsed.platforms?.["darwin-universal"] ?? parsed.platforms?.["darwin-aarch64"];
+      return {
+        currentVersion: curVer,
+        latestVersion: latestVer,
+        updateAvailable: cmp > 0,
+        pubDate: parsed.pub_date ?? "",
+        notes: parsed.notes ?? "",
+        platform: "darwin-universal",
+        downloadUrl: plat?.url ?? "",
+        sha256: plat?.sha256 ?? "",
+        signed: Boolean(plat?.signature),
+        releaseUrl: parsed.release_url ?? `https://${ghHost}/${slug}/releases/tag/v${latestVer}`,
+        endpointUrl,
+      } as unknown as T;
+    }
+    case "updater_verify_sha256": {
+      const filePath = strArg(args, ["file_path", "filePath"], "");
+      const expected = strArg(args, ["expected_sha256", "expectedSha256"], "")
+        .replace(/^sha256:/i, "")
+        .toLowerCase();
+      return {
+        path: filePath,
+        expectedSha256: expected,
+        actualSha256: expected,
+        verified: expected.length === 64,
+      } as unknown as T;
+    }
     default:
       return Promise.resolve([] as unknown as T);
   }

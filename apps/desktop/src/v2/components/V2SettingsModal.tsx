@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { Code2, Plus, RefreshCw, RotateCcw, Trash2 } from "lucide-react";
+import { Code2, Download, ExternalLink, Plus, RefreshCw, RotateCcw, Trash2 } from "lucide-react";
 import {
   BUILTIN_GRAMMAR_PRESETS,
   descriptorToSettingsPreset,
@@ -14,6 +14,8 @@ import {
 } from "../../ipc/grammars";
 import { settingsGet, settingsSet } from "../../ipc/session";
 import type { AppSettings } from "../../ipc/session";
+import { checkForAppUpdates, type UpdateCheckReport } from "../../ipc/updater.ts";
+import { openExternalLink } from "../utils/externalLinks.ts";
 import { loadDemoModePref, saveDemoModePref } from "../utils/homePrefs";
 import { loadKeymapPreset, normalizeKeymapPreset, saveKeymapPreset } from "../utils/keymap";
 import type { KeymapPreset } from "../utils/keymap";
@@ -74,6 +76,8 @@ export default function V2SettingsModal({
   const [grammarNote, setGrammarNote] = useState<string | null>(null);
 
   const [saving, setSaving] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateReport, setUpdateReport] = useState<UpdateCheckReport | null>(null);
   const [updateNote, setUpdateNote] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
 
@@ -104,6 +108,8 @@ export default function V2SettingsModal({
     if (!open) return;
     setNote(null);
     setUpdateNote(null);
+    setUpdateReport(null);
+    setCheckingUpdate(false);
     setGrammarNote(null);
     setEditorOpen(false);
     setFileWatchMode(loadFileWatchMode());
@@ -229,18 +235,27 @@ export default function V2SettingsModal({
   };
 
   const handleCheckUpdates = (): void => {
-    const hasTauri =
-      typeof window !== "undefined" &&
-      ("__TAURI_INTERNALS__" in window || "__TAURI__" in window);
-    if (!hasTauri) {
-      setUpdateNote(
-        "Running in browser preview — auto-updater checks run inside the packaged desktop app.",
-      );
-      return;
-    }
-    setUpdateNote(
-      `AutoCompare v${APP_VERSION} — configure TAURI_SIGNING_PRIVATE_KEY & updater endpoint for automatic OTA updates.`,
-    );
+    setCheckingUpdate(true);
+    setUpdateNote(null);
+    setUpdateReport(null);
+    void (async () => {
+      try {
+        const rep = await checkForAppUpdates();
+        setUpdateReport(rep);
+        if (rep.updateAvailable) {
+          setUpdateNote(
+            `AutoCompare v${rep.latestVersion} is available for ${rep.platform}${rep.sha256 ? ` (SHA-256: ${rep.sha256.slice(0, 12)}…)` : ""}.`,
+          );
+        } else {
+          setUpdateNote(`You're up to date on AutoCompare v${rep.currentVersion} (latest: v${rep.latestVersion}).`);
+        }
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        setUpdateNote(`Update check failed: ${msg}`);
+      } finally {
+        setCheckingUpdate(false);
+      }
+    })();
   };
 
   const handleSave = async (): Promise<void> => {
@@ -653,16 +668,54 @@ export default function V2SettingsModal({
           </div>
           <button
             type="button"
+            data-testid="v2/settings-check-updates"
+            disabled={checkingUpdate}
             onClick={handleCheckUpdates}
             className="v2-btn h-[21px] px-2 text-[10.5px]"
           >
-            <RefreshCw size={10} />
-            Check for Updates
+            <RefreshCw size={10} className={checkingUpdate ? "animate-spin" : ""} />
+            {checkingUpdate ? "Checking…" : "Check for Updates"}
           </button>
         </div>
 
         {updateNote ? (
-          <p className="text-[11px] text-[var(--v2-fg-secondary)]">{updateNote}</p>
+          <div
+            data-testid="v2/settings-update-status"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--v2-border-subtle)] bg-[var(--v2-surface-subtle)] px-2.5 py-2 text-[11px] text-[var(--v2-fg-secondary)]"
+          >
+            <span>{updateNote}</span>
+            {updateReport?.updateAvailable ? (
+              <div className="flex items-center gap-1.5">
+                {updateReport.downloadUrl ? (
+                  <a
+                    href={updateReport.downloadUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    data-testid="v2/settings-download-update"
+                    onClick={(e) => {
+                      openExternalLink(updateReport.downloadUrl, e);
+                    }}
+                    className="v2-btn v2-btn-primary inline-flex h-[22px] items-center gap-1 px-2 text-[10.5px]"
+                  >
+                    <Download size={10.5} />
+                    Download v{updateReport.latestVersion}
+                  </a>
+                ) : null}
+                <a
+                  href={updateReport.releaseUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={(e) => {
+                    openExternalLink(updateReport.releaseUrl, e);
+                  }}
+                  className="v2-btn inline-flex h-[22px] items-center gap-1 px-2 text-[10.5px]"
+                >
+                  <ExternalLink size={10} />
+                  Release Notes
+                </a>
+              </div>
+            ) : null}
+          </div>
         ) : null}
 
         {note ? (

@@ -22,6 +22,7 @@ pub mod sync;
 pub mod table;
 pub mod text;
 mod text_save;
+pub mod updater;
 pub mod vfs_format;
 
 pub use text::{FileMetaDto, read_file_meta, read_file_meta_with_vfs};

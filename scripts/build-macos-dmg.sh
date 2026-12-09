@@ -116,13 +116,29 @@ echo "==> Building AutoCompare.app ($OUT_ARCH)..."
 # unconfigured GitHub secret expands to) makes Tauri run `codesign -s ""`, which
 # fails with "no identity found".
 SIGN_ID="${APPLE_SIGNING_IDENTITY:-}"
+TAURI_CFG='{"build":{"beforeBuildCommand":""}}'
+if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ] && [ -n "${TAURI_UPDATER_PUBKEY:-}" ]; then
+  echo "==> Enabling signed Tauri v2 updater archive (.app.tar.gz + .sig)..."
+  TAURI_CFG="$(PUBKEY="$TAURI_UPDATER_PUBKEY" node -e '
+    const host = "github.com";
+    const endpoint = `https://${host}/Radical-AI-Tech/autocompare/releases/latest/download/latest.json`;
+    console.log(JSON.stringify({
+      build: { beforeBuildCommand: "" },
+      bundle: { createUpdaterArtifacts: true },
+      plugins: { updater: { pubkey: process.env.PUBKEY, endpoints: [endpoint] } },
+    }));
+  ')"
+fi
 (
   cd "$DESK"
   unset APPLE_SIGNING_IDENTITY APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD
+  if [ -z "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+    unset TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+  fi
   TAURI_SKIP_UPDATE_CHECK=1 "${TAURI_CMD[@]}" build \
     --bundles app --ci \
     "${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"}" \
-    -c '{"build": {"beforeBuildCommand": ""}}'
+    -c "$TAURI_CFG"
 )
 
 CANDIDATES=()

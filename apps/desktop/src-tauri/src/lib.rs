@@ -276,6 +276,8 @@ pub const COMMANDS: &[&str] = &[
     "script_run",
     "sync_menu_states",
     "open_external_url",
+    "updater_check",
+    "updater_verify_sha256",
 ];
 
 /// Starts the Tauri desktop shell with default configured plugin registries.
@@ -407,6 +409,8 @@ fn run_with_state(app_state: AppState) {
             commands::script::script_run,
             menu::sync_menu_states,
             menu::open_external_url,
+            commands::updater::updater_check,
+            commands::updater::updater_verify_sha256,
         ]);
 
     match builder.build(tauri::generate_context!()) {
