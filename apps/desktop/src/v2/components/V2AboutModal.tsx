@@ -1,6 +1,7 @@
 import React from "react";
 import { ExternalLink, Heart } from "lucide-react";
 import appLogo from "../../assets/logo.png";
+import { GITHUB_REPO_URL, openExternalLink } from "../utils/externalLinks.ts";
 import V2Modal from "./V2Modal";
 
 export interface V2AboutModalProps {
@@ -9,8 +10,6 @@ export interface V2AboutModalProps {
   readonly pluginCount: number;
   readonly onClose: () => void;
 }
-
-const GITHUB_URL = "https://github.com/Radical-AI-Tech/autocompare";
 
 export default function V2AboutModal({
   open,
@@ -56,18 +55,24 @@ export default function V2AboutModal({
         </p>
         <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
           <a
-            href={GITHUB_URL}
+            href={GITHUB_REPO_URL}
             target="_blank"
-            rel="noreferrer"
+            rel="noopener noreferrer"
+            onClick={(e) => {
+              openExternalLink(GITHUB_REPO_URL, e);
+            }}
             className="v2-btn inline-flex items-center gap-1.5"
           >
             <ExternalLink size={13} />
             GitHub Repository
           </a>
           <a
-            href={GITHUB_URL}
+            href={GITHUB_REPO_URL}
             target="_blank"
-            rel="noreferrer"
+            rel="noopener noreferrer"
+            onClick={(e) => {
+              openExternalLink(GITHUB_REPO_URL, e);
+            }}
             className="v2-btn inline-flex items-center gap-1.5"
           >
             <Heart size={13} className="text-rose-500" />

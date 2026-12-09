@@ -114,7 +114,14 @@ test("report export modal: switches formats, previews unified patch, and exports
   await expect(page.getByTestId("v2/error-banner")).toHaveCount(0);
 });
 
-test("shortcut cheat sheet modal opens via header button and filters shortcuts", async ({ page }) => {
+test("shortcut cheat sheet modal opens via header button and Home status bar links Free & Open Source to GitHub", async ({ page }) => {
+  const ghLink = page.getByTestId("v2/github-repo-link");
+  await expect(ghLink).toBeVisible();
+  await expect(ghLink).toContainText("Free & Open Source");
+  await expect(ghLink).toHaveAttribute("target", "_blank");
+  const href = await ghLink.getAttribute("href");
+  expect(href?.endsWith("/Radical-AI-Tech/autocompare")).toBe(true);
+
   await page.getByTestId("v2/open-shortcuts").click();
   const modal = page.getByTestId("v2/shortcuts-modal");
   await expect(modal).toBeVisible();
@@ -154,7 +161,7 @@ test("hex compare inspector and media compare visual modes render cleanly", asyn
   await inspector.getByRole("button", { name: "LE" }).click();
   await expect(inspector).toContainText("BE");
 
-  await page.getByRole("tab", { name: "Home" }).click();
+  await page.getByTestId("v2/tab-home").click();
   await page.getByTestId("v2/home-card-media").click();
   const mediaView = page.getByTestId("v2/media-view");
   await expect(mediaView).toBeVisible({ timeout: 10000 });

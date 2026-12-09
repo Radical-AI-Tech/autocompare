@@ -150,6 +150,48 @@ pub fn sync_menu_states(app: tauri::AppHandle, enabled_map: HashMap<String, bool
     apply_menu_states(&app, &enabled_map);
 }
 
+/// Validates that an external URL uses `https://`, has a non-empty host, and
+/// contains no whitespace or ASCII control characters before passing it to the OS opener.
+pub fn validate_external_https_url(raw: &str) -> Result<&str, String> {
+    let trimmed = raw.trim();
+    let Some(rest) = trimmed.strip_prefix("https://") else {
+        return Err("only https:// external URLs are permitted".to_string());
+    };
+    let host = rest.split('/').next().unwrap_or("");
+    if host.is_empty() || !host.contains('.') {
+        return Err("external URL must include a valid host".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("external URL must not contain whitespace or control characters".to_string());
+    }
+    Ok(trimmed)
+}
+
+/// Opens a validated `https://` URL in the user's default system browser.
+#[tauri::command]
+pub fn open_external_url(url: String) -> Result<(), String> {
+    let valid = validate_external_https_url(&url)?;
+    #[cfg(target_os = "macos")]
+    let status = std::process::Command::new("open")
+        .arg(valid)
+        .status()
+        .map_err(|e| format!("failed to launch browser: {e}"))?;
+    #[cfg(target_os = "linux")]
+    let status = std::process::Command::new("xdg-open")
+        .arg(valid)
+        .status()
+        .map_err(|e| format!("failed to launch browser: {e}"))?;
+    #[cfg(target_os = "windows")]
+    let status = std::process::Command::new("rundll32.exe")
+        .args(["url.dll,FileProtocolHandler", valid])
+        .status()
+        .map_err(|e| format!("failed to launch browser: {e}"))?;
+    if !status.success() {
+        return Err(format!("system browser opener exited with status {status}"));
+    }
+    Ok(())
+}
+
 /// Dynamically updates the enabled state of native Take Left / Take Right menu items.
 pub fn set_take_menu_enabled<R: Runtime>(app: &AppHandle<R>, enabled: bool) {
     let mut map = HashMap::new();
@@ -299,5 +341,16 @@ mod tests {
         );
         assert_eq!(route_menu_event("tools.profiles"), Some("profiles_open"));
         assert_eq!(route_menu_event("nope.bogus"), None);
+    }
+
+    #[test]
+    fn validate_external_https_url_accepts_https_and_rejects_unsafe_schemes() {
+        let repo = format!("https://{}/{}", "github.com", "Radical-AI-Tech/autocompare");
+        assert_eq!(validate_external_https_url(&repo), Ok(repo.as_str()));
+        assert!(validate_external_https_url("http://example.com/foo").is_err());
+        assert!(validate_external_https_url("javascript:alert(1)").is_err());
+        assert!(validate_external_https_url("file:///etc/passwd").is_err());
+        assert!(validate_external_https_url("https://").is_err());
+        assert!(validate_external_https_url("https://example.com/bad space").is_err());
     }
 }

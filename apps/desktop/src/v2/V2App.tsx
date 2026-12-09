@@ -1,5 +1,5 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { CircleHelp, Command, Download, Home, Moon, Pin, PinOff, Plus, Settings, Sun, X } from "lucide-react";
+import { CircleHelp, Command, Download, ExternalLink, Home, Moon, Pin, PinOff, Plus, Settings, Sun, X } from "lucide-react";
 import V2CommandPalette, { type PaletteCommand } from "./components/V2CommandPalette";
 import V2MenuBar from "./components/V2MenuBar";
 import V2Toolbar from "./components/V2Toolbar";
@@ -30,6 +30,7 @@ import {
   saveVfsProfiles,
   syncFormatsWithCustomGrammars,
 } from "./utils/formatsAndProfiles";
+import { GITHUB_REPO_URL, openExternalLink } from "./utils/externalLinks.ts";
 import { loadDemoModePref } from "./utils/homePrefs";
 import { PREFS_HYDRATED_EVENT, hydratePrefsFromBackend } from "./utils/prefsStoreBridge";
 import type { V2StatusInfo, V2ViewCommands } from "./types";
@@ -1032,9 +1033,20 @@ export default function V2App(): React.JSX.Element {
         </div>
         <div className="flex min-w-0 items-center justify-end gap-2 truncate">
           {activeTab.kind === "home" ? (
-            <span className="rounded-md bg-[var(--v2-accent-soft)] px-2 py-0.5 font-medium text-[var(--v2-accent)]">
-              Free &amp; Open Source
-            </span>
+            <a
+              href={GITHUB_REPO_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              data-testid="v2/github-repo-link"
+              title="Open AutoCompare on GitHub (Radical-AI-Tech/autocompare)"
+              onClick={(e) => {
+                openExternalLink(GITHUB_REPO_URL, e);
+              }}
+              className="inline-flex items-center gap-1 rounded-md bg-[var(--v2-accent-soft)] px-2 py-0.5 font-medium text-[var(--v2-accent)] transition-opacity hover:underline hover:opacity-90"
+            >
+              <span>Free &amp; Open Source</span>
+              <ExternalLink size={10.5} strokeWidth={2.1} aria-hidden="true" />
+            </a>
           ) : (
             <span className="truncate">{status.right || "Ready"}</span>
           )}

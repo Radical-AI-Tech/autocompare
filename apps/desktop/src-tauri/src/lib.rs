@@ -275,6 +275,7 @@ pub const COMMANDS: &[&str] = &[
     "report_export",
     "script_run",
     "sync_menu_states",
+    "open_external_url",
 ];
 
 /// Starts the Tauri desktop shell with default configured plugin registries.
@@ -405,6 +406,7 @@ fn run_with_state(app_state: AppState) {
             commands::session::report_export,
             commands::script::script_run,
             menu::sync_menu_states,
+            menu::open_external_url,
         ]);
 
     match builder.build(tauri::generate_context!()) {

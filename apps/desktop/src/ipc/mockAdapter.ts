@@ -2226,6 +2226,13 @@ export async function mockInvoke<T>(cmd: string, _args?: Record<string, unknown>
       const ok = logs.every((l) => l.status !== "error");
       return { ok, stepsExecuted: steps, dryRun, elapsedMs: 12, logs, outputs: [] } as unknown as T;
     }
+    case "open_external_url": {
+      const url = strArg(args, ["url"], "").trim();
+      if (!url.startsWith("https://")) {
+        throw new Error("only https:// external URLs are permitted");
+      }
+      return null as unknown as T;
+    }
     default:
       return Promise.resolve([] as unknown as T);
   }
