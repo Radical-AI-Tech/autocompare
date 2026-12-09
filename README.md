@@ -27,12 +27,13 @@ Current version: **[v1.1.1](../../releases/tag/v1.1.1)** · **[Latest release](.
 | Platform | Release Asset (`v1.1.1`) | Notes |
 | :--- | :--- | :--- |
 | **macOS (Universal)** | `AutoCompare-1.1.1-macos-universal.dmg` | Apple Silicon + Intel; drag to `/Applications` (see unsigned-build note below) |
+| **macOS (Homebrew Cask)** | `brew install --cask radical-ai-tech/tap/autocompare` | Auto-updated Homebrew Cask (`Casks/autocompare.rb`) |
 | **Windows (x64)** | `AutoCompare_1.1.1_x64-setup.exe` · `AutoCompare_1.1.1_x64_en-US.msi` | NSIS & WiX MSI installers |
 | **Linux (x64)** | `AutoCompare_1.1.1_amd64.deb` · `AutoCompare-1.1.1-1.x86_64.rpm` | Debian/Ubuntu `.deb` & Fedora/RHEL `.rpm` |
 | **Linux Snap (experimental)** | `autocompare_1.1.1_amd64.snap` | `core24` GNOME snap (attached when the Snap build passes) |
 | **Headless CLI (`autocompare`)** | `autocompare-cli-v1.1.1-universal-apple-darwin.tar.gz` · `autocompare-cli-v1.1.1-x86_64-unknown-linux-gnu.tar.gz` · `autocompare-cli-v1.1.1-x86_64-pc-windows-msvc.zip` | Standalone CLI + `autocompare web` server |
 | **Wasm OPFS `redb` Bundle** | `autocompare-store-redb-wasm-v1.1.1.tar.gz` | Prebuilt `wasm32-unknown-unknown` + `wasm-bindgen` worker bundle |
-| **SHA-256 Checksums** | `SHA256SUMS.txt` | Unified SHA-256 manifest for all release artifacts |
+| **OTA Updater & Checksums** | `latest.json` · `SHA256SUMS.txt` | Tauri v2 in-app OTA updater manifest & unified SHA-256 checksums |
 
 > **macOS unsigned builds:** when the release is not Developer ID signed/notarized, Gatekeeper blocks the first launch.
 > Open it via **System Settings → Privacy & Security → Open Anyway**, or run `xattr -dr com.apple.quarantine /Applications/AutoCompare.app`.

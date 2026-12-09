@@ -18,6 +18,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { extractExistingCaskSha256, renderHomebrewCask } from "./update-homebrew-cask.mjs";
 
 export const REPO_SLUG = "Radical-AI-Tech/autocompare";
 export const DOWNLOADS_START = "<!-- RELEASE_DOWNLOADS:START -->";
@@ -49,12 +50,13 @@ export function renderDownloadsBlock(version) {
     `| Platform | Release Asset (\`${tag}\`) | Notes |`,
     `| :--- | :--- | :--- |`,
     `| **macOS (Universal)** | \`AutoCompare-${version}-macos-universal.dmg\` | Apple Silicon + Intel; drag to \`/Applications\` (see unsigned-build note below) |`,
+    `| **macOS (Homebrew Cask)** | \`brew install --cask radical-ai-tech/tap/autocompare\` | Auto-updated Homebrew Cask (\`Casks/autocompare.rb\`) |`,
     `| **Windows (x64)** | \`AutoCompare_${version}_x64-setup.exe\` · \`AutoCompare_${version}_x64_en-US.msi\` | NSIS & WiX MSI installers |`,
     `| **Linux (x64)** | \`AutoCompare_${version}_amd64.deb\` · \`AutoCompare-${version}-1.x86_64.rpm\` | Debian/Ubuntu \`.deb\` & Fedora/RHEL \`.rpm\` |`,
     `| **Linux Snap (experimental)** | \`autocompare_${version}_amd64.snap\` | \`core24\` GNOME snap (attached when the Snap build passes) |`,
     `| **Headless CLI (\`autocompare\`)** | \`autocompare-cli-${tag}-universal-apple-darwin.tar.gz\` · \`autocompare-cli-${tag}-x86_64-unknown-linux-gnu.tar.gz\` · \`autocompare-cli-${tag}-x86_64-pc-windows-msvc.zip\` | Standalone CLI + \`autocompare web\` server |`,
     `| **Wasm OPFS \`redb\` Bundle** | \`autocompare-store-redb-wasm-${tag}.tar.gz\` | Prebuilt \`wasm32-unknown-unknown\` + \`wasm-bindgen\` worker bundle |`,
-    `| **SHA-256 Checksums** | \`SHA256SUMS.txt\` | Unified SHA-256 manifest for all release artifacts |`,
+    `| **OTA Updater & Checksums** | \`latest.json\` · \`SHA256SUMS.txt\` | Tauri v2 in-app OTA updater manifest & unified SHA-256 checksums |`,
     ``,
     `> **macOS unsigned builds:** when the release is not Developer ID signed/notarized, Gatekeeper blocks the first launch.`,
     `> Open it via **System Settings → Privacy & Security → Open Anyway**, or run \`xattr -dr com.apple.quarantine /Applications/AutoCompare.app\`.`,
@@ -195,6 +197,15 @@ function buildTargetFiles(rootDir, version) {
       transform: (raw) => updateSnapcraftYaml(raw, version),
     },
     {
+      relPath: "Casks/autocompare.rb",
+      transform: (raw) => {
+        const prevVerMatch = raw.match(/^\s*version\s+"([^"]+)"/m);
+        const sameVersion = prevVerMatch?.[1] === version;
+        const sha256 = sameVersion ? extractExistingCaskSha256(raw) : ":no_check";
+        return renderHomebrewCask({ version, sha256, repoSlug: REPO_SLUG });
+      },
+    },
+    {
       relPath: "README.md",
       transform: (raw) => updateReadmeContent(raw, version),
     },
@@ -295,6 +306,7 @@ export function verifyRemoteGitHubRelease(rawTag = null) {
     ["Linux package (.deb/.rpm)", (n) => n.endsWith(".deb") || n.endsWith(".rpm")],
     ["Standalone CLI archive", (n) => n.startsWith("autocompare-cli-")],
     ["Wasm OPFS redb archive", (n) => n.startsWith("autocompare-store-redb-wasm-")],
+    ["OTA updater manifest (latest.json)", (n) => n === "latest.json"],
     ["SHA256SUMS.txt", (n) => n === "SHA256SUMS.txt"],
   ];
   const missing = requiredPredicates
